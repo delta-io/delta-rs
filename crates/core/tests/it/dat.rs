@@ -74,9 +74,15 @@ const KNOWN_FAILURES: KnownFailures = &[
     },
     KnownFailure {
         cause: Cause::Core,
-        reason: "deltalake-core fails the load on a truncated last line in a commit; kernel and \
-                 Spark skip it",
-        workloads: &["corruption_truncated_commit_snapshot"],
+        reason: "deltalake-core does not replay the commits on load, and kernel takes the \
+                 protocol and metadata from the version 0 CRC file; the corrupt commit fails \
+                 when the active files are read",
+        workloads: &[
+            "corruption_err_schema_empty_snapshot",
+            "corruption_err_schema_invalid_json_snapshot",
+            "corruption_invalid_json_snapshot",
+            "corruption_truncated_commit_json_snapshot",
+        ],
     },
 ];
 

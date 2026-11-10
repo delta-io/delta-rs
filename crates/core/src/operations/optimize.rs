@@ -54,8 +54,8 @@ use crate::delta_datafusion::{
 };
 use crate::errors::{DeltaResult, DeltaTableError};
 use crate::kernel::transaction::{CommitBuilder, CommitProperties, DEFAULT_RETRIES, PROTOCOL};
-use crate::kernel::{Action, Add, DataType, PartitionsExt, Remove, StructType, Version};
-use crate::kernel::{EagerSnapshot, LogicalFileView, resolve_snapshot};
+use crate::kernel::{Action, Add, DataType, PartitionsExt, Remove, Snapshot, StructType, Version};
+use crate::kernel::{LogicalFileView, resolve_snapshot};
 use crate::logstore::with_operation;
 use crate::logstore::{LogStore, LogStoreRef, ObjectStoreRef};
 use crate::protocol::DeltaOperation;
@@ -281,7 +281,7 @@ pub enum OptimizeType {
 /// table's configuration is read. Otherwise a default value is used.
 pub struct OptimizeBuilder<'a> {
     /// A snapshot of the to-be-optimized table's state
-    snapshot: Option<EagerSnapshot>,
+    snapshot: Option<Arc<Snapshot>>,
     /// Delta object store for handling data files
     log_store: LogStoreRef,
     /// Filters to select specific table partitions to be optimized
@@ -308,7 +308,7 @@ pub struct OptimizeBuilder<'a> {
 
 impl<'a> OptimizeBuilder<'a> {
     /// Create a new [`OptimizeBuilder`]
-    pub(crate) fn new(log_store: LogStoreRef, snapshot: Option<EagerSnapshot>) -> Self {
+    pub(crate) fn new(log_store: LogStoreRef, snapshot: Option<Arc<Snapshot>>) -> Self {
         Self {
             snapshot,
             log_store,
@@ -665,16 +665,24 @@ type ParquetReadStream = BoxStream<'static, Result<RecordBatch, ParquetError>>;
 
 #[derive(Clone)]
 struct SelectedFileScanFactory {
-    snapshot: EagerSnapshot,
+    snapshot: Arc<Snapshot>,
     log_store: LogStoreRef,
     scan_config: DeltaScanConfig,
     row_by_path: Arc<HashMap<String, (usize, usize)>>,
 }
 
 impl SelectedFileScanFactory {
-    fn new(snapshot: &EagerSnapshot, log_store: LogStoreRef, scan_config: DeltaScanConfig) -> Self {
+    /// The table state does not hold the active files, so they are read from the log once
+    /// here. Each bin then replays only its own files instead of the whole log.
+    async fn try_new(
+        snapshot: &Snapshot,
+        log_store: LogStoreRef,
+        scan_config: DeltaScanConfig,
+    ) -> DeltaResult<Self> {
+        let snapshot = Arc::new(snapshot.clone())
+            .ensure_materialized_files(log_store.as_ref())
+            .await?;
         let row_by_path = snapshot
-            .snapshot()
             .materialized_files()
             .into_iter()
             .flat_map(|materialized_files| materialized_files.batches.iter().enumerate())
@@ -685,12 +693,12 @@ impl SelectedFileScanFactory {
                 })
             })
             .collect();
-        Self {
-            snapshot: snapshot.clone(),
+        Ok(Self {
+            snapshot,
             log_store,
             scan_config,
             row_by_path: Arc::new(row_by_path),
-        }
+        })
     }
 
     fn provider_for(&self, files: &MergeBin) -> Result<DeltaScanNext, DeltaTableError> {
@@ -890,7 +898,7 @@ impl MergePlan {
     pub async fn execute(
         mut self,
         log_store: LogStoreRef,
-        snapshot: &EagerSnapshot,
+        snapshot: &Snapshot,
         max_concurrent_tasks: usize,
         min_commit_interval: Option<Duration>,
         commit_properties: CommitProperties,
@@ -922,11 +930,12 @@ impl MergePlan {
                 let read_context = Arc::new(SessionContext::new_with_state(
                     read_session.as_ref().clone(),
                 ));
-                let scan_factory = SelectedFileScanFactory::new(
+                let scan_factory = SelectedFileScanFactory::try_new(
                     snapshot,
                     log_store.clone(),
                     self.scan_config.clone(),
-                );
+                )
+                .await?;
                 let task_parameters = self.task_parameters.clone();
 
                 futures::stream::iter(bins)
@@ -974,11 +983,12 @@ impl MergePlan {
                     object_store,
                 )?);
                 let task_parameters = self.task_parameters.clone();
-                let scan_factory = SelectedFileScanFactory::new(
+                let scan_factory = SelectedFileScanFactory::try_new(
                     snapshot,
                     log_store.clone(),
                     self.scan_config.clone(),
-                );
+                )
+                .await?;
 
                 // For each rewrite evaluate the predicate and then modify each expression
                 // to either compute the new value or obtain the old one then write these batches
@@ -1072,7 +1082,7 @@ impl MergePlan {
                         self.task_parameters.input_parameters.clone().try_into()?,
                     )
                     .await?;
-                snapshot = commit.snapshot().snapshot;
+                snapshot = commit.snapshot().snapshot().as_ref().clone();
                 commits_made += 1;
             }
 
@@ -1099,7 +1109,7 @@ impl MergePlan {
 pub async fn create_merge_plan(
     log_store: &dyn LogStore,
     optimize_type: OptimizeType,
-    snapshot: &EagerSnapshot,
+    snapshot: &Snapshot,
     filters: &[FilterLiteral<'_>],
     target_size: Option<NonZeroU64>,
     writer_properties: DeltaWriterProperties,
@@ -1124,7 +1134,7 @@ pub async fn create_merge_plan(
 async fn create_merge_plan_with_deleted_rows_ratio(
     log_store: &dyn LogStore,
     optimize_type: OptimizeType,
-    snapshot: &EagerSnapshot,
+    snapshot: &Snapshot,
     filters: &[FilterLiteral<'_>],
     target_size: Option<NonZeroU64>,
     max_deleted_rows_ratio: f64,
@@ -1348,7 +1358,7 @@ fn exceeds_deleted_rows_ratio(file: &LogicalFileView, max_ratio: f64) -> bool {
 
 async fn build_compaction_plan(
     log_store: &dyn LogStore,
-    snapshot: &EagerSnapshot,
+    snapshot: &Snapshot,
     filters: &[FilterLiteral<'_>],
     target_size: NonZeroU64,
     max_deleted_rows_ratio: f64,
@@ -1477,7 +1487,7 @@ fn validate_zorder_column(schema: &StructType, column: &str) -> Result<(), Delta
 async fn build_zorder_plan(
     log_store: &dyn LogStore,
     zorder_columns: Vec<String>,
-    snapshot: &EagerSnapshot,
+    snapshot: &Snapshot,
     partition_keys: &[String],
     filters: &[FilterLiteral<'_>],
     max_input_bytes_per_bin: Option<NonZeroU64>,
@@ -1740,18 +1750,19 @@ mod compact_planner_tests {
             .table_builder()?
             .load()
             .await?;
-        let snapshot = table.snapshot()?.snapshot();
-        let adds: Vec<_> = snapshot
-            .try_log_data()?
-            .iter()
-            .map(|file| file.to_add())
-            .collect();
+        let eager = table.eager_snapshot().await?;
+        let snapshot = eager.snapshot();
+        let adds: Vec<_> = eager.log_data().iter().map(|file| file.to_add()).collect();
         let bin_file = adds
             .iter()
             .find(|add| add.partition_values["x"].as_deref() == Some("B B"))
             .expect("file for partition B B");
-        let factory =
-            SelectedFileScanFactory::new(snapshot, table.log_store(), DeltaScanConfig::default());
+        let factory = SelectedFileScanFactory::try_new(
+            snapshot,
+            table.log_store(),
+            DeltaScanConfig::default(),
+        )
+        .await?;
         let bin = MergeBin::from_file(bin_file.clone());
         let provider = factory.provider_for(&bin)?;
 

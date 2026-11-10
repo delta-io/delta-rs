@@ -43,7 +43,8 @@ use deltalake::errors::DeltaTableError;
 use deltalake::kernel::scalars::ScalarExt;
 use deltalake::kernel::transaction::{CommitBuilder, CommitProperties, TableReference};
 use deltalake::kernel::{
-    Action, Add, EagerSnapshot, IsolationLevel, LogicalFileView, Remove, Transaction, Version,
+    Action, Add, EagerSnapshot, IsolationLevel, LogicalFileView, MetadataExt as _, Remove,
+    Snapshot, Transaction, Version,
 };
 use deltalake::logstore::LogStoreRef;
 use deltalake::logstore::{IORuntime, ObjectStoreRef};
@@ -354,7 +355,7 @@ impl RawDeltaTable {
         self.with_table(|t| Ok(t.log_store().object_store().clone()))
     }
 
-    fn cloned_state(&self) -> PyResult<EagerSnapshot> {
+    fn cloned_state(&self) -> PyResult<Arc<Snapshot>> {
         self.with_table(|t| {
             t.snapshot()
                 .map(|snapshot| snapshot.snapshot())
@@ -394,6 +395,15 @@ impl RawDeltaTable {
         self.with_table(|t| Ok(t.snapshot().map_err(PythonError::from)?.schema().clone()))
     }
 
+    /// The active files of the loaded table version, read from the log into memory.
+    fn eager_state(&self) -> PyResult<EagerSnapshot> {
+        self.with_table(|t| {
+            rt().block_on(t.eager_snapshot())
+                .map_err(PythonError::from)
+                .map_err(PyErr::from)
+        })
+    }
+
     /// Clone both the table handle and its snapshot state under a single lock acquisition.
     ///
     /// This avoids a TOCTOU gap that could occur if we called `with_table` and `cloned_state`
@@ -402,7 +412,7 @@ impl RawDeltaTable {
     /// The full `DeltaTable` clone is needed so the caller can call
     /// `update_datafusion_session` (which registers object stores) outside the Mutex guard —
     /// holding the Mutex across async work would risk deadlocks.
-    fn cloned_table_and_state(&self) -> PyResult<(deltalake::DeltaTable, EagerSnapshot)> {
+    fn cloned_table_and_state(&self) -> PyResult<(deltalake::DeltaTable, Arc<Snapshot>)> {
         match self._table.lock() {
             Ok(table) => {
                 let state = table
@@ -666,10 +676,9 @@ impl RawDeltaTable {
                 })
             } else {
                 match self._table.lock() {
-                    Ok(table) => Ok(table
-                        .get_file_uris()
+                    Ok(table) => Ok(rt()
+                        .block_on(table.get_file_uris())
                         .map_err(PythonError::from)?
-                        .map(|f| f.to_string())
                         .collect()),
                     Err(e) => Err(PyRuntimeError::new_err(e.to_string())),
                 }
@@ -680,32 +689,37 @@ impl RawDeltaTable {
     #[pyo3(signature = (file_pruning_predicate=None))]
     pub fn file_uris(
         &self,
+        py: Python,
         file_pruning_predicate: Option<PyFilePruningPredicate>,
     ) -> PyResult<Vec<String>> {
         let filter = self.resolve_files_predicate(file_pruning_predicate)?;
-        if let Some(filter) = filter {
-            self.with_table(|t| {
-                rt().block_on(async {
-                    let paths: Vec<_> = t
-                        .get_active_add_actions_by_predicate(Some(filter.clone()))
-                        .map_ok(|view| view.object_store_path())
-                        .try_collect()
-                        .await
-                        .map_err(PythonError::from)?;
-                    Ok(paths
-                        .iter()
-                        .map(|path| t.log_store().to_uri(path))
-                        .collect())
+        // The files are read from the log, so release the GIL while reading.
+        py.detach(|| {
+            if let Some(filter) = filter {
+                self.with_table(|t| {
+                    rt().block_on(async {
+                        let paths: Vec<_> = t
+                            .get_active_add_actions_by_predicate(Some(filter.clone()))
+                            .map_ok(|view| view.object_store_path())
+                            .try_collect()
+                            .await
+                            .map_err(PythonError::from)?;
+                        Ok(paths
+                            .iter()
+                            .map(|path| t.log_store().to_uri(path))
+                            .collect())
+                    })
                 })
-            })
-        } else {
-            self.with_table(|t| {
-                Ok(t.get_file_uris()
-                    .map_err(PythonError::from)
-                    .map_err(PyErr::from)?
-                    .collect::<Vec<String>>())
-            })
-        }
+            } else {
+                self.with_table(|t| {
+                    Ok(rt()
+                        .block_on(t.get_file_uris())
+                        .map_err(PythonError::from)
+                        .map_err(PyErr::from)?
+                        .collect::<Vec<String>>())
+                })
+            }
+        })
     }
 
     #[getter]
@@ -1530,7 +1544,8 @@ impl RawDeltaTable {
             )))?;
         };
 
-        self.cloned_state()?
+        // The files are read from the log, so release the GIL while reading.
+        py.detach(|| self.eager_state())?
             .log_data()
             .iter()
             .filter_map(|f| {
@@ -1858,25 +1873,24 @@ impl RawDeltaTable {
 
         Ok(())
     }
-    pub fn get_add_actions(&self, flatten: bool) -> PyResult<Arro3Table> {
-        let table: PyTable = self.with_table(|t| -> PyResult<PyTable> {
-            let state = t.snapshot().map_err(PythonError::from)?;
-            let mut batches = state
-                .add_actions_batches(flatten)
-                .map_err(PythonError::from)?;
+    pub fn get_add_actions(&self, py: Python, flatten: bool) -> PyResult<Arro3Table> {
+        // The files are read from the log, so release the GIL while reading.
+        let state = py.detach(|| self.eager_state())?;
+        let mut batches = state
+            .add_actions_batches(flatten)
+            .map_err(PythonError::from)?;
 
-            // Preserve schema on empty tables by materializing a single empty batch.
-            if batches.is_empty() {
-                batches.push(
-                    state
-                        .add_actions_table(flatten)
-                        .map_err(PythonError::from)?,
-                );
-            }
+        // Preserve schema on empty tables by materializing a single empty batch.
+        if batches.is_empty() {
+            batches.push(
+                state
+                    .add_actions_table(flatten)
+                    .map_err(PythonError::from)?,
+            );
+        }
 
-            let schema = batches[0].schema_ref().clone();
-            PyTable::try_new(batches, schema)
-        })?;
+        let schema = batches[0].schema_ref().clone();
+        let table = PyTable::try_new(batches, schema)?;
         Ok(table.into())
     }
 

@@ -611,7 +611,7 @@ async fn test_optimize_non_partitioned_table() -> Result<(), Box<dyn Error>> {
     .await?;
 
     let version = dt.version().unwrap();
-    assert_eq!(dt.snapshot().unwrap().log_data().num_files(), 5);
+    assert_eq!(dt.eager_snapshot().await.unwrap().log_data().num_files(), 5);
 
     let optimize = dt
         .optimize()
@@ -623,7 +623,7 @@ async fn test_optimize_non_partitioned_table() -> Result<(), Box<dyn Error>> {
     assert_eq!(metrics.num_files_removed, 4);
     assert_eq!(metrics.total_considered_files, 5);
     assert_eq!(metrics.partitions_optimized, 1);
-    assert_eq!(dt.snapshot().unwrap().log_data().num_files(), 2);
+    assert_eq!(dt.eager_snapshot().await.unwrap().log_data().num_files(), 2);
 
     let commit_info: Vec<_> = dt.history(Some(1)).try_collect().await?;
     let last_commit = &commit_info[0];
@@ -844,7 +844,7 @@ async fn test_optimize_with_partitions() -> Result<(), Box<dyn Error>> {
     assert_eq!(version + 1, dt.version().unwrap());
     assert_eq!(metrics.num_files_added, 1);
     assert_eq!(metrics.num_files_removed, 2);
-    assert_eq!(dt.snapshot().unwrap().log_data().num_files(), 3);
+    assert_eq!(dt.eager_snapshot().await.unwrap().log_data().num_files(), 3);
 
     let partition_adds = dt
         .get_active_add_actions_by_partitions(&filter)
@@ -1052,7 +1052,13 @@ async fn test_conflict_for_remove_actions() -> Result<(), Box<dyn Error>> {
     let uri = context.tmp_dir.path().to_str().to_owned().unwrap();
     let table_url = ensure_table_uri(uri).unwrap();
     let other_dt = deltalake_core::open_table(table_url).await?;
-    let add = &other_dt.snapshot()?.log_data().into_iter().next().unwrap();
+    let add = &other_dt
+        .eager_snapshot()
+        .await?
+        .log_data()
+        .into_iter()
+        .next()
+        .unwrap();
     let remove = add.remove_action(true);
 
     let operation = DeltaOperation::Delete { predicate: None };
@@ -1237,7 +1243,8 @@ async fn test_conflict_for_remove_actions_with_commit_interval() -> Result<(), B
     // two bins in one partition, which commit in snapshot file order (newest first):
     // [x=4, x=3] then [x=2, x=1]
     let sizes: Vec<u64> = dt
-        .snapshot()?
+        .eager_snapshot()
+        .await?
         .log_data()
         .into_iter()
         .map(|add| u64::try_from(add.size()).unwrap())
@@ -1647,7 +1654,13 @@ async fn test_compact_rewrite_is_unbounded_and_idempotent() -> Result<(), Box<dy
     )
     .await?;
 
-    let source_adds: Vec<_> = dt.snapshot().unwrap().log_data().into_iter().collect();
+    let source_adds: Vec<_> = dt
+        .eager_snapshot()
+        .await
+        .unwrap()
+        .log_data()
+        .into_iter()
+        .collect();
     assert_eq!(source_adds.len(), 2);
     let source_total_size: u64 = source_adds
         .iter()
@@ -2694,16 +2707,22 @@ async fn test_optimize_spark_written_nullable_nested_field() -> Result<(), Box<d
     }
 
     let table = open_table(table_url).await?;
-    assert_eq!(table.snapshot()?.log_data().num_files(), 2);
+    assert_eq!(table.eager_snapshot().await?.log_data().num_files(), 2);
 
     let (table, metrics) = table.optimize().await?;
 
     assert_eq!(metrics.num_files_added, 1);
     assert_eq!(metrics.num_files_removed, 2);
-    assert_eq!(table.snapshot()?.log_data().num_files(), 1);
+    assert_eq!(table.eager_snapshot().await?.log_data().num_files(), 1);
 
     // Verify the compacted file preserved all rows.
-    let file = table.snapshot()?.log_data().into_iter().next().unwrap();
+    let file = table
+        .eager_snapshot()
+        .await?
+        .log_data()
+        .into_iter()
+        .next()
+        .unwrap();
     let path =
         Path::parse(file.path().as_ref()).unwrap_or_else(|_| Path::from(file.path().as_ref()));
     let batch = read_parquet_file(&path, table.object_store()).await?;
@@ -2753,7 +2772,11 @@ async fn test_optimize_partition_values_with_special_characters() -> Result<(), 
         let (dt, metrics) = dt.optimize().await?;
         assert_eq!(metrics.num_files_removed, 2, "partition value {value:?}");
         assert_eq!(metrics.num_files_added, 1, "partition value {value:?}");
-        assert_eq!(dt.get_file_uris()?.count(), 1, "partition value {value:?}");
+        assert_eq!(
+            dt.get_file_uris().await?.count(),
+            1,
+            "partition value {value:?}"
+        );
     }
     Ok(())
 }
