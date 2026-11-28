@@ -228,10 +228,7 @@ pub async fn cleanup_expired_logs_for(
                 .or_default()
                 .insert(part);
         } else if let Some(caps) = CHECKPOINT_REGEX.captures(path) {
-            if let Some(version) = caps
-                .get(1)
-                .and_then(|v| v.as_str().parse::<Version>().ok())
-            {
+            if let Some(version) = caps.get(1).and_then(|v| v.as_str().parse::<Version>().ok()) {
                 complete_checkpoint_versions.insert(version);
             }
         }
