@@ -25,9 +25,9 @@ pub fn gc_is_enabled(snapshot: &EagerSnapshot) -> bool {
 
 /// Returns `true` when the error indicates that a referenced column is
 /// missing from the current plan schema.
-/// This occurs during `SchemaMode::Merge` when the input batch omits
-/// nullable columns added later by schema evolution. Other errors, such as
-/// SQL syntax errors or type mismatches, are still returned.
+/// This occurs during a schema overwrite when the input batch omits a column
+/// the expression references. Other errors, such as SQL syntax errors or type
+/// mismatches, are still returned.
 fn is_column_resolution_error(err: &crate::DeltaTableError) -> bool {
     let msg = err.to_string();
     // DataFusion emits "No field named ..." for unresolved column references
@@ -46,7 +46,6 @@ pub fn with_generated_columns(
     }
 
     // Preserve the full input projection.
-    // Missing base columns are handled later by schema evolution in `SchemaMode::Merge`.
     let mut projection: Vec<_> = plan
         .schema()
         .fields()
@@ -62,18 +61,16 @@ pub fn with_generated_columns(
 
         debug!("Adding missing generated column {}.", name);
         // Try to resolve the generation expression against the current plan schema.
-        // In `SchemaMode::Merge`, the input batch may omit nullable columns
-        // referenced by the expression. In that case,
-        // parse_generated_column_expression fails because the column is not present yet.
-        // A typed NULL placeholder keeps the pipeline moving. Schema evolution adds
-        // the missing base columns as NULL later, and DataValidationExec evaluates
-        // NULL IS NOT DISTINCT FROM NULL as true.
+        // The caller casts the plan to the table schema first, which adds any missing
+        // table columns as NULL. A schema overwrite has no such cast, so the input may
+        // still omit columns referenced by the expression, and the generated column
+        // is then a typed NULL.
         let expr = match parse_generated_column_expression(plan.schema(), generated_col, session) {
             Ok(resolved) => resolved.alias(name),
             Err(ref err) if is_column_resolution_error(err) => {
                 debug!(
                     "Could not resolve generation expression for column {} ({}), \
-                     inserting NULL placeholder; schema evolution resolves it later.",
+                     inserting NULL placeholder.",
                     name, err
                 );
                 // Use the target data type from the table schema if available,

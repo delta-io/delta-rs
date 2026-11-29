@@ -34,8 +34,9 @@ use crate::delta_datafusion::{
 use crate::errors::{DeltaResult, DeltaTableError};
 use crate::kernel::schema::cast::{merge_arrow_schema, normalize_for_delta};
 use crate::kernel::{
-    Action, ActiveAddOptions, Add, AddStatsPolicy, DeletionVectorDescriptor, EagerSnapshot,
-    Metadata, Protocol, ProtocolExt as _, Remove, Snapshot, StructType, StructTypeExt,
+    Action, ActiveAddOptions, Add, AddStatsPolicy, DataCheck as _, DeletionVectorDescriptor,
+    EagerSnapshot, Metadata, Protocol, ProtocolExt as _, Remove, Snapshot, StructType,
+    StructTypeExt,
 };
 use crate::logstore::LogStoreRef;
 use crate::operations::cdc::{CDC_COLUMN_NAME, should_write_cdc};
@@ -287,22 +288,22 @@ pub(super) fn prepare_write(input: WritePreparationInput<'_>) -> DeltaResult<Pre
 
     let mut schema_drift = false;
 
-    let table_schema = if let Some(snapshot) = snapshot {
-        snapshot.arrow_schema()
-    } else {
-        normalize_for_delta(source.schema().inner())
+    // Determine which columns need to be generated.
+    // The source may already include data for generated columns.
+    let generated_columns = match snapshot {
+        Some(snapshot) if gc_is_enabled(snapshot) => snapshot
+            .schema()
+            .get_generated_columns()?
+            .into_iter()
+            .filter(|column| {
+                source
+                    .schema()
+                    .field_with_unqualified_name(column.get_name())
+                    .is_err()
+            })
+            .collect(),
+        _ => Vec::new(),
     };
-
-    if let Some(snapshot) = snapshot
-        && gc_is_enabled(snapshot)
-    {
-        source = with_generated_columns(
-            session,
-            source,
-            &table_schema,
-            &snapshot.schema().get_generated_columns()?,
-        )?;
-    }
 
     let source_schema: Arc<Schema> = normalize_for_delta(source.schema().inner());
     if !Arc::ptr_eq(&source_schema, source.schema().inner()) {
@@ -332,6 +333,21 @@ pub(super) fn prepare_write(input: WritePreparationInput<'_>) -> DeltaResult<Pre
     let mut new_schema = None;
     if let Some(snapshot) = snapshot {
         let table_schema = snapshot.input_schema();
+        let source_schema = if generated_columns.is_empty() {
+            source_schema.clone()
+        } else {
+            // Resolve the schema with generated columns included.
+            let mut fields = source_schema.fields().to_vec();
+            for column in &generated_columns {
+                fields.push(Arc::new(
+                    table_schema.field_with_name(column.get_name())?.clone(),
+                ));
+            }
+            Arc::new(Schema::new_with_metadata(
+                fields,
+                source_schema.metadata().clone(),
+            ))
+        };
 
         if let Err(schema_err) = try_cast_schema(source_schema.fields(), table_schema.fields()) {
             schema_drift = true;
@@ -369,7 +385,10 @@ pub(super) fn prepare_write(input: WritePreparationInput<'_>) -> DeltaResult<Pre
                     )
                     .alias(field.name()),
                 );
-            } else {
+            } else if !generated_columns
+                .iter()
+                .any(|column| column.get_name() == field.name())
+            {
                 schema_evolution_projection.push(
                     cast(
                         lit(ScalarValue::Null).alias(field.name()),
@@ -382,6 +401,27 @@ pub(super) fn prepare_write(input: WritePreparationInput<'_>) -> DeltaResult<Pre
         source = LogicalPlanBuilder::new(source)
             .project(schema_evolution_projection)?
             .build()?;
+    }
+
+    if let Some(snapshot) = snapshot
+        && !generated_columns.is_empty()
+    {
+        source = with_generated_columns(
+            session,
+            source,
+            &snapshot.arrow_schema(),
+            &generated_columns,
+        )?;
+        if let Some(new_schema) = new_schema.as_ref() {
+            // Generated columns are appended, so restore the table's column order.
+            let table_order = new_schema
+                .fields()
+                .iter()
+                .map(|field| Expr::Column(Column::from_name(field.name())));
+            source = LogicalPlanBuilder::new(source)
+                .project(table_order)?
+                .build()?;
+        }
     }
 
     // Validate the effective partition columns against the prepared writer input.
