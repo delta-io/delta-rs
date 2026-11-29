@@ -164,4 +164,39 @@ pub fn logstore_factories() -> LogStoreFactoryRegistry {
 }
 
 #[cfg(test)]
-mod tests {}
+mod tests {
+    use super::*;
+    use crate::{DeltaTableBuilder, ensure_table_uri};
+
+    // A commit is acknowledged as soon as the store returns, so a local store must sync
+    // files and their directories before returning, as object stores do (#4934).
+    // `LocalFileSystem` prints that setting in its `Debug` output.
+    fn assert_syncs_writes(store: &DynObjectStore) {
+        let debug = format!("{store:?}");
+        assert!(
+            debug.contains("fsync: true"),
+            "local store does not sync writes: {debug}"
+        );
+    }
+
+    #[test]
+    fn file_url_store_syncs_writes() {
+        let dir = tempfile::tempdir().unwrap();
+        let url = Url::from_directory_path(dir.path()).unwrap();
+        let (store, _) = DefaultObjectStoreFactory::default()
+            .parse_url_opts(&url, &StorageConfig::default())
+            .unwrap();
+        assert_syncs_writes(store.as_ref());
+    }
+
+    #[test]
+    fn plain_path_table_store_syncs_writes() {
+        let dir = tempfile::tempdir().unwrap();
+        let url = ensure_table_uri(dir.path().to_str().unwrap()).unwrap();
+        let log_store = DeltaTableBuilder::from_url(url)
+            .unwrap()
+            .build_storage()
+            .unwrap();
+        assert_syncs_writes(log_store.root_object_store().as_ref());
+    }
+}
