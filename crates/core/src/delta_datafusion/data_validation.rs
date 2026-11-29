@@ -402,6 +402,16 @@ fn col_expr(path: &[String]) -> Option<Expr> {
     Some(iter.fold(ident(base), |acc, n| acc.field(n)))
 }
 
+/// Field metadata key that records the original `CHAR(n)` or `VARCHAR(n)` type string.
+///
+/// Spark does not persist `char`/`varchar` as distinct types. It replaces them with
+/// `string` and stores the original type in the field metadata under this key, as the
+/// value of `DataType.catalogString` (for example `"varchar(5)"`). When this key is present
+/// on a string field, the write path reads the value to enforce the length limit.
+///
+/// The key is defined as `CHAR_VARCHAR_TYPE_STRING_METADATA_KEY` in Spark's
+/// `CharVarcharUtils`:
+/// <https://github.com/apache/spark/blob/master/sql/catalyst/src/main/scala/org/apache/spark/sql/catalyst/util/CharVarcharUtils.scala>
 pub(crate) const CHAR_VARCHAR_TYPE_KEY: &str = "__CHAR_VARCHAR_TYPE_STRING";
 
 fn parse_char_varchar_length(type_string: &str) -> Option<i64> {
