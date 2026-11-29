@@ -1483,6 +1483,56 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_write_enforces_spark_char_varchar_length() {
+        let schema: StructType = serde_json::from_value(json!({
+            "type": "struct",
+            "fields": [
+                {"name": "name", "type": "string", "nullable": true,
+                 "metadata": {"__CHAR_VARCHAR_TYPE_STRING": "varchar(5)"}},
+            ]
+        }))
+        .unwrap();
+        let table = DeltaTable::new_in_memory()
+            .create()
+            .with_columns(schema.fields().cloned())
+            .await
+            .unwrap();
+        let arrow_schema = Arc::new(ArrowSchema::new(vec![Field::new(
+            "name",
+            DataType::Utf8,
+            true,
+        )]));
+        let batch = |values: Vec<Option<&str>>| {
+            RecordBatch::try_new(
+                arrow_schema.clone(),
+                vec![Arc::new(StringArray::from(values))],
+            )
+            .unwrap()
+        };
+
+        let table = table
+            .write(vec![batch(vec![
+                Some("hello"),
+                Some("hello"),
+                None,
+                Some("hi     "),
+            ])])
+            .await
+            .unwrap();
+        assert_eq!(table.version(), Some(1));
+
+        let err = table
+            .write(vec![batch(vec![Some("toolong")])])
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("varchar(5) column `name`"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[tokio::test]
     async fn test_merge_schema_preserves_existing_field_metadata() {
         let schema: StructType = serde_json::from_value(json!({
             "type": "struct",
