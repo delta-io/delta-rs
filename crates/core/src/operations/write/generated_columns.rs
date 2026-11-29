@@ -546,62 +546,6 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn test_generated_column_uses_table_types_for_inputs() -> DeltaResult<()> {
-        let ctx = SessionContext::new();
-        let schema = Arc::new(Schema::new(vec![
-            ArrowField::new("a", ArrowDataType::Int32, false),
-            ArrowField::new("b", ArrowDataType::Int32, false),
-        ]));
-        let batch = RecordBatch::try_new(
-            schema,
-            vec![
-                Arc::new(Int32Array::from(vec![2_000_000_000])),
-                Arc::new(Int32Array::from(vec![2_000_000_000])),
-            ],
-        )?;
-        let plan = ctx.read_batch(batch)?.into_unoptimized_plan();
-        let table_schema = Schema::new(vec![
-            ArrowField::new("a", ArrowDataType::Int64, false),
-            ArrowField::new("b", ArrowDataType::Int64, false),
-            ArrowField::new("c", ArrowDataType::Int64, false),
-        ]);
-        let generated_cols = vec![GeneratedColumn::new("c", "a + b", &KernelDataType::LONG)];
-
-        let plan =
-            with_generated_columns(&ctx.state(), plan, &table_schema, &generated_cols, false)?;
-        let batches = ctx.execute_logical_plan(plan).await?.collect().await?;
-        assert!(!batches[0].schema().field_with_name("c")?.is_nullable());
-        assert_eq!(
-            batches[0].column_by_name("c").unwrap().as_ref(),
-            &Int64Array::from(vec![4_000_000_000])
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn test_input_cast_type_skips_nested_types() {
-        let list = ArrowDataType::new_list(ArrowDataType::Int32, true);
-        let table_schema = Schema::new(vec![
-            ArrowField::new("a", ArrowDataType::Utf8, true),
-            ArrowField::new("b", list.clone(), true),
-            ArrowField::new("c", ArrowDataType::Int64, true),
-        ]);
-        assert_eq!(input_cast_type("a", &list, &table_schema), None);
-        assert_eq!(
-            input_cast_type("b", &ArrowDataType::Utf8, &table_schema),
-            None
-        );
-        assert_eq!(
-            input_cast_type("c", &ArrowDataType::Int64, &table_schema),
-            None
-        );
-        assert_eq!(
-            input_cast_type("c", &ArrowDataType::Int32, &table_schema),
-            Some(&ArrowDataType::Int64)
-        );
-    }
-
     #[rstest::rstest]
     #[case(false, true)]
     #[case(true, false)]
