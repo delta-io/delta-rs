@@ -4,7 +4,7 @@ use std::str::FromStr;
 
 use delta_kernel::schema::{DataType, StructField};
 use delta_kernel::table_features::TableFeature;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::TableProperty;
 use crate::kernel::{DeltaResult, error::Error};
@@ -1206,8 +1206,12 @@ pub struct CommitInfo {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub read_version: Option<Version>,
 
-    /// The isolation level of the commit
-    #[serde(skip_serializing_if = "Option::is_none")]
+    /// The isolation level of the commit; `None` if absent or not a level this crate models
+    #[serde(
+        default,
+        deserialize_with = "deserialize_isolation_level",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub isolation_level: Option<IsolationLevel>,
 
     /// TODO
@@ -1229,6 +1233,16 @@ pub struct CommitInfo {
     /// User defined metadata
     #[serde(skip_serializing_if = "Option::is_none")]
     pub user_metadata: Option<String>,
+}
+
+/// `commitInfo` may hold any valid JSON (PROTOCOL.md), and other engines write isolation levels
+/// this crate does not model, so an unrecognized value reads as `None` rather than an error.
+fn deserialize_isolation_level<'de, D>(deserializer: D) -> Result<Option<IsolationLevel>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let value = Option::<serde_json::Value>::deserialize(deserializer)?;
+    Ok(value.and_then(|value| IsolationLevel::deserialize(value).ok()))
 }
 
 /// The domain metadata action contains a configuration (string) for a named metadata domain
@@ -1907,5 +1921,33 @@ mod tests {
             result.writer_features.unwrap(),
             HashSet::from([TableFeature::TimestampWithoutTimezone])
         );
+    }
+
+    #[test]
+    fn test_action_commit_info_unknown_isolation_level_is_none() {
+        let action: crate::kernel::Action = serde_json::from_str(
+            r#"{"commitInfo":{"operation":"WRITE","isolationLevel":"ReadCommitted","isBlindAppend":true}}"#,
+        )
+        .unwrap();
+        let crate::kernel::Action::CommitInfo(info) = action else {
+            panic!("expected a commitInfo action");
+        };
+        assert_eq!(info.isolation_level, None);
+        assert!(!info.info.contains_key("isolationLevel"));
+        assert_eq!(info.operation.as_deref(), Some("WRITE"));
+        assert_eq!(info.is_blind_append, Some(true));
+    }
+
+    #[test]
+    fn test_commit_info_known_isolation_levels() {
+        for (name, expected) in [
+            ("Serializable", IsolationLevel::Serializable),
+            ("WriteSerializable", IsolationLevel::WriteSerializable),
+            ("SnapshotIsolation", IsolationLevel::SnapshotIsolation),
+        ] {
+            let info: CommitInfo =
+                serde_json::from_value(serde_json::json!({ "isolationLevel": name })).unwrap();
+            assert_eq!(info.isolation_level, Some(expected));
+        }
     }
 }

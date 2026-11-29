@@ -107,6 +107,27 @@ make build-docs
 
 Pull requests should be in lower case and conform to [conventional commits](https://www.conventionalcommits.org/en/v1.0.0/#summary).
 
+### Bug fixes: reproduction commit, then fix commit
+
+For bug fixes, we strongly encourage splitting the PR into two commits, in this order:
+
+1. **Reproduction test.** Add a test that fails on the current code and demonstrates the broken behavior. Use a `test(...)` commit type. The commit body should state that the test is expected to fail and describe how it fails. CI will be red at this commit; that is intentional.
+2. **Fix.** Change the implementation so the reproduction test passes. Use a `fix(...)` commit type. Leave the reproduction test unchanged in this commit unless it was wrong, and if it was, say why in the commit message.
+
+This lets reviewers confirm the failure on its own, then check that the fix addresses exactly that failure. A PR where the test and the fix land together makes that check much harder.
+
+### Write the reproduction at the lowest test level that works
+
+Tests should use the fewest capabilities needed to show the behavior. Smaller tests are faster in CI and locally, and they make the failure easier to read. Pick the first level in this list that can reproduce the bug:
+
+1. **Rust unit test** in a `#[cfg(test)]` module next to the code. Prefer this when the behavior lives in one module or function. Use a plain `#[test]` instead of `#[tokio::test]` when nothing is async, and build inputs in memory rather than writing tables to disk.
+2. **deltalake-core integration test** in `crates/core/tests/`. Use this when the bug needs a real table, or spans several modules through the public API.
+3. **Other Rust crates** (for example `crates/aws`, `crates/datafusion` or `crates/catalog-*`). Use the crate that owns the bug, and do not add the test to a higher-level crate if the owner crate can run it.
+4. **Python unit test** in `python/tests/`. Use this only when the bug is in the Python-visible behavior: pyo3 conversion, Python argument handling, or Python API defaults. If the same behavior can be asserted in Rust, write the Rust test.
+5. **Integration tests needing external services** (PySpark, cloud or LocalStack backends, lakeFS). Use these only when the bug needs that system, such as reproducing a Spark interoperability issue or a backend-specific response.
+
+Before writing a higher-level test, check whether a lower level can show the same failure. A reviewer should be able to tell from the test's location why it is at that level.
+
 ### Sign your work
 The sign-off is a simple line at the end of the explanation for the patch. Your signature certifies that you wrote the patch or otherwise have the right to pass it on as an open-source patch. The rules are pretty simple: if you can certify the below (from [developercertificate.org](https://developercertificate.org)):
 
