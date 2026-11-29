@@ -13,9 +13,11 @@ mod writer;
 use arrow_schema::{ArrowError, SchemaRef};
 use chrono::{DateTime, Duration, FixedOffset, Utc};
 use datafusion_ffi::table_provider::FFI_TableProvider;
+use delta_kernel::actions::deletion_vector::DeletionVectorDescriptor as KernelDeletionVectorDescriptor;
 use delta_kernel::expressions::{PredicateRef, Scalar};
 use delta_kernel::schema::{MetadataValue, StructField};
-use delta_kernel::table_properties::DataSkippingNumIndexedCols;
+use delta_kernel::table_features::TableFeature;
+use delta_kernel::table_properties::{DataSkippingNumIndexedCols, TableProperties};
 use deltalake::arrow::{
     self,
     datatypes::{DataType as ArrowDataType, Schema as ArrowSchema},
@@ -42,8 +44,8 @@ use deltalake::errors::DeltaTableError;
 use deltalake::kernel::scalars::ScalarExt;
 use deltalake::kernel::transaction::{CommitBuilder, CommitProperties, TableReference};
 use deltalake::kernel::{
-    Action, Add, EagerSnapshot, IsolationLevel, LogicalFileView, MetadataExt as _, Remove,
-    Transaction, Version,
+    Action, Add, DeletionVectorDescriptor, EagerSnapshot, IsolationLevel, LogicalFileView,
+    MetadataExt as _, Remove, StorageType, Transaction, Version,
 };
 use deltalake::logstore::LogStoreRef;
 use deltalake::logstore::{IORuntime, ObjectStoreRef};
@@ -419,6 +421,46 @@ impl RawDeltaTable {
 
     fn log_store(&self) -> PyResult<LogStoreRef> {
         self.with_table(|t| Ok(t.log_store().clone()))
+    }
+
+    /// Deletion vectors of the live files targeted by removes that do not name one, keyed by path.
+    fn live_deletion_vectors(
+        &self,
+        actions: &[Action],
+    ) -> PyResult<HashMap<String, DeletionVectorDescriptor>> {
+        let paths: HashSet<&str> = actions
+            .iter()
+            .filter_map(|action| match action {
+                Action::Remove(remove) if remove.deletion_vector.is_none() => {
+                    Some(remove.path.as_str())
+                }
+                _ => None,
+            })
+            .collect();
+        if paths.is_empty() {
+            return Ok(HashMap::new());
+        }
+
+        let state = self.cloned_state()?;
+        let log_store = self.log_store()?;
+        let live = rt()
+            .block_on(
+                state
+                    .file_views(&log_store, None)
+                    .try_filter_map(|file| {
+                        let path = file.path();
+                        let entry = if paths.contains(path.as_ref()) {
+                            file.deletion_vector_descriptor()
+                                .map(|dv| (path.into_owned(), dv))
+                        } else {
+                            None
+                        };
+                        futures::future::ready(Ok(entry))
+                    })
+                    .try_collect(),
+            )
+            .map_err(PythonError::from)?;
+        Ok(live)
     }
 
     fn set_state(&self, state: Option<DeltaTableState>) -> PyResult<()> {
@@ -1664,37 +1706,47 @@ impl RawDeltaTable {
         py.detach(|| {
             let mode = mode.parse().map_err(PythonError::from)?;
 
-            let existing_schema = self.with_table(|t| {
-                let snapshot = t.snapshot().map_err(PythonError::from)?;
-                Ok(snapshot.schema().clone())
-            })?;
+            let (existing_schema, deletion_vectors_supported, deletion_vectors_enabled) =
+                self.with_table(|t| {
+                    let snapshot = t.snapshot().map_err(PythonError::from)?;
+                    let config = snapshot.snapshot().table_configuration();
+                    Ok((
+                        snapshot.schema().clone(),
+                        config.is_feature_supported(&TableFeature::DeletionVectors),
+                        config.is_feature_enabled(&TableFeature::DeletionVectors),
+                    ))
+                })?;
 
-            let mut add_paths = HashSet::new();
-            let mut remove_paths = HashSet::new();
             let mut commit_actions: Vec<Action> = actions
                 .iter()
                 .map(|action| match action {
-                    PyFileAction::Add(add) => {
-                        add_paths.insert(add.path.as_str());
-                        Action::Add(add.into())
-                    }
-                    PyFileAction::Remove(remove) => {
-                        remove_paths.insert(remove.path.as_str());
-                        Action::Remove(remove.into())
-                    }
+                    PyFileAction::Add(add) => Action::Add(add.into()),
+                    PyFileAction::Remove(remove) => Action::Remove(remove.into()),
                 })
                 .collect();
 
-            if let Some(path) = add_paths.intersection(&remove_paths).next() {
-                return Err(PyValueError::new_err(format!(
-                    "Cannot add and remove the same file path in one transaction: {path}"
-                )));
-            }
-            if !remove_paths.is_empty() && matches!(mode, SaveMode::Overwrite) {
+            let has_removes = commit_actions
+                .iter()
+                .any(|action| matches!(action, Action::Remove(_)));
+            if has_removes && matches!(mode, SaveMode::Overwrite) {
                 return Err(PyValueError::new_err(
                     "RemoveAction is not supported with mode='overwrite'; overwrite already removes the existing files that match the partition filters",
                 ));
             }
+
+            // Files can only carry deletion vectors when the protocol supports them, even if
+            // `delta.enableDeletionVectors` has since been turned off.
+            let live_deletion_vectors = if deletion_vectors_supported {
+                self.live_deletion_vectors(&commit_actions)?
+            } else {
+                HashMap::new()
+            };
+            prepare_write_file_actions(
+                &mut commit_actions,
+                &live_deletion_vectors,
+                deletion_vectors_enabled,
+            )
+            .map_err(PyValueError::new_err)?;
 
             match mode {
                 SaveMode::Overwrite => {
@@ -2732,6 +2784,8 @@ pub struct PyAddAction {
     modification_time: i64,
     data_change: bool,
     stats: Option<String>,
+    #[pyo3(default)]
+    deletion_vector: Option<PyDeletionVectorDescriptor>,
 }
 
 impl From<&PyAddAction> for Add {
@@ -2744,12 +2798,111 @@ impl From<&PyAddAction> for Add {
             data_change: action.data_change,
             stats: action.stats.clone(),
             tags: None,
-            deletion_vector: None,
+            deletion_vector: action.deletion_vector.clone().map(|dv| dv.0),
             base_row_id: None,
             default_row_commit_version: None,
             clustering_provider: None,
         }
     }
+}
+
+/// Returns the protocol `uniqueId` of a deletion vector: the storage type followed by the path
+/// or inline data, plus `@<offset>` when an offset is present.
+fn deletion_vector_unique_id(dv: &DeletionVectorDescriptor) -> String {
+    match dv.offset {
+        Some(offset) => format!("{}{}@{offset}", dv.storage_type, dv.path_or_inline_dv),
+        None => format!("{}{}", dv.storage_type, dv.path_or_inline_dv),
+    }
+}
+
+/// Checks the protocol requirements for an add that carries a deletion vector: the table must
+/// enable deletion vectors and the add stats must include `numRecords`.
+fn validate_deletion_vector_add(add: &Add, deletion_vectors_enabled: bool) -> Result<(), String> {
+    if add.deletion_vector.is_none() {
+        return Ok(());
+    }
+    if !deletion_vectors_enabled {
+        return Err(format!(
+            "Cannot add a file with a deletion vector unless the table supports the deletionVectors feature and sets delta.enableDeletionVectors=true: {}",
+            add.path
+        ));
+    }
+    let has_num_records = add
+        .stats
+        .as_deref()
+        .and_then(|stats| serde_json::from_str::<Value>(stats).ok())
+        .is_some_and(|stats| stats.get("numRecords").is_some_and(Value::is_u64));
+    if !has_num_records {
+        return Err(format!(
+            "An add with a deletion vector must include numRecords in its stats: {}",
+            add.path
+        ));
+    }
+    Ok(())
+}
+
+/// Validates the file actions of a write transaction and fills in missing deletion vectors.
+///
+/// A logical file is identified by its path and deletion vector `uniqueId`. A commit may hold at
+/// most one add and one remove per path, and an add and a remove of the same path must have
+/// different deletion vectors. A remove without a deletion vector takes the one of the live file
+/// at its path from `live_deletion_vectors`, so that it removes that logical file.
+fn prepare_write_file_actions(
+    actions: &mut [Action],
+    live_deletion_vectors: &HashMap<String, DeletionVectorDescriptor>,
+    deletion_vectors_enabled: bool,
+) -> Result<(), String> {
+    for action in actions.iter_mut() {
+        if let Action::Remove(remove) = action
+            && remove.deletion_vector.is_none()
+        {
+            remove.deletion_vector = live_deletion_vectors.get(&remove.path).cloned();
+        }
+    }
+
+    let mut adds: HashMap<&str, Option<String>> = HashMap::new();
+    let mut removes: HashMap<&str, Option<String>> = HashMap::new();
+    for action in actions.iter() {
+        match action {
+            Action::Add(add) => {
+                validate_deletion_vector_add(add, deletion_vectors_enabled)?;
+                let unique_id = add.deletion_vector.as_ref().map(deletion_vector_unique_id);
+                if adds.insert(&add.path, unique_id).is_some() {
+                    return Err(format!(
+                        "Cannot add the same file path more than once in one transaction: {}",
+                        add.path
+                    ));
+                }
+            }
+            Action::Remove(remove) => {
+                let unique_id = remove
+                    .deletion_vector
+                    .as_ref()
+                    .map(deletion_vector_unique_id);
+                if removes.insert(&remove.path, unique_id).is_some() {
+                    return Err(format!(
+                        "Cannot remove the same file path more than once in one transaction: {}",
+                        remove.path
+                    ));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let same_logical_file = actions.iter().find_map(|action| match action {
+        Action::Remove(remove) => {
+            let add_id = adds.get(remove.path.as_str())?;
+            (removes.get(remove.path.as_str()) == Some(add_id)).then_some(&remove.path)
+        }
+        _ => None,
+    });
+    if let Some(path) = same_logical_file {
+        return Err(format!(
+            "Cannot add and remove the same file path in one transaction unless their deletion vectors differ: {path}"
+        ));
+    }
+    Ok(())
 }
 
 #[derive(FromPyObject)]
@@ -2864,18 +3017,27 @@ pub struct PyRemoveAction {
     deletion_timestamp: i64,
     size: Option<i64>,
     partition_values: Option<HashMap<String, Option<String>>>,
+    deletion_vector: Option<PyDeletionVectorDescriptor>,
 }
 
 #[pymethods]
 impl PyRemoveAction {
     #[new]
-    #[pyo3(signature = (path, data_change, deletion_timestamp, size = None, partition_values = None))]
+    #[pyo3(signature = (
+        path,
+        data_change,
+        deletion_timestamp,
+        size = None,
+        partition_values = None,
+        deletion_vector = None,
+    ))]
     fn new(
         path: String,
         data_change: bool,
         deletion_timestamp: i64,
         size: Option<i64>,
         partition_values: Option<HashMap<String, Option<String>>>,
+        deletion_vector: Option<PyDeletionVectorDescriptor>,
     ) -> Self {
         Self {
             path,
@@ -2883,6 +3045,7 @@ impl PyRemoveAction {
             deletion_timestamp,
             size,
             partition_values,
+            deletion_vector,
         }
     }
 
@@ -2903,12 +3066,15 @@ impl PyRemoveAction {
             },
         );
         format!(
-            "RemoveAction(path={}, data_change={}, deletion_timestamp={}, size={}, partition_values={})",
+            "RemoveAction(path={}, data_change={}, deletion_timestamp={}, size={}, partition_values={}, deletion_vector={})",
             self.path,
             if self.data_change { "True" } else { "False" },
             self.deletion_timestamp,
             self.size.map_or("None".to_owned(), |n| n.to_string()),
             partition_values,
+            self.deletion_vector
+                .as_ref()
+                .map_or("None".to_owned(), |dv| dv.__repr__()),
         )
     }
 }
@@ -2924,8 +3090,98 @@ impl From<&PyRemoveAction> for Remove {
             ),
             partition_values: action.partition_values.clone(),
             size: action.size,
+            deletion_vector: action.deletion_vector.clone().map(|dv| dv.0),
             ..Default::default()
         }
+    }
+}
+
+/// Builds a deletion vector descriptor, checking its fields the same way the kernel does when
+/// reading one from the log.
+fn new_deletion_vector_descriptor(
+    storage_type: &str,
+    path_or_inline_dv: String,
+    size_in_bytes: i32,
+    cardinality: i64,
+    offset: Option<i32>,
+) -> Result<DeletionVectorDescriptor, String> {
+    let descriptor = DeletionVectorDescriptor {
+        storage_type: StorageType::from_str(storage_type).map_err(|err| err.to_string())?,
+        path_or_inline_dv,
+        offset,
+        size_in_bytes,
+        cardinality,
+    };
+    KernelDeletionVectorDescriptor::try_from(descriptor.clone()).map_err(|err| err.to_string())?;
+    Ok(descriptor)
+}
+
+/// Deletion vector descriptor of an `AddAction` or `RemoveAction`.
+#[derive(Clone, PartialEq)]
+#[pyclass(
+    name = "DeletionVectorDescriptor",
+    module = "deltalake._internal",
+    eq,
+    from_py_object
+)]
+pub struct PyDeletionVectorDescriptor(DeletionVectorDescriptor);
+
+#[pymethods]
+impl PyDeletionVectorDescriptor {
+    #[new]
+    #[pyo3(signature = (storage_type, path_or_inline_dv, size_in_bytes, cardinality, offset = None))]
+    fn new(
+        storage_type: &str,
+        path_or_inline_dv: String,
+        size_in_bytes: i32,
+        cardinality: i64,
+        offset: Option<i32>,
+    ) -> PyResult<Self> {
+        new_deletion_vector_descriptor(
+            storage_type,
+            path_or_inline_dv,
+            size_in_bytes,
+            cardinality,
+            offset,
+        )
+        .map(Self)
+        .map_err(PyValueError::new_err)
+    }
+
+    #[getter]
+    fn storage_type(&self) -> String {
+        self.0.storage_type.to_string()
+    }
+
+    #[getter]
+    fn path_or_inline_dv(&self) -> String {
+        self.0.path_or_inline_dv.clone()
+    }
+
+    #[getter]
+    fn offset(&self) -> Option<i32> {
+        self.0.offset
+    }
+
+    #[getter]
+    fn size_in_bytes(&self) -> i32 {
+        self.0.size_in_bytes
+    }
+
+    #[getter]
+    fn cardinality(&self) -> i64 {
+        self.0.cardinality
+    }
+
+    fn __repr__(&self) -> String {
+        format!(
+            "DeletionVectorDescriptor(storage_type={}, path_or_inline_dv={}, offset={}, size_in_bytes={}, cardinality={})",
+            self.0.storage_type,
+            self.0.path_or_inline_dv,
+            self.0.offset.map_or("None".to_owned(), |n| n.to_string()),
+            self.0.size_in_bytes,
+            self.0.cardinality,
+        )
     }
 }
 
@@ -3220,6 +3476,21 @@ fn create_table_with_add_actions(
     let schema = schema.as_ref().inner_type.clone();
 
     py.detach(|| {
+        // The created table enables deletion vectors only when its configuration does.
+        let deletion_vectors_enabled = configuration.as_ref().is_some_and(|config| {
+            let properties = TableProperties::from(
+                config
+                    .iter()
+                    .filter_map(|(key, value)| Some((key.as_str(), value.as_deref()?))),
+            );
+            properties.enable_deletion_vectors == Some(true)
+        });
+        let add_actions: Vec<Add> = add_actions.iter().map(Add::from).collect();
+        for add in &add_actions {
+            validate_deletion_vector_add(add, deletion_vectors_enabled)
+                .map_err(PyValueError::new_err)?;
+        }
+
         let table_url =
             deltalake::table::builder::ensure_table_uri(&table_uri).map_err(PythonError::from)?;
         let table = DeltaTableBuilder::from_url(table_url)
@@ -3232,7 +3503,7 @@ fn create_table_with_add_actions(
             .create()
             .with_columns(schema.fields().cloned())
             .with_partition_columns(partition_by)
-            .with_actions(add_actions.iter().map(|add| Action::Add(add.into())))
+            .with_actions(add_actions.into_iter().map(Action::Add))
             .with_save_mode(SaveMode::from_str(mode).map_err(PythonError::from)?);
 
         if let Some(name) = &name {
@@ -3379,6 +3650,7 @@ fn _internal(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<RawDeltaTableMetaData>()?;
     m.add_class::<PyTransaction>()?;
     m.add_class::<PyRemoveAction>()?;
+    m.add_class::<PyDeletionVectorDescriptor>()?;
     // There are issues with submodules, so we will expose them flat for now
     // See also: https://github.com/PyO3/pyo3/issues/759
     m.add_class::<schema::PrimitiveType>()?;
@@ -3459,5 +3731,143 @@ mod tests {
             other => panic!("expected list type, got {other:?}"),
         };
         assert!(!item_nullable);
+    }
+
+    fn dv(offset: Option<i32>) -> DeletionVectorDescriptor {
+        DeletionVectorDescriptor {
+            storage_type: StorageType::UuidRelativePath,
+            path_or_inline_dv: "vBn[lx{q8@P<9BNH/isA".to_string(),
+            offset,
+            size_in_bytes: 36,
+            cardinality: 2,
+        }
+    }
+
+    fn add(path: &str, deletion_vector: Option<DeletionVectorDescriptor>) -> Action {
+        Action::Add(Add {
+            path: path.to_string(),
+            stats: Some(r#"{"numRecords":10}"#.to_string()),
+            deletion_vector,
+            ..Default::default()
+        })
+    }
+
+    fn remove(path: &str, deletion_vector: Option<DeletionVectorDescriptor>) -> Action {
+        Action::Remove(Remove {
+            path: path.to_string(),
+            deletion_vector,
+            ..Default::default()
+        })
+    }
+
+    fn prepare(
+        mut actions: Vec<Action>,
+        live: &[(&str, DeletionVectorDescriptor)],
+        enabled: bool,
+    ) -> Result<Vec<Action>, String> {
+        let live = live
+            .iter()
+            .map(|(path, dv)| (path.to_string(), dv.clone()))
+            .collect();
+        prepare_write_file_actions(&mut actions, &live, enabled).map(|_| actions)
+    }
+
+    #[test]
+    fn test_deletion_vector_unique_id() {
+        assert_eq!(
+            deletion_vector_unique_id(&dv(None)),
+            "uvBn[lx{q8@P<9BNH/isA"
+        );
+        assert_eq!(
+            deletion_vector_unique_id(&dv(Some(1))),
+            "uvBn[lx{q8@P<9BNH/isA@1"
+        );
+    }
+
+    #[test]
+    fn test_prepare_rejects_same_path_add_and_remove_without_deletion_vectors() {
+        let err = prepare(vec![add("a", None), remove("a", None)], &[], true).unwrap_err();
+        assert!(err.contains("same file path"), "{err}");
+    }
+
+    #[test]
+    fn test_prepare_allows_same_path_with_different_deletion_vectors() {
+        prepare(vec![remove("a", None), add("a", Some(dv(None)))], &[], true).unwrap();
+        prepare(
+            vec![remove("a", Some(dv(Some(1)))), add("a", Some(dv(Some(2))))],
+            &[],
+            true,
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn test_prepare_rejects_more_than_one_action_of_a_kind_per_path() {
+        let adds = vec![add("a", None), add("a", Some(dv(None)))];
+        assert!(
+            prepare(adds, &[], true)
+                .unwrap_err()
+                .contains("add the same")
+        );
+        let removes = vec![remove("a", None), remove("a", Some(dv(None)))];
+        assert!(
+            prepare(removes, &[], true)
+                .unwrap_err()
+                .contains("remove the same")
+        );
+    }
+
+    #[test]
+    fn test_prepare_fills_in_live_deletion_vector_on_remove() {
+        let actions = prepare(
+            vec![remove("a", None), remove("b", None)],
+            &[("a", dv(Some(1)))],
+            false,
+        )
+        .unwrap();
+        let deletion_vectors: Vec<_> = actions
+            .iter()
+            .map(|action| match action {
+                Action::Remove(remove) => remove.deletion_vector.clone(),
+                other => panic!("unexpected action {other:?}"),
+            })
+            .collect();
+        assert_eq!(deletion_vectors, vec![Some(dv(Some(1))), None]);
+    }
+
+    #[test]
+    fn test_prepare_rejects_same_unique_id_after_fill_in() {
+        let actions = vec![remove("a", None), add("a", Some(dv(Some(1))))];
+        let err = prepare(actions, &[("a", dv(Some(1)))], true).unwrap_err();
+        assert!(err.contains("same file path"), "{err}");
+    }
+
+    #[test]
+    fn test_prepare_requires_enabled_deletion_vectors_for_add_only() {
+        let err = prepare(vec![add("a", Some(dv(None)))], &[], false).unwrap_err();
+        assert!(err.contains("delta.enableDeletionVectors"), "{err}");
+        prepare(vec![remove("a", Some(dv(None)))], &[], false).unwrap();
+    }
+
+    #[test]
+    fn test_prepare_requires_num_records_for_deletion_vector_add() {
+        for stats in [None, Some("{}"), Some(r#"{"numRecords":-1}"#)] {
+            let mut action = add("a", Some(dv(None)));
+            if let Action::Add(add) = &mut action {
+                add.stats = stats.map(str::to_string);
+            }
+            let err = prepare(vec![action], &[], true).unwrap_err();
+            assert!(err.contains("numRecords"), "{err}");
+        }
+    }
+
+    #[test]
+    fn test_new_deletion_vector_descriptor_validates_fields() {
+        let path = "vBn[lx{q8@P<9BNH/isA";
+        let descriptor = new_deletion_vector_descriptor("u", path.into(), 36, 2, Some(1));
+        assert_eq!(descriptor.unwrap(), dv(Some(1)));
+        assert!(new_deletion_vector_descriptor("x", path.into(), 36, 2, None).is_err());
+        let err = new_deletion_vector_descriptor("i", "AAAA".into(), 4, 1, Some(1)).unwrap_err();
+        assert!(err.contains("offset"), "{err}");
     }
 }

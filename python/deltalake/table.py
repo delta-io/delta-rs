@@ -1896,9 +1896,16 @@ class DeltaTable:
         Files referenced by an `AddAction` must already exist in the table location.
         A `RemoveAction` marks an existing file as removed and is only allowed with
         `mode="append"`; `mode="overwrite"` derives its own remove actions from the
-        partition filters. A path cannot be both added and removed in the same
-        transaction, and tables with `delta.appendOnly=true` reject remove actions
+        partition filters. Tables with `delta.appendOnly=true` reject remove actions
         that have `data_change=True`.
+
+        Each path can be added at most once and removed at most once. A path can be
+        both added and removed only when the two actions have different deletion
+        vectors, for example to replace the deletion vector of a file. A
+        `RemoveAction` without a deletion vector removes the live file at its path,
+        including its current deletion vector. An `AddAction` with a deletion vector
+        requires a table with `delta.enableDeletionVectors=true` and `numRecords` in
+        its stats; the deletion vector itself must already be written.
 
         Args:
             actions: `AddAction` and `RemoveAction` entries to commit together.

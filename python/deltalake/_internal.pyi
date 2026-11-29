@@ -1103,12 +1103,44 @@ class Transaction:
         self, app_id: str, version: int, last_updated: int | None = None
     ) -> None: ...
 
+class DeletionVectorDescriptor:
+    """Deletion vector of an `AddAction` or `RemoveAction`, as described in the Delta protocol.
+
+    Only the descriptor is stored in the log; the deletion vector itself must already be
+    written by the caller.
+
+    Args:
+        storage_type: `"u"` (path relative to the table, derived from a UUID), `"i"` (inline)
+            or `"p"` (absolute path).
+        path_or_inline_dv: encoded UUID, inline bitmap data or absolute path, depending on
+            `storage_type`.
+        size_in_bytes: size of the serialized deletion vector in bytes.
+        cardinality: number of rows the deletion vector removes from the file.
+        offset: start of the deletion vector in its file. Must be `None` for inline vectors.
+    """
+
+    storage_type: str
+    path_or_inline_dv: str
+    offset: int | None
+    size_in_bytes: int
+    cardinality: int
+
+    def __init__(
+        self,
+        storage_type: str,
+        path_or_inline_dv: str,
+        size_in_bytes: int,
+        cardinality: int,
+        offset: int | None = None,
+    ) -> None: ...
+
 class RemoveAction:
     path: str
     data_change: bool
     deletion_timestamp: int
     size: int | None
     partition_values: dict[str, str | None] | None
+    deletion_vector: DeletionVectorDescriptor | None
 
     def __init__(
         self,
@@ -1117,4 +1149,5 @@ class RemoveAction:
         deletion_timestamp: int,
         size: int | None = None,
         partition_values: dict[str, str | None] | None = None,
+        deletion_vector: DeletionVectorDescriptor | None = None,
     ) -> None: ...

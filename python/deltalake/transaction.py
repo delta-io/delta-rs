@@ -5,6 +5,7 @@ from dataclasses import dataclass
 from typing import Any, Literal
 
 from deltalake import Schema
+from deltalake._internal import DeletionVectorDescriptor as DeletionVectorDescriptor
 from deltalake._internal import RemoveAction as RemoveAction
 from deltalake._internal import Transaction as Transaction
 from deltalake._internal import (
@@ -21,6 +22,7 @@ class AddAction:
     modification_time: int
     data_change: bool
     stats: str
+    deletion_vector: DeletionVectorDescriptor | None = None
 
 
 @dataclass(init=True)

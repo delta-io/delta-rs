@@ -34,7 +34,12 @@ from deltalake.exceptions import (
     SchemaMismatchError,
 )
 from deltalake.query import QueryBuilder
-from deltalake.transaction import AddAction, RemoveAction
+from deltalake.transaction import (
+    AddAction,
+    DeletionVectorDescriptor,
+    RemoveAction,
+    create_table_with_add_actions,
+)
 from deltalake.writer._utils import try_get_table_and_table_uri
 
 if TYPE_CHECKING:
@@ -3508,6 +3513,46 @@ def _commit_removes(tmp_path: pathlib.Path, version: int) -> list[dict]:
     return [entry["remove"] for entry in entries if "remove" in entry]
 
 
+def _commit_adds(tmp_path: pathlib.Path, version: int) -> list[dict]:
+    log_file = tmp_path / "_delta_log" / f"{version:020}.json"
+    entries = [json.loads(line) for line in log_file.read_text().splitlines() if line]
+    return [entry["add"] for entry in entries if "add" in entry]
+
+
+_DV_PATH = "vBn[lx{q8@P<9BNH/isA"
+_DV_JSON = {
+    "storageType": "u",
+    "pathOrInlineDv": _DV_PATH,
+    "offset": 1,
+    "sizeInBytes": 36,
+    "cardinality": 1,
+}
+
+
+def _deletion_vector() -> DeletionVectorDescriptor:
+    return DeletionVectorDescriptor(
+        "u", _DV_PATH, size_in_bytes=36, cardinality=1, offset=1
+    )
+
+
+def _set_deletion_vector_actions(
+    tmp_path: pathlib.Path, path: str, num_records: int
+) -> list[AddAction | RemoveAction]:
+    size = (tmp_path / path).stat().st_size
+    return [
+        RemoveAction(path, True, _now_ms(), size=size, partition_values={}),
+        AddAction(
+            path,
+            size,
+            {},
+            _now_ms(),
+            True,
+            json.dumps({"numRecords": num_records}),
+            deletion_vector=_deletion_vector(),
+        ),
+    ]
+
+
 def _file_paths(dt: DeltaTable) -> list[str]:
     return dt.get_add_actions(flatten=True)["path"].to_pylist()
 
@@ -3608,6 +3653,89 @@ def test_create_write_transaction_rejects_same_path_add_and_remove(
     assert DeltaTable(tmp_path).version() == version
 
 
+def test_create_write_transaction_sets_deletion_vector_on_same_path(
+    tmp_path: pathlib.Path,
+):
+    dt = _append_ids(
+        tmp_path, [1, 2], configuration={"delta.enableDeletionVectors": "true"}
+    )
+    [path] = _file_paths(dt)
+
+    actions = _set_deletion_vector_actions(tmp_path, path, num_records=2)
+    dt.create_write_transaction(actions, mode="append", schema=dt.schema())
+    dt.update_incremental()
+
+    [add] = _commit_adds(tmp_path, dt.version())
+    [remove] = _commit_removes(tmp_path, dt.version())
+    assert add["path"] == remove["path"] == path
+    assert add["deletionVector"] == _DV_JSON
+    assert "deletionVector" not in remove
+    assert _file_paths(dt) == [path]
+    live_dvs = dt.get_add_actions(flatten=False)["deletion_vector"].to_pylist()
+    assert live_dvs == [_DV_JSON]
+
+
+def test_create_write_transaction_remove_fills_in_deletion_vector(
+    tmp_path: pathlib.Path,
+):
+    dt = _append_ids(
+        tmp_path, [1, 2], configuration={"delta.enableDeletionVectors": "true"}
+    )
+    [path] = _file_paths(dt)
+    actions = _set_deletion_vector_actions(tmp_path, path, num_records=2)
+    dt.create_write_transaction(actions, mode="append", schema=dt.schema())
+    dt = _append_ids(tmp_path, [3])
+
+    remove = RemoveAction(path, True, _now_ms())
+    dt.create_write_transaction([remove], mode="append", schema=dt.schema())
+    dt.update_incremental()
+
+    [committed] = _commit_removes(tmp_path, dt.version())
+    assert committed["deletionVector"] == _DV_JSON
+    assert path not in _file_paths(dt)
+    assert _read_ids(dt) == [3]
+
+
+def test_create_write_transaction_rejects_deletion_vector_when_disabled(
+    tmp_path: pathlib.Path,
+):
+    dt = _append_ids(tmp_path, [1, 2])
+    version = dt.version()
+    [path] = _file_paths(dt)
+
+    actions = _set_deletion_vector_actions(tmp_path, path, num_records=2)
+    with pytest.raises(ValueError, match="delta.enableDeletionVectors"):
+        dt.create_write_transaction(actions, mode="append", schema=dt.schema())
+
+    assert DeltaTable(tmp_path).version() == version
+
+
+def test_create_table_with_add_actions_requires_deletion_vectors_enabled(
+    tmp_path: pathlib.Path,
+):
+    schema = Schema([Field("id", PrimitiveType("long"))])
+    add = AddAction(
+        "part-0.parquet",
+        1,
+        {},
+        _now_ms(),
+        True,
+        json.dumps({"numRecords": 1}),
+        deletion_vector=_deletion_vector(),
+    )
+
+    with pytest.raises(ValueError, match="delta.enableDeletionVectors"):
+        create_table_with_add_actions(str(tmp_path), schema, [add])
+
+    create_table_with_add_actions(
+        str(tmp_path),
+        schema,
+        [add],
+        configuration={"delta.enableDeletionVectors": "true"},
+    )
+    assert _commit_adds(tmp_path, 0)[0]["deletionVector"] == _DV_JSON
+
+
 def test_create_write_transaction_rejects_remove_in_overwrite_mode(
     tmp_path: pathlib.Path,
 ):
@@ -3647,5 +3775,5 @@ def test_remove_action_constructor():
     assert full.partition_values == {"ds": "2026-01-01"}
     assert (
         repr(full)
-        == "RemoveAction(path=part-b.parquet, data_change=True, deletion_timestamp=456, size=10, partition_values={'ds': '2026-01-01'})"
+        == "RemoveAction(path=part-b.parquet, data_change=True, deletion_timestamp=456, size=10, partition_values={'ds': '2026-01-01'}, deletion_vector=None)"
     )
