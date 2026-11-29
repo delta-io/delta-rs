@@ -4,7 +4,7 @@ use std::{
 };
 
 use dashmap::DashMap;
-use object_store::{DynObjectStore, path::Path};
+use object_store::{DynObjectStore, ObjectStoreScheme, local::LocalFileSystem, path::Path};
 use url::Url;
 
 use super::{DeltaIOStorageBackend, LogStore, ObjectStoreRef, StorageConfig, default_logstore};
@@ -54,10 +54,18 @@ fn default_parse_url_opts(
     options: &HashMap<String, String>,
 ) -> DeltaResult<(ObjectStoreRef, Path)> {
     match url.scheme() {
-        "memory" | "file" => {
+        "memory" => {
             let (store, path) = object_store::parse_url_opts(url, options)?;
             tracing::debug!("building store with:\n\tParsed URL: {url}\n\tPath in store: {path}");
             Ok((Arc::new(store), path))
+        }
+        "file" => {
+            let (_, path) = ObjectStoreScheme::parse(url).map_err(object_store::Error::from)?;
+            tracing::debug!("building store with:\n\tParsed URL: {url}\n\tPath in store: {path}");
+            // A commit is reported as done when the store returns, so the store has to sync
+            // files and their directories first, as object stores do. Otherwise a power loss
+            // can leave acknowledged commits as empty files (#4934).
+            Ok((Arc::new(LocalFileSystem::new().with_fsync(true)), path))
         }
         _ => Err(DeltaTableError::InvalidTableLocation(url.clone().into())),
     }
