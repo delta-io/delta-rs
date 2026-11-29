@@ -67,7 +67,8 @@ impl ObjectStoreFactory for MountFactory {
                 let store = if allow_unsafe_rename {
                     Arc::new(file::MountFileStorageBackend::try_new()?) as ObjectStoreRef
                 } else {
-                    Arc::new(LocalFileSystem::new()) as ObjectStoreRef
+                    // Sync before returning so acknowledged commits survive a power loss (#4934).
+                    Arc::new(LocalFileSystem::new().with_fsync(true)) as ObjectStoreRef
                 };
                 Ok((store, prefix))
             }
