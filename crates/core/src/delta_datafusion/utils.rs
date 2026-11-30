@@ -216,7 +216,7 @@ mod tests {
     use super::*;
     use arrow_schema::DataType as ArrowDataType;
     use datafusion::common::ToDFSchema;
-    use datafusion::logical_expr::{col, lit};
+    use datafusion::logical_expr::{binary_expr, col, lit};
     use datafusion::scalar::ScalarValue;
 
     fn setup_test_schema() -> DFSchema {
@@ -290,6 +290,14 @@ mod tests {
             (col("int32_col").lt_eq(lit(10_i64)), Operator::LtEq),
             (col("int32_col").gt(lit(10_i64)), Operator::Gt),
             (col("int32_col").gt_eq(lit(10_i64)), Operator::GtEq),
+            (
+                binary_expr(col("int32_col"), Operator::IsDistinctFrom, lit(10_i64)),
+                Operator::IsDistinctFrom,
+            ),
+            (
+                binary_expr(col("int32_col"), Operator::IsNotDistinctFrom, lit(10_i64)),
+                Operator::IsNotDistinctFrom,
+            ),
         ];
 
         for (expr, expected_op) in operators {
@@ -308,6 +316,36 @@ mod tests {
                 _ => panic!("Expected BinaryExpr"),
             }
         }
+    }
+
+    #[test]
+    fn test_distinct_from_coerces_only_lossless_literals() {
+        use arrow_schema::{Field, Schema};
+        let schema = Schema::new(vec![
+            Field::new("int32_col", ArrowDataType::Int32, true),
+            Field::new("date_col", ArrowDataType::Date32, true),
+        ])
+        .to_dfschema()
+        .unwrap();
+
+        let date = binary_expr(
+            col("date_col"),
+            Operator::IsDistinctFrom,
+            lit(ScalarValue::Utf8View(Some("2024-01-01".to_string()))),
+        );
+        let expected = binary_expr(
+            col("date_col"),
+            Operator::IsDistinctFrom,
+            lit(ScalarValue::Date32(Some(19723))),
+        );
+        assert_eq!(coerce_predicate_literals(date, &schema).unwrap(), expected);
+
+        // Narrowing 2.5 to Int32 would compare the column with 2, so the literal is kept.
+        let fractional = binary_expr(col("int32_col"), Operator::IsNotDistinctFrom, lit(2.5_f64));
+        assert_eq!(
+            coerce_predicate_literals(fractional.clone(), &schema).unwrap(),
+            fractional
+        );
     }
 
     #[test]
