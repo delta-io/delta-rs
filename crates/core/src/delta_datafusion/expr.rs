@@ -1119,6 +1119,20 @@ mod test {
         assert!(err.contains("No field named"), "unexpected error: {err}");
     }
 
+    #[rstest]
+    #[case::variable("id = @var", "variable [\"@var\"] has no type information")]
+    #[case::unknown_table("id IN (SELECT id FROM other)", "table 'other' not found")]
+    fn parse_predicate_expression_returns_errors_for_variables_and_unknown_tables(
+        #[case] predicate: &str,
+        #[case] expected: &str,
+    ) {
+        let session = SessionContext::new();
+        let err = parse_predicate_expression(&column_name_schema(), predicate, &session.state())
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains(expected), "unexpected error: {err}");
+    }
+
     #[test]
     fn parse_generated_column_expression_rewrites_quoted_spark_trunc() {
         let session = SessionContext::new();
