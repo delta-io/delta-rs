@@ -33,7 +33,7 @@ use datafusion::catalog::Session;
 use datafusion::common::Result as DFResult;
 use datafusion::common::{
     DFSchema, DataFusionError, Result, ScalarValue, TableReference, ToDFSchema,
-    config::ConfigOptions, unqualified_field_not_found,
+    config::ConfigOptions, plan_err, unqualified_field_not_found,
 };
 use datafusion::execution::context::SessionState;
 use datafusion::execution::session_state::SessionStateBuilder;
@@ -235,8 +235,8 @@ impl<'a> DeltaContextProvider<'a> {
 }
 
 impl ContextProvider for DeltaContextProvider<'_> {
-    fn get_table_source(&self, _name: TableReference) -> DFResult<Arc<dyn TableSource>> {
-        unimplemented!()
+    fn get_table_source(&self, name: TableReference) -> DFResult<Arc<dyn TableSource>> {
+        plan_err!("table '{name}' not found")
     }
 
     fn get_expr_planners(&self) -> &[Arc<dyn ExprPlanner>] {
@@ -260,7 +260,7 @@ impl ContextProvider for DeltaContextProvider<'_> {
     }
 
     fn get_variable_type(&self, _var: &[String]) -> Option<DataType> {
-        unimplemented!()
+        None
     }
 
     fn options(&self) -> &ConfigOptions {
