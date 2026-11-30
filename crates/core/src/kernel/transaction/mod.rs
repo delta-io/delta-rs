@@ -1371,6 +1371,61 @@ mod tests {
         );
     }
 
+    /// Prepares an append commit with `txns` and returns the txn actions in its log entry.
+    async fn prepare_commit_with_app_transactions(
+        txns: Vec<Transaction>,
+    ) -> DeltaResult<Vec<Transaction>> {
+        let store = Arc::new(InMemory::new());
+        let url = Url::parse("mem://app_transactions").unwrap();
+        let log_store = Arc::new(DefaultLogStore::new(
+            store.clone(),
+            store,
+            crate::logstore::LogStoreConfig::new(&url, StorageConfig::default()),
+        ));
+        let prepared =
+            CommitBuilder::from(CommitProperties::default().with_application_transactions(txns))
+                .build(None, log_store, append())
+                .into_prepared_commit_future()
+                .await?;
+        let CommitOrBytes::LogBytes(bytes) = prepared.commit_or_bytes else {
+            panic!("the default log store prepares the commit as bytes");
+        };
+        Ok(std::str::from_utf8(&bytes)
+            .unwrap()
+            .lines()
+            .filter_map(|line| match serde_json::from_str(line).unwrap() {
+                Action::Txn(txn) => Some(txn),
+                _ => None,
+            })
+            .collect())
+    }
+
+    #[tokio::test]
+    async fn prepared_commit_drops_repeated_app_transaction() {
+        let txns = prepare_commit_with_app_transactions(vec![
+            Transaction::new("app-a", 1),
+            Transaction::new("app-a", 1),
+        ])
+        .await
+        .unwrap();
+        assert_eq!(txns, vec![Transaction::new("app-a", 1)]);
+    }
+
+    #[tokio::test]
+    async fn prepared_commit_rejects_app_id_with_two_versions() {
+        let err = prepare_commit_with_app_transactions(vec![
+            Transaction::new("app-a", 1),
+            Transaction::new("app-a", 2),
+        ])
+        .await
+        .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("appId app-a with different versions 1 and 2"),
+            "{err}"
+        );
+    }
+
     #[tokio::test]
     async fn test_try_commit_transaction() {
         let store = Arc::new(InMemory::new());
