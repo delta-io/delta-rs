@@ -904,6 +904,51 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_prepare_write_keeps_table_order_for_generated_column() {
+        use crate::kernel::{DataType as KernelDataType, StructField};
+        use delta_kernel::schema::MetadataValue;
+
+        let table = DeltaTable::new_in_memory()
+            .create()
+            .with_columns([
+                StructField::new("a", KernelDataType::INTEGER, true),
+                StructField::new("c", KernelDataType::INTEGER, true).with_metadata([(
+                    "delta.generationExpression",
+                    MetadataValue::String("a + b".to_string()),
+                )]),
+                StructField::new("b", KernelDataType::INTEGER, true),
+            ])
+            .await
+            .unwrap();
+
+        let batch = RecordBatch::try_from_iter([
+            ("a", Arc::new(Int32Array::from(vec![1])) as _),
+            ("b", Arc::new(Int32Array::from(vec![2])) as _),
+        ])
+        .unwrap();
+
+        let session = create_session().state();
+        let configuration = HashMap::new();
+        let prepared = prepare_write(WritePreparationInput {
+            snapshot: Some(table.snapshot().unwrap().snapshot()),
+            session: &session,
+            source: source_plan_for_batch(batch),
+            mode: SaveMode::Append,
+            schema_mode: None,
+            safe_cast: false,
+            partition_columns: vec![],
+            predicate: None,
+            target_file_size: None,
+            writer_properties: DeltaWriterProperties::default(),
+            configuration: &configuration,
+        })
+        .unwrap();
+
+        let columns = prepared.insert_plan.schema().field_names();
+        assert_eq!(columns, ["a", "c", "b"]);
+    }
+
+    #[tokio::test]
     async fn test_prepare_write_emits_schema_delta_for_merge() {
         let table = DeltaTable::new_in_memory()
             .write(vec![get_record_batch(None, false)])
