@@ -113,6 +113,8 @@ pub(crate) fn coerce_predicate_literals(expr: Expr, schema: &DFSchema) -> Result
                         | Operator::LtEq
                         | Operator::Gt
                         | Operator::GtEq
+                        | Operator::IsDistinctFrom
+                        | Operator::IsNotDistinctFrom
                 ) {
                     return Ok(Transformed::no(e));
                 }
@@ -129,7 +131,16 @@ pub(crate) fn coerce_predicate_literals(expr: Expr, schema: &DFSchema) -> Result
                     return Ok(Transformed::no(e));
                 }
 
-                let lit_expr = Expr::Literal(lit_value.cast_to(&expr_type)?, None);
+                let narrowed = lit_value.cast_to(&expr_type)?;
+                // Only narrow IS [NOT] DISTINCT FROM literals when the cast loses nothing, so
+                // `int_col IS DISTINCT FROM 2.5` is not rewritten to compare with 2 (#4892).
+                if matches!(op, Operator::IsDistinctFrom | Operator::IsNotDistinctFrom)
+                    && narrowed.cast_to(&lit_value.data_type())? != *lit_value
+                {
+                    return Ok(Transformed::no(e));
+                }
+
+                let lit_expr = Expr::Literal(narrowed, None);
                 let new_binary = if expr_on_left {
                     Expr::BinaryExpr(BinaryExpr {
                         left: left.clone(),
