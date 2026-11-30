@@ -193,6 +193,10 @@ mod tests {
 
     use arrow_schema::{DataType, Field, Schema as ArrowSchema};
     use deltalake::arrow::array::{Int32Array, RecordBatchIterator};
+    use deltalake::datafusion::physical_plan::repartition::RepartitionExec;
+    use deltalake::datafusion::physical_plan::{Partitioning, execute_stream};
+    use deltalake::datafusion::prelude::{SessionConfig, SessionContext};
+    use futures::TryStreamExt as _;
 
     fn sample_reader() -> (Box<dyn RecordBatchReader + Send + 'static>, RecordBatch) {
         let schema = Arc::new(ArrowSchema::new(vec![Field::new(
@@ -207,6 +211,24 @@ mod tests {
         .unwrap();
         let reader = RecordBatchIterator::new(vec![Ok(batch.clone())], schema);
         (Box::new(reader), batch)
+    }
+
+    #[tokio::test]
+    async fn test_write_reader_streams_small_batches_through_repartition() {
+        let (_, batch) = sample_reader();
+        let rows_per_batch = batch.num_rows();
+        let schema = batch.schema();
+        let batches = (0..4).map(move |_| Ok(batch.clone()));
+        let reader = RecordBatchIterator::new(batches, schema);
+        let table = to_lazy_table(Box::new(reader)).unwrap();
+
+        let ctx = SessionContext::new_with_config(SessionConfig::new().with_batch_size(16));
+        let input = table.scan(&ctx.state(), None, &[], None).await.unwrap();
+        let plan = RepartitionExec::try_new(input, Partitioning::RoundRobinBatch(2)).unwrap();
+        let mut stream = execute_stream(Arc::new(plan), ctx.task_ctx()).unwrap();
+
+        let first = stream.try_next().await.unwrap().unwrap();
+        assert_eq!(first.num_rows(), rows_per_batch);
     }
 
     /// The generator from `reset_state` must yield the original data, not fail
