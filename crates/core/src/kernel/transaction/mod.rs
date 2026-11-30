@@ -224,6 +224,19 @@ pub enum TransactionError {
         /// underlying error in the log store transactional layer.
         source: Box<dyn std::error::Error + Send + Sync + 'static>,
     },
+
+    /// The commit has two txn actions with the same appId but different versions
+    #[error(
+        "Two txn actions in one commit have appId {app_id} with different versions {first} and {second}"
+    )]
+    ConflictingAppTransactions {
+        /// The appId both txn actions share.
+        app_id: String,
+        /// The version of the first txn action.
+        first: i64,
+        /// The version of the later txn action.
+        second: i64,
+    },
 }
 
 impl From<TransactionError> for DeltaTableError {
@@ -538,6 +551,34 @@ impl CommitData {
         Ok(bytes::Bytes::from(jsons.join("\n")))
     }
 
+    /// A log entry must not contain two txn actions with the same appId. Drops a txn action that
+    /// repeats an earlier one, and fails when one appId has two versions.
+    fn dedup_app_transactions(&mut self) -> Result<(), TransactionError> {
+        let mut versions = HashMap::new();
+        let mut conflict = None;
+        self.actions.retain(|action| {
+            let Action::Txn(txn) = action else {
+                return true;
+            };
+            match versions.get(&txn.app_id) {
+                None => {
+                    versions.insert(txn.app_id.clone(), txn.version);
+                    true
+                }
+                Some(&first) if first == txn.version => false,
+                Some(&first) => {
+                    conflict.get_or_insert(TransactionError::ConflictingAppTransactions {
+                        app_id: txn.app_id.clone(),
+                        first,
+                        second: txn.version,
+                    });
+                    true
+                }
+            }
+        });
+        conflict.map_or(Ok(()), Err)
+    }
+
     #[cfg(test)]
     fn commit_info(&self) -> Option<&CommitInfo> {
         self.actions.iter().find_map(|action| match action {
@@ -773,7 +814,7 @@ impl<'a> IntoFuture for PreCommit<'a> {
 impl<'a> PreCommit<'a> {
     /// Prepare the commit but do not finalize it
     pub fn into_prepared_commit_future(self) -> BoxFuture<'a, DeltaResult<PreparedCommit<'a>>> {
-        let this = self;
+        let mut this = self;
 
         // Write delta log entry as temporary file to storage. For the actual commit,
         // the temporary file is moved (atomic rename) to the delta log folder within `commit` function.
@@ -788,6 +829,7 @@ impl<'a> PreCommit<'a> {
         }
 
         Box::pin(async move {
+            this.data.dedup_app_transactions()?;
             if let Some(table_reference) = this.table_data {
                 PROTOCOL.can_commit(table_reference, &this.data.actions, &this.data.operation)?;
             }
