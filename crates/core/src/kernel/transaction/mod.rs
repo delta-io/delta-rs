@@ -207,6 +207,10 @@ pub enum TransactionError {
     )]
     DeltaTableAppendOnly,
 
+    /// The commit would install an invalid or disallowed `delta.encryption.*` configuration.
+    #[error("{0}")]
+    InvalidEncryptionConfig(String),
+
     /// Error returned when unsupported table features are required
     #[error("Unsupported table features required: {0:?}")]
     UnsupportedTableFeatures(Vec<TableFeature>),
@@ -788,8 +792,13 @@ impl<'a> PreCommit<'a> {
         }
 
         Box::pin(async move {
-            if let Some(table_reference) = this.table_data {
-                PROTOCOL.can_commit(table_reference, &this.data.actions, &this.data.operation)?;
+            match this.table_data {
+                Some(table_reference) => PROTOCOL.can_commit(
+                    table_reference,
+                    &this.data.actions,
+                    &this.data.operation,
+                )?,
+                None => PROTOCOL.can_create(&this.data.actions, &this.data.operation)?,
             }
 
             let log_entry = this.data.get_bytes()?;

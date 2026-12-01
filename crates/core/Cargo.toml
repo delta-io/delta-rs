@@ -127,6 +127,8 @@ datafusion = [
     "dep:deltalake-kernel-executor",
 ]
 datafusion-ext = ["datafusion"]
+# Parquet Modular Encryption for tables configured with `delta.encryption.*` properties
+encryption = ["parquet/encryption", "datafusion?/parquet_encryption"]
 json = ["parquet/json"]
 python = []
 native-tls = ["delta_kernel_default_engine/native-tls"]
