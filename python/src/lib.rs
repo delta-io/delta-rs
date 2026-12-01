@@ -37,6 +37,7 @@ use deltalake::arrow::array::{
 };
 use deltalake::datafile::properties::{DEFAULT_PARQUET_PROPERTIES, OPTIMIZE_PARQUET_PROPERTIES};
 use deltalake::delta_datafusion::create_session_state_with_spill_config;
+use deltalake::delta_datafusion::expr::fmt_expr_to_sql;
 use deltalake::delta_datafusion::expr::parse_sql_predicate_to_kernel;
 use deltalake::errors::DeltaTableError;
 use deltalake::kernel::scalars::ScalarExt;
@@ -64,6 +65,7 @@ use deltalake::protocol::{DeltaOperation, SaveMode};
 use deltalake::table::config::TablePropertiesExt as _;
 use deltalake::table::state::DeltaTableState;
 use deltalake::{DeltaResult, DeltaTable, DeltaTableBuilder, init_client_version};
+use deltalake_kernel_executor::expressions::to_datafusion_predicate_expr;
 use futures::TryStreamExt;
 use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::pybacked::PyBackedStr;
@@ -1696,7 +1698,7 @@ impl RawDeltaTable {
                 ));
             }
 
-            match mode {
+            let predicate = match mode {
                 SaveMode::Overwrite => {
                     let partitions_filters = partitions_filters.unwrap_or_default();
                     let converted_filters = convert_partition_filters(&partitions_filters)
@@ -1704,16 +1706,17 @@ impl RawDeltaTable {
 
                     let state = self.cloned_state()?;
                     let log_store = self.log_store()?;
-                    let filter = if converted_filters.is_empty() {
-                        None
+                    let (filter, predicate) = if converted_filters.is_empty() {
+                        (None, None)
                     } else {
-                        Some(Arc::new(
-                            conjunction_to_kernel_predicate(
-                                &converted_filters,
-                                state.schema().as_ref(),
-                            )
-                            .map_err(PythonError::from)?,
-                        ) as PredicateRef)
+                        let table_schema = state.schema();
+                        let filter =
+                            conjunction_to_kernel_predicate(&converted_filters, &table_schema)
+                                .map_err(PythonError::from)?;
+                        let predicate =
+                            conjunction_to_sql_predicate(&converted_filters, &table_schema)
+                                .map_err(PythonError::from)?;
+                        (Some(Arc::new(filter) as PredicateRef), Some(predicate))
                     };
                     let add_actions: Vec<_> = rt()
                         .block_on(async {
@@ -1741,19 +1744,21 @@ impl RawDeltaTable {
                             .map_err(PythonError::from)?;
                         commit_actions.push(Action::Metadata(metadata));
                     }
+                    predicate
                 }
                 _ => {
                     // This should be unreachable from Python
                     if &schema != existing_schema.as_ref() {
                         DeltaProtocolError::new_err("Cannot change schema except in overwrite.");
                     }
+                    None
                 }
-            }
+            };
 
             let operation = DeltaOperation::Write {
                 mode,
                 partition_by: Some(partition_by),
-                predicate: None,
+                predicate,
             };
 
             let properties =
@@ -2439,6 +2444,16 @@ fn convert_partition_filters(
             filter_literal(column.as_ref(), op.as_ref(), value)
         })
         .collect()
+}
+
+/// Render a conjunction (AND) of filter literals as a SQL predicate, the dialect
+/// operation predicates such as `replaceWhere` are recorded and conflict-checked in.
+fn conjunction_to_sql_predicate(
+    literals: &[FilterLiteral<'_>],
+    table_schema: &delta_kernel::schema::StructType,
+) -> DeltaResult<String> {
+    let predicate = conjunction_to_kernel_predicate(literals, table_schema)?;
+    fmt_expr_to_sql(&to_datafusion_predicate_expr(&predicate, table_schema)?)
 }
 
 fn maybe_create_commit_properties(
@@ -3409,6 +3424,83 @@ fn _internal(m: &Bound<'_, PyModule>) -> PyResult<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_conjunction_to_sql_predicate() {
+        use delta_kernel::engine::arrow_conversion::TryIntoArrow as _;
+        use delta_kernel::schema::{DataType, PrimitiveType, StructType};
+        use deltalake::datafusion::common::ToDFSchema as _;
+        use deltalake::datafusion::prelude::SessionContext;
+        use deltalake::delta_datafusion::expr::parse_predicate_expression;
+        use deltalake::partitions::FilterOp;
+
+        let schema = StructType::try_new(vec![
+            StructField::new("Region", DataType::Primitive(PrimitiveType::String), true),
+            StructField::new("year", DataType::Primitive(PrimitiveType::Integer), true),
+            StructField::new("day", DataType::Primitive(PrimitiveType::Date), true),
+        ])
+        .unwrap();
+        let arrow_schema: arrow_schema::Schema = (&schema).try_into_arrow().unwrap();
+        let df_schema = arrow_schema.to_dfschema().unwrap();
+        let session = SessionContext::new();
+        let in_years = ("year", FilterOp::In, FilterValue::Set(vec!["2020", "2021"]));
+        let cases = [
+            (
+                vec![("Region", FilterOp::Eq, FilterValue::Scalar("it's"))],
+                "\"Region\" = 'it''s'",
+            ),
+            (
+                vec![("Region", FilterOp::Eq, FilterValue::Scalar(""))],
+                "\"Region\" IS NULL",
+            ),
+            (
+                vec![("Region", FilterOp::Ne, FilterValue::Scalar(""))],
+                "NOT \"Region\" IS NULL",
+            ),
+            (
+                vec![("year", FilterOp::Ne, FilterValue::Scalar("2021"))],
+                "NOT year = 2021",
+            ),
+            (
+                vec![("year", FilterOp::Lt, FilterValue::Scalar("2021"))],
+                "year < 2021",
+            ),
+            (
+                vec![("year", FilterOp::Le, FilterValue::Scalar("2021"))],
+                "NOT year > 2021",
+            ),
+            (
+                vec![("year", FilterOp::Gt, FilterValue::Scalar("2021"))],
+                "year > 2021",
+            ),
+            (
+                vec![("year", FilterOp::Ge, FilterValue::Scalar("2021"))],
+                "NOT year < 2021",
+            ),
+            (vec![in_years.clone()], "year = 2020 OR year = 2021"),
+            (
+                vec![(
+                    "year",
+                    FilterOp::NotIn,
+                    FilterValue::Set(vec!["2020", "2021"]),
+                )],
+                "NOT year = 2020 AND NOT year = 2021",
+            ),
+            (
+                vec![("day", FilterOp::Eq, FilterValue::Scalar("2021-02-03"))],
+                "day = '2021-02-03'::date",
+            ),
+            (
+                vec![in_years, ("Region", FilterOp::Eq, FilterValue::Scalar("a"))],
+                "(year = 2020 OR year = 2021) AND \"Region\" = 'a'",
+            ),
+        ];
+        for (literals, expected) in cases {
+            let sql = conjunction_to_sql_predicate(&literals, &schema).unwrap();
+            assert_eq!(sql, expected);
+            parse_predicate_expression(&df_schema, &sql, &session.state()).unwrap();
+        }
+    }
 
     #[test]
     fn test_build_deletion_vector_batches_chunks_rows() {
