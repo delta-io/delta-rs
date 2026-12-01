@@ -285,6 +285,27 @@ def test_update_new_values_naive_datetime_is_utc(
     )
 
 
+@pytest.mark.pyarrow
+def test_update_new_values_datetime_keeps_microseconds(tmp_path: pathlib.Path):
+    import pyarrow as pa
+
+    data = pa.table(
+        {
+            "ts": pa.array(
+                [datetime.datetime(2026, 1, 1)], type=pa.timestamp("us", "UTC")
+            )
+        }
+    )
+    write_deltalake(tmp_path, data)
+    dt = DeltaTable(tmp_path)
+
+    new_ts = datetime.datetime(2024, 1, 1, 12, 0, 0, 7, tzinfo=datetime.timezone.utc)
+    dt.update(new_values={"ts": new_ts})
+
+    result = QueryBuilder().register("tbl", dt).execute("SELECT ts FROM tbl").read_all()
+    assert result.column("ts")[0].as_py() == new_ts
+
+
 def test_update_no_inputs(tmp_path: pathlib.Path, sample_table: Table):
     write_deltalake(tmp_path, sample_table, mode="append")
 
