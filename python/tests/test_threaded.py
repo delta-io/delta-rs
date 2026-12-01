@@ -48,7 +48,7 @@ def test_concurrency(existing_table: DeltaTable, sample_data_pyarrow: "pa.Table"
         t.join()
 
     assert isinstance(exception, CommitFailedError)
-    assert "a concurrent transactions added new data" in str(exception)
+    assert "concurrent transactions added new data" in str(exception)
 
 
 @pytest.mark.polars
