@@ -1566,7 +1566,9 @@ mod tests {
 
     /// Create-or-replace removes every data file without reading one, so a build that can
     /// neither read nor write encrypted tables can still replace one, with new keys or
-    /// with none.
+    /// with none. Needs `datafusion`: an encrypted table is on writer version 7, which
+    /// lists `invariants`, and a build without it cannot commit to such a table.
+    #[cfg(feature = "datafusion")]
     #[tokio::test]
     async fn create_or_replace_can_replace_an_encrypted_table() {
         use crate::operations::create::CreateBuilder;
