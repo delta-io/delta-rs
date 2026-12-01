@@ -718,14 +718,14 @@ impl TryFrom<DataType> for StructType {
 #[pymethods]
 impl StructType {
     #[new]
-    fn new(fields: Vec<PyRef<Field>>) -> Self {
+    fn new(fields: Vec<PyRef<Field>>) -> PyResult<Self> {
         let fields: Vec<StructField> = fields
             .into_iter()
             .map(|field| field.inner.clone())
             .collect();
-        let inner_type =
-            DeltaStructType::try_new(fields).expect("Failed to construct a StructType");
-        Self { inner_type }
+        let inner_type = DeltaStructType::try_new(fields)
+            .map_err(|e| SchemaMismatchError::new_err(e.to_string()))?;
+        Ok(Self { inner_type })
     }
 
     fn __repr__(&self, py: Python) -> PyResult<String> {
