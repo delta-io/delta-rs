@@ -2953,6 +2953,90 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_dv_scan_with_pushdown_matches_rows_by_physical_position() -> TestResult {
+        // Returns (has predicate, row-level pushdown) of the Parquet source reading part-0.
+        fn dv_file_source(plan: &Arc<dyn ExecutionPlan>) -> Option<(bool, bool)> {
+            if let Some(config) = plan
+                .downcast_ref::<DataSourceExec>()
+                .and_then(|exec| exec.data_source().downcast_ref::<FileScanConfig>())
+                && config
+                    .file_groups
+                    .iter()
+                    .flat_map(|group| group.iter())
+                    .any(|file| {
+                        file.object_meta
+                            .location
+                            .as_ref()
+                            .ends_with("part-0.parquet")
+                    })
+            {
+                let source = config.file_source.downcast_ref::<ParquetSource>()?;
+                return Some((
+                    config.file_source.filter().is_some(),
+                    source.table_parquet_options().global.pushdown_filters,
+                ));
+            }
+            plan.children().into_iter().find_map(dv_file_source)
+        }
+
+        // part-0.parquet holds ids 0..=5 in two row groups ([0,1,2], [3,4,5]); its DV deletes
+        // positions 0, 2 and 4. part-1.parquet holds ids 6 and 7 with no DV. Filters that skip
+        // row groups or rows must still drop exactly the deleted positions.
+        let fixture = physical_dv_fixture()?;
+        let cases: [(&str, &[i64]); 4] = [
+            ("id >= 3", &[3, 5, 6, 7]),
+            ("id = 4", &[]),
+            ("id IN (2, 3)", &[3]),
+            ("id < 6", &[1, 3, 5]),
+        ];
+        for pushdown in [true, false] {
+            for target_partitions in [1, 2] {
+                let mut config = SessionConfig::new()
+                    .with_target_partitions(target_partitions)
+                    .with_batch_size(2);
+                config.options_mut().execution.parquet.pushdown_filters = pushdown;
+                config.options_mut().execution.parquet.enable_page_index = pushdown;
+                let session = datafusion::prelude::SessionContext::new_with_config(config);
+                let table =
+                    crate::open_table(url::Url::from_directory_path(fixture.path()).unwrap())
+                        .await?;
+                let provider = table
+                    .table_provider()
+                    .with_session(Arc::new(session.state()))
+                    .await?;
+                session.register_table("t", provider)?;
+                for (filter, expected) in cases {
+                    let df = session
+                        .sql(&format!("select id from t where {filter} order by id"))
+                        .await?;
+                    let plan = df.create_physical_plan().await?;
+                    assert_eq!(
+                        dv_file_source(&plan),
+                        Some((pushdown, pushdown)),
+                        "filter `{filter}` must reach the Parquet source of the DV file only with pushdown"
+                    );
+                    let batches = collect(plan, session.task_ctx()).await?;
+                    let ids: Vec<i64> = batches
+                        .iter()
+                        .flat_map(|batch| {
+                            batch
+                                .column(0)
+                                .as_primitive::<arrow::datatypes::Int64Type>()
+                                .values()
+                                .to_vec()
+                        })
+                        .collect();
+                    assert_eq!(
+                        ids, expected,
+                        "filter `{filter}`, pushdown={pushdown}, target_partitions={target_partitions}"
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn test_dv_scan_with_omitted_on_disk_row_group_ordinals() -> TestResult {
         let fixture = physical_dv_fixture_without_ordinals()?;
         let table =

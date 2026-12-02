@@ -952,9 +952,6 @@ async fn get_read_plan(
     file_id_field: &FieldRef,
     predicate: Option<&Expr>,
     // Skips the files that the runtime file filter does not keep, see `RuntimeScanFilePruner`.
-    // `predicate` is not set when the table has deletion vectors, because it can remove single
-    // rows, and the deletion vector of a file must see all rows of that file. This predicate is
-    // always set, because it keeps or removes a file with all its rows.
     file_predicate: Option<Arc<dyn PhysicalExpr>>,
 ) -> Result<Arc<dyn ExecutionPlan>> {
     let mut plans = Vec::new();
@@ -1004,10 +1001,12 @@ async fn get_read_plan(
             file_source = file_source.with_metadata_size_hint(hint);
         }
 
+        // DV files can take the predicate too: deletion vectors are applied by physical row
+        // position, which the reader reports even when it skips rows.
         // TODO(roeap); we might be able to also push selection vectors into the read plan
         // by creating parquet access plans. However we need to make sure this does not
         // interfere with other delta features like row ids.
-        if !has_deletion_vectors && let Some(pred) = predicate {
+        if let Some(pred) = predicate {
             match state.create_physical_expr(pred.clone(), &parquet_predicate_df_schema) {
                 Ok(physical) => match adapter_factory
                     .create(parquet_predicate_schema.clone(), full_read_schema.clone())
