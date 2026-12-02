@@ -8,7 +8,7 @@ from arro3.core import Array, DataType, Table
 from arro3.core import Field as ArrowField
 
 from deltalake import CommitProperties, DeltaTable, write_deltalake
-from deltalake.exceptions import DeltaError
+from deltalake.exceptions import CommitFailedError, DeltaError
 from deltalake.query import QueryBuilder
 
 if TYPE_CHECKING:
@@ -508,3 +508,31 @@ def test_update_stats_columns_stats_provided(tmp_path: pathlib.Path):
 
     with pytest.raises(Exception):
         get_value("null_count.bar")
+
+
+@pytest.mark.pyarrow
+def test_update_without_predicate_conflicts_with_concurrent_merge(
+    tmp_path: pathlib.Path,
+):
+    """An update() without a predicate on a stale snapshot must conflict with an
+    insert-only merge committed after the snapshot was loaded, otherwise the
+    inserted rows would be left un-updated.
+    """
+    import pyarrow as pa
+
+    write_deltalake(tmp_path, pa.table({"id": [1], "value": [1]}))
+    stale = DeltaTable(tmp_path)
+    (
+        DeltaTable(tmp_path)
+        .merge(
+            pa.table({"id": [1, 2], "value": [1, 2]}),
+            "t.id = s.id",
+            source_alias="s",
+            target_alias="t",
+        )
+        .when_not_matched_insert_all()
+        .execute()
+    )
+
+    with pytest.raises(CommitFailedError):
+        stale.update({"value": "0"})

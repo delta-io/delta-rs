@@ -8100,4 +8100,53 @@ mod tests {
         assert_batches_sorted_eq! {[
         "+----+-------+------------+--------------+-----------------+", "| id | value | modified   | _change_type | _commit_version |", "+----+-------+------------+--------------+-----------------+", "| D  | 100   | 2021-02-02 | delete       | 2               |", "| A  | 1     | 2021-02-01 | insert       | 1               |", "| B  | 10    | 2021-02-01 | insert       | 1               |", "| C  | 10    | 2021-02-02 | insert       | 1               |", "| D  | 100   | 2021-02-02 | insert       | 1               |", "+----+-------+------------+--------------+-----------------+", ], &batches }
     }
+
+    #[tokio::test]
+    async fn test_merge_generated_column_uses_table_types_for_narrow_source() {
+        let table = DeltaTable::new_in_memory()
+            .create()
+            .with_columns([
+                StructField::new("a", DataType::LONG, true),
+                StructField::new("b", DataType::LONG, true),
+                StructField::new("c", DataType::LONG, true).with_metadata([(
+                    "delta.generationExpression",
+                    delta_kernel::schema::MetadataValue::String("a + b".to_string()),
+                )]),
+            ])
+            .await
+            .unwrap();
+
+        let batch = RecordBatch::try_from_iter([
+            (
+                "a",
+                Arc::new(arrow::array::Int32Array::from(vec![2_000_000_000])) as ArrayRef,
+            ),
+            (
+                "b",
+                Arc::new(arrow::array::Int32Array::from(vec![2_000_000_000])) as ArrayRef,
+            ),
+        ])
+        .unwrap();
+        let source = SessionContext::new().read_batch(batch).unwrap();
+
+        let (table, _) = table
+            .merge(source, "target.a = source.a")
+            .with_source_alias("source")
+            .with_target_alias("target")
+            .when_not_matched_insert(|insert| insert.set("a", "source.a").set("b", "source.b"))
+            .unwrap()
+            .await
+            .unwrap();
+
+        assert_batches_sorted_eq!(
+            &[
+                "+------------+------------+------------+",
+                "| a          | b          | c          |",
+                "+------------+------------+------------+",
+                "| 2000000000 | 2000000000 | 4000000000 |",
+                "+------------+------------+------------+",
+            ],
+            &get_data(&table).await
+        );
+    }
 }
