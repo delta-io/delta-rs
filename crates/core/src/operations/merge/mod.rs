@@ -1618,16 +1618,18 @@ async fn execute(
             .with_column(
                 CDC_COLUMN_NAME,
                 when(col(TARGET_DELETE_COLUMN).is_null(), lit("delete")) // nulls are equal to True
-                    .when(col(DELETE_COLUMN).is_null(), lit("source_delete"))
+                    // DELETE_COLUMN is a plain boolean, true for both target deletes and source
+                    // rows that no clause accepts. Target deletes are caught above.
+                    .when(col(DELETE_COLUMN).is_true(), lit("source_delete"))
                     .when(col(TARGET_COPY_COLUMN).is_null(), lit("copy"))
                     .when(col(TARGET_INSERT_COLUMN).is_null(), lit("insert"))
                     .when(col(TARGET_UPDATE_COLUMN).is_null(), lit("update"))
                     .end()?,
             )?
-            // A source row that no clause accepts has no change type. Drop it here, as the
-            // plan without the change data feed does, so the write doesn't check its null
-            // values against the table's NOT NULL columns.
-            .filter(col(CDC_COLUMN_NAME).is_not_null())?
+            // Drop source rows that no clause accepts here, as the plan without the change data
+            // feed does, so the write doesn't check their null values against the table's
+            // NOT NULL columns.
+            .filter(col(CDC_COLUMN_NAME).not_eq(lit("source_delete")))?
             .drop_columns(&[file_column.as_str()])? // Avoid unnest schema errors.
             .with_column(
                 "__delta_rs_update_expanded",
