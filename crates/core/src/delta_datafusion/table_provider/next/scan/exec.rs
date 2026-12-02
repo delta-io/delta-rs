@@ -265,24 +265,17 @@ impl DeltaScanExec {
             plan: &Arc<dyn ExecutionPlan>,
             expected: &super::PhysicalFileIdentityMap,
             reader_factories: &HashSet<usize>,
-            file_filter_id: Option<u64>,
             observed: &mut HashSet<String>,
         ) -> Result<()> {
             if let Some(fetch) = plan.fetch() {
                 return plan_err!("DV child has fetch limit {fetch}");
             }
             if let Some(coalesce) = plan.downcast_ref::<CoalescePartitionsExec>() {
-                return visit(
-                    coalesce.input(),
-                    expected,
-                    reader_factories,
-                    file_filter_id,
-                    observed,
-                );
+                return visit(coalesce.input(), expected, reader_factories, observed);
             }
             if let Some(union) = plan.downcast_ref::<UnionExec>() {
                 for input in union.inputs() {
-                    visit(input, expected, reader_factories, file_filter_id, observed)?;
+                    visit(input, expected, reader_factories, observed)?;
                 }
                 return Ok(());
             }
@@ -302,16 +295,6 @@ impl DeltaScanExec {
             ) {
                 return plan_err!("DV child has invalid file group partitioning");
             }
-            // The only allowed filter is the file filter of the runtime file pruner. It skips
-            // whole files, so the rows of a kept file stay aligned with its deletion vector.
-            if let Some(filter) = config.file_source.filter()
-                && (file_filter_id.is_none() || filter.expression_id() != file_filter_id)
-            {
-                return plan_err!(
-                    "DeltaScanExec rejects file source filters during sequential deletion vector scans"
-                );
-            }
-
             for group in &config.file_groups {
                 for file in group.iter() {
                     let Some(file_id) = file.partition_values.first().and_then(scalar_file_id)
@@ -342,20 +325,10 @@ impl DeltaScanExec {
         let expected = self.dv_state.physical_file_identities().ok_or_else(|| {
             internal_datafusion_err!("DV child validation requires physical state")
         })?;
-        let file_filter_id = self
-            .file_pruner
-            .as_ref()
-            .and_then(|pruner| pruner.predicate().expression_id());
         let mut observed = HashSet::new();
         let mut reader_factories = HashSet::new();
         collect_reader_factories(&self.input, &mut reader_factories);
-        visit(
-            input,
-            expected,
-            &reader_factories,
-            file_filter_id,
-            &mut observed,
-        )?;
+        visit(input, expected, &reader_factories, &mut observed)?;
         if observed.len() != expected.len() {
             return plan_err!("DV child omits selected files");
         }
@@ -2054,10 +2027,12 @@ mod tests {
             ReplaceChildrenOptions::new(ChildrenPropertiesMode::Recompute),
         );
         assert!(
-            limited_result.is_err() && filtered_result.is_err(),
-            "DeltaScanExec must reject child rewrites that remove rows: limit={}, predicate={}",
             limited_result.is_err(),
-            filtered_result.is_err()
+            "DeltaScanExec must reject child limits, which would count rows before DV filtering"
+        );
+        assert!(
+            filtered_result.is_ok(),
+            "a child predicate cannot shift DV positions"
         );
 
         Ok(())
@@ -2710,6 +2685,90 @@ mod tests {
                 ],
                 &batches
             );
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_dv_scan_with_pushdown_matches_rows_by_physical_position() -> TestResult {
+        // Returns (has predicate, row-level pushdown) of the Parquet source reading part-0.
+        fn dv_file_source(plan: &Arc<dyn ExecutionPlan>) -> Option<(bool, bool)> {
+            if let Some(config) = plan
+                .downcast_ref::<DataSourceExec>()
+                .and_then(|exec| exec.data_source().downcast_ref::<FileScanConfig>())
+                && config
+                    .file_groups
+                    .iter()
+                    .flat_map(|group| group.iter())
+                    .any(|file| {
+                        file.object_meta
+                            .location
+                            .as_ref()
+                            .ends_with("part-0.parquet")
+                    })
+            {
+                let source = config.file_source.downcast_ref::<ParquetSource>()?;
+                return Some((
+                    config.file_source.filter().is_some(),
+                    source.table_parquet_options().global.pushdown_filters,
+                ));
+            }
+            plan.children().into_iter().find_map(dv_file_source)
+        }
+
+        // part-0.parquet holds ids 0..=5 in two row groups ([0,1,2], [3,4,5]); its DV deletes
+        // positions 0, 2 and 4. part-1.parquet holds ids 6 and 7 with no DV. Filters that skip
+        // row groups or rows must still drop exactly the deleted positions.
+        let fixture = physical_dv_fixture()?;
+        let cases: [(&str, &[i64]); 4] = [
+            ("id >= 3", &[3, 5, 6, 7]),
+            ("id = 4", &[]),
+            ("id IN (2, 3)", &[3]),
+            ("id < 6", &[1, 3, 5]),
+        ];
+        for pushdown in [true, false] {
+            for target_partitions in [1, 2] {
+                let mut config = SessionConfig::new()
+                    .with_target_partitions(target_partitions)
+                    .with_batch_size(2);
+                config.options_mut().execution.parquet.pushdown_filters = pushdown;
+                config.options_mut().execution.parquet.enable_page_index = pushdown;
+                let session = datafusion::prelude::SessionContext::new_with_config(config);
+                let table =
+                    crate::open_table(url::Url::from_directory_path(fixture.path()).unwrap())
+                        .await?;
+                let provider = table
+                    .table_provider()
+                    .with_session(Arc::new(session.state()))
+                    .await?;
+                session.register_table("t", provider)?;
+                for (filter, expected) in cases {
+                    let df = session
+                        .sql(&format!("select id from t where {filter} order by id"))
+                        .await?;
+                    let plan = df.create_physical_plan().await?;
+                    assert_eq!(
+                        dv_file_source(&plan),
+                        Some((pushdown, pushdown)),
+                        "filter `{filter}` must reach the Parquet source of the DV file only with pushdown"
+                    );
+                    let batches = collect(plan, session.task_ctx()).await?;
+                    let ids: Vec<i64> = batches
+                        .iter()
+                        .flat_map(|batch| {
+                            batch
+                                .column(0)
+                                .as_primitive::<arrow::datatypes::Int64Type>()
+                                .values()
+                                .to_vec()
+                        })
+                        .collect();
+                    assert_eq!(
+                        ids, expected,
+                        "filter `{filter}`, pushdown={pushdown}, target_partitions={target_partitions}"
+                    );
+                }
+            }
         }
         Ok(())
     }
