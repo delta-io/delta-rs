@@ -1613,19 +1613,32 @@ async fn execute(
     let operation_count = DataFrame::new(state.clone(), operation_count);
 
     let mut projected = if should_cdc {
+        // The change type of each row follows from its operation. The match is exhaustive, so a
+        // new operation type can't be added without a change type.
+        let mut change_type_when = Vec::with_capacity(ops.len());
+        let mut change_type_then = Vec::with_capacity(ops.len());
+        for (idx, (_operations, r#type, _)) in ops.iter().enumerate() {
+            let change_type = match r#type {
+                OperationType::Update => "update",
+                OperationType::Delete => "delete",
+                OperationType::SourceDelete => "source_delete",
+                OperationType::Insert => "insert",
+                OperationType::Copy => "copy",
+            };
+            change_type_when.push(lit(idx as i32));
+            change_type_then.push(lit(change_type));
+        }
+        let change_type = CaseBuilder::new(
+            Some(Box::new(col(OPERATION_COLUMN))),
+            change_type_when,
+            change_type_then,
+            None,
+        )
+        .end()?;
+
         operation_count
             .clone()
-            .with_column(
-                CDC_COLUMN_NAME,
-                when(col(TARGET_DELETE_COLUMN).is_null(), lit("delete")) // nulls are equal to True
-                    // DELETE_COLUMN is a plain boolean, true for both target deletes and source
-                    // rows that no clause accepts. Target deletes are caught above.
-                    .when(col(DELETE_COLUMN).is_true(), lit("source_delete"))
-                    .when(col(TARGET_COPY_COLUMN).is_null(), lit("copy"))
-                    .when(col(TARGET_INSERT_COLUMN).is_null(), lit("insert"))
-                    .when(col(TARGET_UPDATE_COLUMN).is_null(), lit("update"))
-                    .end()?,
-            )?
+            .with_column(CDC_COLUMN_NAME, change_type)?
             // Drop source rows that no clause accepts here, as the plan without the change data
             // feed does, so the write doesn't check their null values against the table's
             // NOT NULL columns.
