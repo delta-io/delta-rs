@@ -2031,6 +2031,47 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_dv_scan_accepts_rebuilt_parquet_source() -> TestResult {
+        let table = open_fs_path(DV_TABLE_PATH);
+        let provider = table.table_provider().await?;
+        let session = Arc::new(create_session().into_inner());
+        let scan = provider.scan(&session.state(), None, &[], None).await?;
+        let exec = scan
+            .downcast_ref::<DeltaScanExec>()
+            .expect("planner must return DeltaScanExec");
+        let config = exec
+            .input
+            .downcast_ref::<DataSourceExec>()
+            .and_then(|source| source.data_source().downcast_ref::<FileScanConfig>())
+            .expect("fixture must produce one parquet DataSourceExec");
+        let parquet_source = config
+            .file_source
+            .downcast_ref::<ParquetSource>()
+            .expect("FileScanConfig must hold ParquetSource");
+
+        // Same files and schema, new ParquetSource, as an optimizer rule that only tunes the
+        // reader would produce.
+        let rebuilt_config = FileScanConfigBuilder::from(config.clone())
+            .with_source(Arc::new(
+                parquet_source.clone().with_metadata_size_hint(64 * 1024),
+            ))
+            .build();
+        let rebuilt: Arc<dyn ExecutionPlan> = DataSourceExec::from_data_source(rebuilt_config);
+        let replaced = Arc::new(exec.clone()).replace_children(
+            vec![rebuilt],
+            ReplaceChildrenOptions::new(ChildrenPropertiesMode::Recompute),
+        )?;
+
+        let expected = collect(scan, session.task_ctx()).await?;
+        let actual = collect(replaced, session.task_ctx()).await?;
+        assert_eq!(
+            arrow::util::pretty::pretty_format_batches(&actual)?.to_string(),
+            arrow::util::pretty::pretty_format_batches(&expected)?.to_string(),
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn test_dv_scan_downgrades_all_exact_physical_statistics() -> TestResult {
         let table = open_fs_path(DV_TABLE_PATH);
         let provider = table.table_provider().await?;
