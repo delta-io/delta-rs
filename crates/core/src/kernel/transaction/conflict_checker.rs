@@ -425,6 +425,7 @@ impl<'a> ConflictChecker<'a> {
         self.check_for_deleted_files_against_current_txn_read_files()?;
         self.check_for_deleted_files_against_current_txn_deleted_files()?;
         self.check_for_updated_application_transaction_ids_that_current_txn_depends_on()?;
+        self.check_for_domain_metadata_conflicts()?;
         Ok(())
     }
 
@@ -672,6 +673,29 @@ impl<'a> ConflictChecker<'a> {
             .intersection(&self.txn_info.read_app_ids)
             .collect();
         if !txn_overlap.is_empty() {
+            Err(CommitConflictError::ConcurrentTransaction)
+        } else {
+            Ok(())
+        }
+    }
+
+    /// Fail if the winning transaction and the current transaction both contain a
+    /// DomainMetadata action for the same domain. Removed domains count as well.
+    fn check_for_domain_metadata_conflicts(&self) -> Result<(), CommitConflictError> {
+        let winning_domains: HashSet<&str> = self
+            .winning_commit_summary
+            .actions
+            .iter()
+            .filter_map(|action| match action {
+                Action::DomainMetadata(domain) => Some(domain.domain.as_str()),
+                _ => None,
+            })
+            .collect();
+        let domain_overlap = self.txn_info.actions.iter().any(|action| match action {
+            Action::DomainMetadata(domain) => winning_domains.contains(domain.domain.as_str()),
+            _ => false,
+        });
+        if domain_overlap {
             Err(CommitConflictError::ConcurrentTransaction)
         } else {
             Ok(())
@@ -1491,6 +1515,57 @@ mod tests {
         assert!(
             result.is_ok(),
             "Non-conflicting app transactions should succeed"
+        );
+    }
+
+    fn domain_action(domain: &str, removed: bool) -> Action {
+        Action::DomainMetadata(crate::kernel::DomainMetadata {
+            domain: domain.to_string(),
+            configuration: "{}".to_string(),
+            removed,
+        })
+    }
+
+    #[tokio::test]
+    #[cfg(feature = "datafusion")]
+    async fn test_conflicting_domain_metadata() {
+        // Both transactions carry a domain action for the same domain
+        let concurrent_actions = vec![domain_action("app.domain", false)];
+        let current_actions = vec![domain_action("app.domain", true)];
+
+        let result = execute_test(None, None, concurrent_actions, current_actions, false).await;
+
+        assert!(
+            matches!(result, Err(CommitConflictError::ConcurrentTransaction)),
+            "Same domain metadata should conflict"
+        );
+    }
+
+    #[tokio::test]
+    #[cfg(feature = "datafusion")]
+    async fn test_non_conflicting_different_domain_metadata() {
+        let concurrent_actions = vec![domain_action("app.other", false)];
+        let current_actions = vec![domain_action("app.domain", false)];
+
+        let result = execute_test(None, None, concurrent_actions, current_actions, false).await;
+
+        assert!(
+            result.is_ok(),
+            "Different domain metadata should not conflict"
+        );
+    }
+
+    #[tokio::test]
+    #[cfg(feature = "datafusion")]
+    async fn test_domain_metadata_only_in_winning_commit_does_not_conflict() {
+        let concurrent_actions = vec![domain_action("app.domain", false)];
+        let current_actions = vec![simple_add(true, "1", "10").into()];
+
+        let result = execute_test(None, None, concurrent_actions, current_actions, false).await;
+
+        assert!(
+            result.is_ok(),
+            "Domain metadata in only one transaction should not conflict"
         );
     }
 
