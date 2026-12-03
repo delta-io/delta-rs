@@ -262,6 +262,92 @@ def test_is_deltatable_releases_gil_while_waiting_on_storage():
             server.shutdown()
 
 
+@pytest.mark.pyarrow
+@pytest.mark.timeout(timeout=15, method="thread")
+@pytest.mark.parametrize(
+    "method_name",
+    [
+        "get_file_info_selector",
+        "open_input_file",
+        "copy_file",
+        "delete_file",
+        "delete_dir",
+        "move_file",
+    ],
+)
+def test_storage_handler_releases_gil_while_waiting_on_storage(method_name):
+    from pyarrow.fs import FileSelector
+
+    from deltalake.fs import DeltaStorageHandler
+
+    class InProcessAzure(BaseHTTPRequestHandler):
+        def _respond(self):
+            length = int(self.headers.get("Content-Length", 0) or 0)
+            if length:
+                self.rfile.read(length)
+            body = b"<EnumerationResults><Blobs></Blobs></EnumerationResults>"
+            self.send_response(200)
+            self.send_header("Content-Type", "application/xml")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Last-Modified", "Wed, 09 Sep 2009 09:20:02 GMT")
+            self.send_header("ETag", '"0x1"')
+            self.send_header("x-ms-blob-type", "BlockBlob")
+            self.end_headers()
+            if self.command != "HEAD":
+                self.wfile.write(body)
+
+        do_GET = _respond
+        do_HEAD = _respond
+        do_PUT = _respond
+        do_POST = _respond
+        do_DELETE = _respond
+
+        def log_message(self, *args):
+            pass
+
+    # The server runs in this process, so holding the GIL during the request
+    # stops it from answering and the request times out.
+    with ThreadingHTTPServer(("127.0.0.1", 0), InProcessAzure) as server:
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        handler = DeltaStorageHandler(
+            "abfss://container@account.dfs.core.windows.net/table",
+            options={
+                "account_name": "account",
+                "account_key": "a2V5",
+                "azure_storage_endpoint": f"http://127.0.0.1:{server.server_address[1]}",
+                "allow_http": "true",
+                "timeout": "2s",
+                "max_retries": "0",
+            },
+        )
+        calls = {
+            "get_file_info_selector": lambda: handler.get_file_info_selector(
+                FileSelector("")
+            ),
+            "open_input_file": lambda: handler.open_input_file("file.json"),
+            "copy_file": lambda: handler.copy_file("src.json", "dest.json"),
+            "delete_file": lambda: handler.delete_file("file.json"),
+            "delete_dir": lambda: handler.delete_dir("dir"),
+            "move_file": lambda: handler.move("src.json", "dest.json"),
+        }
+        started = time.perf_counter()
+        try:
+            try:
+                calls[method_name]()
+            except Exception as err:
+                message = str(err).lower()
+                assert "timed out" not in message and "timeout" not in message, (
+                    f"{method_name} held the GIL: {err!r}"
+                )
+        finally:
+            elapsed = time.perf_counter() - started
+            server.shutdown()
+
+    assert elapsed < 1.5, (
+        f"{method_name} held the GIL while waiting on storage: elapsed={elapsed:.3f}s"
+    )
+
+
 @pytest.mark.s3
 @pytest.mark.integration
 @pytest.mark.timeout(timeout=30, method="thread")
