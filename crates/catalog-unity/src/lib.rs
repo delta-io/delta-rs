@@ -684,6 +684,7 @@ impl UnityCatalogBuilder {
         let (cc_client, update_client) =
             if let CredentialProvider::BearerToken(ref token) = credential {
                 let config = ClientConfig::build(workspace_url.clone(), token)
+                    .with_additional_user_agent([("delta-rs", deltalake_core::crate_version())])
                     .build()
                     .map_err(UnityCatalogError::from)?;
 
@@ -1326,6 +1327,52 @@ mod tests {
     use crate::credential::TokenCredential;
     use reqwest_middleware::ClientWithMiddleware;
     use std::collections::HashMap;
+
+    #[tokio::test]
+    async fn test_catalog_managed_user_agent_identifies_delta_rs() {
+        use httpmock::MockServer;
+        use unity_catalog_delta_client_api::{
+            Operation, TableIdentifier, UpdateTableClient, UpdateTableRequest,
+        };
+
+        let server = MockServer::start_async().await;
+        let requests = server
+            .mock_async(|when, then| {
+                when.header_prefix("user-agent", "Unity-Catalog-Delta-Rest-Rust-Client/")
+                    .header_suffix(
+                        "user-agent",
+                        format!(" delta-rs/{}", deltalake_core::crate_version()),
+                    );
+                then.status(200)
+                    .json_body(serde_json::json!({"storage-credentials": []}));
+            })
+            .await;
+        let uc = UnityCatalogBuilder::builder()
+            .workspace_url(server.base_url())
+            .bearer_token("test_token")
+            .allow_http_url(true)
+            .build()
+            .build()
+            .unwrap();
+
+        let read_result = uc
+            .delta_rest_client()
+            .unwrap()
+            .get_table_credentials("catalog", "schema", "table", Operation::Read)
+            .await;
+        let write_result = uc
+            .delta_update_client()
+            .unwrap()
+            .update_table(
+                &TableIdentifier::new("catalog", "schema", "table"),
+                UpdateTableRequest::new(vec![], vec![]).unwrap(),
+            )
+            .await;
+
+        requests.assert_calls_async(2).await;
+        read_result.unwrap();
+        write_result.unwrap();
+    }
 
     #[test]
     fn test_unitycatalogbuilder_with_storage_options() {
