@@ -1100,9 +1100,11 @@ class DeltaTable:
                 elif isinstance(value, datetime):
                     if value.tzinfo is None:
                         value = value.replace(tzinfo=timezone.utc)
+                    # exact integer microseconds; float timestamp() can be off by one
                     value = str(
-                        int(value.timestamp() * 1000 * 1000)
-                    )  # convert to microseconds
+                        (value - datetime(1970, 1, 1, tzinfo=timezone.utc))
+                        // timedelta(microseconds=1)
+                    )
                 else:
                     raise TypeError(
                         "Invalid datatype provided in new_values, only int, float, bool, list, str or datetime or accepted."
