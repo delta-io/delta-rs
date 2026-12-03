@@ -684,6 +684,7 @@ impl UnityCatalogBuilder {
         let (cc_client, update_client) =
             if let CredentialProvider::BearerToken(ref token) = credential {
                 let config = ClientConfig::build(workspace_url.clone(), token)
+                    .with_additional_user_agent([("delta-rs", deltalake_core::crate_version())])
                     .build()
                     .map_err(UnityCatalogError::from)?;
 
