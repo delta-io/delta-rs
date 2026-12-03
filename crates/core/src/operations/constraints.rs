@@ -344,7 +344,7 @@ mod tests {
         let version = table.version();
         assert_eq!(version, Some(1));
 
-        let expected_expr = vec!["value < 1000"];
+        let expected_expr = vec!["`value` < 1000"];
         assert_eq!(
             get_constraint_op_params(&mut table)
                 .await
@@ -371,8 +371,8 @@ mod tests {
         assert_eq!(version, Some(1));
 
         let expected_exprs = HashMap::from([
-            ("id".to_string(), "value < 1000".to_string()),
-            ("id2".to_string(), "value < 20".to_string()),
+            ("id".to_string(), "`value` < 1000".to_string()),
+            ("id2".to_string(), "`value` < 20".to_string()),
         ]);
         assert_eq!(get_constraint_op_params(&mut table).await, expected_exprs);
         assert_eq!(
@@ -399,7 +399,7 @@ mod tests {
         let version = table.version();
         assert_eq!(version, Some(1));
 
-        let expected_expr = vec!["value < 1000"];
+        let expected_expr = vec!["`value` < 1000"];
         assert_eq!(
             get_constraint_op_params(&mut table)
                 .await
@@ -449,7 +449,8 @@ mod tests {
         let version = table.version();
         assert_eq!(version, Some(1));
 
-        let expected_expr = vec!["\"vAlue\" < 1000"]; // spellchecker:disable-line
+        // Stored Spark-compatible: bare identifiers, never double-quoted (delta-rs#4993).
+        let expected_expr = vec!["`vAlue` < 1000"]; // spellchecker:disable-line
         assert_eq!(
             get_constraint_op_params(&mut table)
                 .await
@@ -569,7 +570,7 @@ mod tests {
         // The literal is coerced to decimal(10, 2); the stored SQL must keep its scale.
         assert_eq!(
             get_constraint(&table, "delta.constraints.price_floor"),
-            "price > '10.50'::decimal(10, 2)"
+            "`price` > '10.50'::decimal(10, 2)"
         );
 
         // 20.00 passes the constraint, 5.00 does not.
