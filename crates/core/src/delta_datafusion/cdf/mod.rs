@@ -171,3 +171,19 @@ impl FileAction for Remove {
         self.deletion_vector.is_some()
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cdf_commit_version_is_signed_long() {
+        for fields in [&*CDC_PARTITION_SCHEMA, &*ADD_PARTITION_SCHEMA] {
+            let field = fields
+                .iter()
+                .find(|field| field.name() == COMMIT_VERSION_COL)
+                .unwrap();
+            assert_eq!(field.data_type(), &DataType::Int64);
+        }
+    }
+}
