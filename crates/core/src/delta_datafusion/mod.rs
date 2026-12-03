@@ -70,7 +70,9 @@ pub use self::table_provider::next::{
 pub(crate) use self::utils::*;
 pub use cdf::scan::DeltaCdfTableProvider;
 pub(crate) use column_mapping::ColumnMappingState;
-pub(crate) use data_validation::{DataValidationExec, constraints_to_exprs, validation_predicates};
+pub(crate) use data_validation::{
+    DataValidationExec, ValidationCheck, constraints_to_exprs, validation_predicates,
+};
 pub(crate) use find_files::*;
 pub(crate) use table_provider::next::RuntimeFileFilter;
 pub(crate) use table_provider::next::normalize_path_as_file_id;
@@ -575,47 +577,55 @@ impl TableProviderFactory for DeltaTableFactory {
     }
 }
 
-/// A wrapper for Deltafusion's Column to preserve case-sensitivity during string conversion
+/// The column or struct field that an assignment of `update` or `merge` sets
+///
+/// The name is kept as written, for example `value`, `s.a` or `target.s.a`. The operation
+/// resolves it against the table schema when it runs.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct DeltaColumn {
-    inner: Column,
+    name: String,
+}
+
+impl DeltaColumn {
+    pub(crate) fn name(&self) -> &str {
+        &self.name
+    }
 }
 
 impl From<&str> for DeltaColumn {
     fn from(c: &str) -> Self {
-        DeltaColumn {
-            inner: Column::from_qualified_name_ignore_case(c),
-        }
+        DeltaColumn { name: c.to_owned() }
     }
 }
 
 /// Create a column, cloning the string
 impl From<&String> for DeltaColumn {
     fn from(c: &String) -> Self {
-        DeltaColumn {
-            inner: Column::from_qualified_name_ignore_case(c),
-        }
+        DeltaColumn { name: c.clone() }
     }
 }
 
 /// Create a column, reusing the existing string
 impl From<String> for DeltaColumn {
     fn from(c: String) -> Self {
-        DeltaColumn {
-            inner: Column::from_qualified_name_ignore_case(c),
-        }
+        DeltaColumn { name: c }
     }
 }
 
+/// Reads the name as `[table.]column`. A name that sets a struct field, such as `s.a`, gives
+/// the column `a` of the table `s`.
 impl From<DeltaColumn> for Column {
     fn from(value: DeltaColumn) -> Self {
-        value.inner
+        Column::from_qualified_name_ignore_case(value.name)
     }
 }
 
-/// Create a column, reusing the existing datafusion column
+/// Create a column from a datafusion column. The table reference and the name are quoted.
 impl From<Column> for DeltaColumn {
     fn from(c: Column) -> Self {
-        DeltaColumn { inner: c }
+        DeltaColumn {
+            name: c.quoted_flat_name(),
+        }
     }
 }
 
@@ -1316,6 +1326,30 @@ mod tests {
             "+--------------------+--------------------+",
         ];
         assert_batches_sorted_eq!(&expected, &actual);
+    }
+
+    #[tokio::test]
+    async fn test_select_from_column_mapping() -> DeltaResult<()> {
+        let table = open_fs_path("../test/tests/data/table_with_column_mapping");
+        let provider = table.table_provider().await.unwrap();
+        let ctx: SessionContext = DeltaSessionContext::default().into();
+        ctx.register_table("test", provider).unwrap();
+
+        let df = ctx.sql("select * from test").await?;
+        let actual = df.collect().await?;
+        let expected = vec![
+            "+--------------------+------------------------+",
+            "| Company Very Short | Super Name             |",
+            "+--------------------+------------------------+",
+            "| BME                | Timothy Lamb           |",
+            "| BMS                | Anthony Johnson        |",
+            "| BMS                | Mr. Daniel Ferguson MD |",
+            "| BMS                | Nathan Bennett         |",
+            "| BMS                | Stephanie Mcgrath      |",
+            "+--------------------+------------------------+",
+        ];
+        assert_batches_sorted_eq!(&expected, &actual);
+        Ok(())
     }
 
     #[tokio::test]

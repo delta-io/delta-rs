@@ -1,6 +1,7 @@
 //! Helper module to check if a transaction can be committed in case of conflicting commits.
 use std::collections::HashSet;
 
+use bytes::Bytes;
 use delta_kernel::table_features::TableFeature;
 use delta_kernel::table_properties::IsolationLevel;
 
@@ -25,6 +26,7 @@ use itertools::Either;
 
 /// Exceptions raised during commit conflict resolution
 #[derive(thiserror::Error, Debug)]
+#[non_exhaustive]
 pub enum CommitConflictError {
     /// This exception occurs when a concurrent operation adds files in the same partition
     /// (or anywhere in an un-partitioned table) that your operation reads. The file additions
@@ -258,6 +260,8 @@ impl<'a> TransactionInfo<'a> {
 pub(crate) struct WinningCommitSummary {
     pub actions: Vec<Action>,
     pub commit_info: Option<CommitInfo>,
+    /// The commit file exactly as it is stored in the log.
+    pub bytes: Bytes,
 }
 
 impl WinningCommitSummary {
@@ -284,6 +288,7 @@ impl WinningCommitSummary {
                 Ok(Self {
                     actions,
                     commit_info,
+                    bytes,
                 })
             }
             None => Err(DeltaTableError::InvalidVersion(winning_commit_version)),
@@ -293,9 +298,8 @@ impl WinningCommitSummary {
     pub fn metadata_updates(&self) -> Vec<Metadata> {
         self.actions
             .iter()
-            .cloned()
             .filter_map(|action| match action {
-                Action::Metadata(metadata) => Some(metadata),
+                Action::Metadata(metadata) => Some(metadata.clone()),
                 _ => None,
             })
             .collect()
@@ -304,9 +308,8 @@ impl WinningCommitSummary {
     pub fn app_level_transactions(&self) -> HashSet<String> {
         self.actions
             .iter()
-            .cloned()
             .filter_map(|action| match action {
-                Action::Txn(txn) => Some(txn.app_id),
+                Action::Txn(txn) => Some(txn.app_id.clone()),
                 _ => None,
             })
             .collect()
@@ -315,9 +318,8 @@ impl WinningCommitSummary {
     pub fn protocol(&self) -> Vec<Protocol> {
         self.actions
             .iter()
-            .cloned()
             .filter_map(|action| match action {
-                Action::Protocol(protocol) => Some(protocol),
+                Action::Protocol(protocol) => Some(protocol.clone()),
                 _ => None,
             })
             .collect()
@@ -326,9 +328,8 @@ impl WinningCommitSummary {
     pub fn removed_files(&self) -> Vec<Remove> {
         self.actions
             .iter()
-            .cloned()
             .filter_map(|action| match action {
-                Action::Remove(remove) => Some(remove),
+                Action::Remove(remove) => Some(remove.clone()),
                 _ => None,
             })
             .collect()
@@ -337,9 +338,8 @@ impl WinningCommitSummary {
     pub fn added_files(&self) -> Vec<Add> {
         self.actions
             .iter()
-            .cloned()
             .filter_map(|action| match action {
-                Action::Add(add) => Some(add),
+                Action::Add(add) => Some(add.clone()),
                 _ => None,
             })
             .collect()
@@ -425,6 +425,7 @@ impl<'a> ConflictChecker<'a> {
         self.check_for_deleted_files_against_current_txn_read_files()?;
         self.check_for_deleted_files_against_current_txn_deleted_files()?;
         self.check_for_updated_application_transaction_ids_that_current_txn_depends_on()?;
+        self.check_for_domain_metadata_conflicts()?;
         Ok(())
     }
 
@@ -552,8 +553,17 @@ impl<'a> ConflictChecker<'a> {
                         .metadata()
                         .partition_columns()
                         .to_vec();
-                    AddContainer::new(&added_files_to_check, &partition_columns, arrow_schema)
-                        .predicate_matches(predicate.clone())
+                    let table_configuration = self.txn_info.read_snapshot.table_configuration();
+                    let kernel_schema = table_configuration.logical_schema();
+                    let column_mapping_mode = table_configuration.column_mapping_mode();
+                    AddContainer::new(
+                        &added_files_to_check,
+                        &partition_columns,
+                        arrow_schema,
+                        &kernel_schema,
+                        column_mapping_mode,
+                    )
+                    .predicate_matches(predicate.clone())
                         .map_err(|err| CommitConflictError::Predicate {
                             source: Box::new(err),
                         })?
@@ -627,9 +637,8 @@ impl<'a> ConflictChecker<'a> {
             .txn_info
             .actions
             .iter()
-            .cloned()
             .filter_map(|action| match action {
-                Action::Remove(remove) => Some(remove.path),
+                Action::Remove(remove) => Some(remove.path.clone()),
                 _ => None,
             })
             .collect();
@@ -637,7 +646,6 @@ impl<'a> ConflictChecker<'a> {
             .winning_commit_summary
             .removed_files()
             .iter()
-            .filter(|r| r.data_change)
             .map(|r| r.path.clone())
             .collect();
         let intersection: HashSet<&String> = txn_deleted_files
@@ -665,6 +673,29 @@ impl<'a> ConflictChecker<'a> {
             .intersection(&self.txn_info.read_app_ids)
             .collect();
         if !txn_overlap.is_empty() {
+            Err(CommitConflictError::ConcurrentTransaction)
+        } else {
+            Ok(())
+        }
+    }
+
+    /// Fail if the winning transaction and the current transaction both contain a
+    /// DomainMetadata action for the same domain. Removed domains count as well.
+    fn check_for_domain_metadata_conflicts(&self) -> Result<(), CommitConflictError> {
+        let winning_domains: HashSet<&str> = self
+            .winning_commit_summary
+            .actions
+            .iter()
+            .filter_map(|action| match action {
+                Action::DomainMetadata(domain) => Some(domain.domain.as_str()),
+                _ => None,
+            })
+            .collect();
+        let domain_overlap = self.txn_info.actions.iter().any(|action| match action {
+            Action::DomainMetadata(domain) => winning_domains.contains(domain.domain.as_str()),
+            _ => false,
+        });
+        if domain_overlap {
             Err(CommitConflictError::ConcurrentTransaction)
         } else {
             Ok(())
@@ -807,6 +838,7 @@ mod tests {
         let summary = WinningCommitSummary {
             actions: concurrent,
             commit_info: None,
+            bytes: Bytes::new(),
         };
         let checker = ConflictChecker::new(transaction_info, summary, None);
         checker.check_conflicts()
@@ -1292,21 +1324,20 @@ mod tests {
             false,
         )
         .await;
-        // Should succeed because two compaction removes (data_change=false) on the same file
-        // are physical-layout-only and do not logically delete anything — mirroring the filter
-        // on the read-delete check and matching the Spark reference implementation.
+        // Must conflict: both compactions rewrite the file's rows into their own new file, so
+        // letting both commit duplicates those rows. Spark checks every RemoveFile here too.
         assert!(
-            result.is_ok(),
-            "Concurrent compaction removes (data_change=false) on the same file should not raise ConcurrentDeleteDelete: {result:?}"
+            matches!(result, Err(CommitConflictError::ConcurrentDeleteDelete)),
+            "Concurrent compaction removes (data_change=false) on the same file should raise ConcurrentDeleteDelete: {result:?}"
         );
     }
 
     #[tokio::test]
     #[cfg(feature = "datafusion")]
-    async fn test_compaction_remove_does_not_conflict_with_real_delete() {
-        // OPTIMIZE compaction removed file F (data_change=false).
+    async fn test_compaction_remove_conflicts_with_real_delete() {
+        // OPTIMIZE compaction removed file F (data_change=false) and moved its rows into a new file.
         // Current transaction also wants to delete F (data_change=true, real logical delete).
-        // With the old unfiltered check this raised ConcurrentDeleteDelete spuriously.
+        // Removing F again would not delete those rows, so this must conflict.
         let file = simple_add(true, "1", "10");
         let mut setup_actions = init_table_actions();
         setup_actions.push(file.clone().into());
@@ -1325,11 +1356,9 @@ mod tests {
             false,
         )
         .await;
-        // The compaction removed the file physically but not logically; our real delete
-        // should be allowed through (idempotent — the file is gone either way).
         assert!(
-            result.is_ok(),
-            "Compaction remove (data_change=false) should not conflict with a concurrent real delete: {result:?}"
+            matches!(result, Err(CommitConflictError::ConcurrentDeleteDelete)),
+            "Compaction remove (data_change=false) should conflict with a concurrent real delete: {result:?}"
         );
     }
 
@@ -1417,6 +1446,7 @@ mod tests {
         let summary = WinningCommitSummary {
             actions: vec![ActionFactory::remove(&file_unread, true).into()],
             commit_info: None,
+            bytes: Bytes::new(),
         };
         assert!(matches!(
             ConflictChecker::new(transaction_info, summary, None).check_conflicts(),
@@ -1485,6 +1515,57 @@ mod tests {
         assert!(
             result.is_ok(),
             "Non-conflicting app transactions should succeed"
+        );
+    }
+
+    fn domain_action(domain: &str, removed: bool) -> Action {
+        Action::DomainMetadata(crate::kernel::DomainMetadata {
+            domain: domain.to_string(),
+            configuration: "{}".to_string(),
+            removed,
+        })
+    }
+
+    #[tokio::test]
+    #[cfg(feature = "datafusion")]
+    async fn test_conflicting_domain_metadata() {
+        // Both transactions carry a domain action for the same domain
+        let concurrent_actions = vec![domain_action("app.domain", false)];
+        let current_actions = vec![domain_action("app.domain", true)];
+
+        let result = execute_test(None, None, concurrent_actions, current_actions, false).await;
+
+        assert!(
+            matches!(result, Err(CommitConflictError::ConcurrentTransaction)),
+            "Same domain metadata should conflict"
+        );
+    }
+
+    #[tokio::test]
+    #[cfg(feature = "datafusion")]
+    async fn test_non_conflicting_different_domain_metadata() {
+        let concurrent_actions = vec![domain_action("app.other", false)];
+        let current_actions = vec![domain_action("app.domain", false)];
+
+        let result = execute_test(None, None, concurrent_actions, current_actions, false).await;
+
+        assert!(
+            result.is_ok(),
+            "Different domain metadata should not conflict"
+        );
+    }
+
+    #[tokio::test]
+    #[cfg(feature = "datafusion")]
+    async fn test_domain_metadata_only_in_winning_commit_does_not_conflict() {
+        let concurrent_actions = vec![domain_action("app.domain", false)];
+        let current_actions = vec![simple_add(true, "1", "10").into()];
+
+        let result = execute_test(None, None, concurrent_actions, current_actions, false).await;
+
+        assert!(
+            result.is_ok(),
+            "Domain metadata in only one transaction should not conflict"
         );
     }
 
