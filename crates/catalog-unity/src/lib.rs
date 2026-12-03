@@ -1327,6 +1327,83 @@ mod tests {
     use reqwest_middleware::ClientWithMiddleware;
     use std::collections::HashMap;
 
+    #[tokio::test]
+    async fn test_catalog_managed_user_agent_identifies_delta_rs() {
+        use httpmock::Method::{GET, POST};
+        use httpmock::MockServer;
+        use unity_catalog_delta_client_api::{
+            Commit, DeltaTableRequirement, DeltaTableUpdate, TableIdentifier, UpdateTableClient,
+            UpdateTableRequest,
+        };
+
+        let server = MockServer::start_async().await;
+        let path = "/api/2.1/unity-catalog/delta/v1/catalogs/catalog/schemas/schema/tables/table";
+        let client_token = format!(" delta-rs/{}", deltalake_core::crate_version());
+        let table_uuid = "00000000-0000-0000-0000-000000000001";
+        let read = server
+            .mock_async(|when, then| {
+                when.method(GET)
+                    .path(path)
+                    .header_prefix("user-agent", "Unity-Catalog-Delta-Rest-Rust-Client/")
+                    .header_suffix("user-agent", client_token.as_str());
+                then.status(200).json_body(serde_json::json!({
+                    "metadata": {
+                        "etag": "test-etag",
+                        "table-type": "MANAGED",
+                        "table-uuid": table_uuid,
+                        "location": "file:///table",
+                        "created-time": 0,
+                        "updated-time": 0,
+                        "columns": {"type": "struct", "fields": []},
+                        "properties": {"delta.feature.catalogManaged": "supported"}
+                    },
+                    "commits": []
+                }));
+            })
+            .await;
+        let write = server
+            .mock_async(|when, then| {
+                when.method(POST)
+                    .path(path)
+                    .header_prefix("user-agent", "Unity-Catalog-Delta-Rest-Rust-Client/")
+                    .header_suffix("user-agent", client_token.as_str());
+                then.status(204);
+            })
+            .await;
+        let uc = UnityCatalogBuilder::builder()
+            .workspace_url(server.base_url())
+            .bearer_token("test_token")
+            .allow_http_url(true)
+            .build()
+            .build()
+            .unwrap();
+
+        let read_result = uc
+            .delta_rest_client()
+            .unwrap()
+            .load_table("catalog", "schema", "table")
+            .await;
+        let request = UpdateTableRequest::new(
+            vec![DeltaTableRequirement::AssertTableUuid {
+                uuid: table_uuid.to_string(),
+            }],
+            vec![DeltaTableUpdate::AddCommit {
+                commit: Commit::new(1, 0, "00000000000000000001.commit.json", 0, 0),
+            }],
+        )
+        .unwrap();
+        let write_result = uc
+            .delta_update_client()
+            .unwrap()
+            .update_table(&TableIdentifier::new("catalog", "schema", "table"), request)
+            .await;
+
+        read.assert_async().await;
+        write.assert_async().await;
+        read_result.unwrap();
+        write_result.unwrap();
+    }
+
     #[test]
     fn test_unitycatalogbuilder_with_storage_options() {
         let mut storage_options = HashMap::new();
