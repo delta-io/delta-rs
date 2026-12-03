@@ -21,7 +21,7 @@ pub const COMMIT_TIMESTAMP_COL: &str = "_commit_timestamp";
 
 pub(crate) static CDC_PARTITION_SCHEMA: LazyLock<Vec<Field>> = LazyLock::new(|| {
     vec![
-        Field::new(COMMIT_VERSION_COL, DataType::UInt64, true),
+        Field::new(COMMIT_VERSION_COL, DataType::Int64, true),
         Field::new(
             COMMIT_TIMESTAMP_COL,
             DataType::Timestamp(TimeUnit::Millisecond, None),
@@ -32,7 +32,7 @@ pub(crate) static CDC_PARTITION_SCHEMA: LazyLock<Vec<Field>> = LazyLock::new(|| 
 pub(crate) static ADD_PARTITION_SCHEMA: LazyLock<Vec<Field>> = LazyLock::new(|| {
     vec![
         Field::new(CHANGE_TYPE_COL, DataType::Utf8, true),
-        Field::new(COMMIT_VERSION_COL, DataType::UInt64, true),
+        Field::new(COMMIT_VERSION_COL, DataType::Int64, true),
         Field::new(
             COMMIT_TIMESTAMP_COL,
             DataType::Timestamp(TimeUnit::Millisecond, None),

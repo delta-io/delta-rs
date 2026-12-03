@@ -532,7 +532,7 @@ impl CdfLoadBuilder {
         let mut file_groups: ScalarPartitionMap = HashMap::new();
 
         for spec in specs {
-            let spec_partition_values = create_spec_partition_values(&spec, action_type.as_ref());
+            let spec_partition_values = create_spec_partition_values(&spec, action_type.as_ref())?;
 
             for action in spec.actions {
                 let partition_values = table_partition_cols
