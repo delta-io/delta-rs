@@ -399,15 +399,6 @@ impl ProtocolChecker {
             }
         }
 
-        if actions
-            .iter()
-            .any(|action| matches!(action, Action::DomainMetadata(_)))
-        {
-            return Err(TransactionError::UnsupportedTableFeatures(vec![
-                TableFeature::DomainMetadata,
-            ]));
-        }
-
         let enables_in_commit_timestamps = actions.iter().any(|action| {
             matches!(action, Action::Metadata(metadata) if metadata
                 .configuration()
@@ -848,7 +839,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_can_commit_rejects_domain_metadata_actions() {
+    async fn test_can_commit_accepts_domain_metadata_actions() {
         let snapshot = DeltaTableState::from_actions(vec![
             Action::Protocol(ProtocolInner::new(1, 1).as_kernel()),
             metadata_action(None).into(),
@@ -862,14 +853,11 @@ mod tests {
             removed: false,
         })];
 
-        let err = INSTANCE
-            .can_commit(snapshot.snapshot(), &actions, &op)
-            .unwrap_err();
-        assert!(matches!(
-            err,
-            TransactionError::UnsupportedTableFeatures(features)
-                if features == vec![TableFeature::DomainMetadata]
-        ));
+        assert!(
+            INSTANCE
+                .can_commit(snapshot.snapshot(), &actions, &op)
+                .is_ok()
+        );
     }
 
     #[tokio::test]
