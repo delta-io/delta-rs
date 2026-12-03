@@ -1163,7 +1163,7 @@ mod tests {
 
         let last_commit = table.last_commit().await.unwrap();
         let parameters = last_commit.operation_parameters.clone().unwrap();
-        assert_eq!(parameters["predicate"], json!("value = 1"));
+        assert_eq!(parameters["predicate"], json!("`value` = 1"));
         let operation_metrics = last_delete_operation_metrics(&table).await;
         assert!(operation_metrics.contains_key("scan_time_ms"));
 
@@ -2202,7 +2202,7 @@ mod tests {
 
         let last_commit = table.last_commit().await.unwrap();
         let parameters = last_commit.operation_parameters.clone().unwrap();
-        assert_eq!(parameters["predicate"], json!("id = 'A'"));
+        assert_eq!(parameters["predicate"], json!("`id` = 'A'"));
 
         let expected = [
             "+----+-------+------------+",
@@ -2249,7 +2249,7 @@ mod tests {
         let parameters = last_commit.operation_parameters.clone().unwrap();
         assert_eq!(
             parameters["predicate"],
-            json!("data = decode('626262', 'hex')")
+            json!("`data` = decode('626262', 'hex')")
         );
 
         let mut values = Vec::new();
@@ -2295,7 +2295,7 @@ mod tests {
 
         let last_commit = table.last_commit().await.unwrap();
         let parameters = last_commit.operation_parameters.clone().unwrap();
-        assert_eq!(parameters["predicate"], json!("name = 'bob'"));
+        assert_eq!(parameters["predicate"], json!("`name` = 'bob'"));
 
         let expected = [
             "+---------+-------+",
@@ -2354,7 +2354,7 @@ mod tests {
 
         let last_commit = table.last_commit().await.unwrap();
         let parameters = last_commit.operation_parameters.clone().unwrap();
-        assert_eq!(parameters["predicate"], json!("name = 'bob'"));
+        assert_eq!(parameters["predicate"], json!("`name` = 'bob'"));
 
         let expected = [
             "+---------+-------+",
