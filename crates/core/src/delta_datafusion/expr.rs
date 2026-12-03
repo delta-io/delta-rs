@@ -606,25 +606,9 @@ fn spark_sql_column_name(column: &Column) -> String {
     }
 }
 
-/// Format an identifier as Spark-compatible SQL: bare when every character is a valid
-/// identifier character (mixed case included — Spark resolves identifiers case-insensitively)
-/// and backtick-quoted otherwise, never double-quoted.
+/// Format an identifier as Spark-compatible SQL: always backtick-quoted, never double-quoted.
 fn spark_sql_identifier(name: &str) -> String {
-    let needs_quotes = {
-        let mut chars = name.chars();
-        match chars.next() {
-            Some(first) if first.is_ascii_alphabetic() || first == '_' => {
-                !chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
-            }
-            // Empty or leading non-letter: must quote.
-            _ => true,
-        }
-    };
-    if needs_quotes {
-        format!("`{}`", name.replace('`', "``"))
-    } else {
-        name.to_string()
-    }
+    Ident::with_quote('`', name).to_string()
 }
 
 impl Display for SqlFormat<'_> {
@@ -735,9 +719,9 @@ impl Display for SqlFormat<'_> {
                 negated,
             }) => {
                 if *negated {
-                    write!(f, "{expr} NOT IN ({})", expr_vec_fmt!(list))
+                    write!(f, "{} NOT IN ({})", SqlFormat { expr }, expr_vec_fmt!(list))
                 } else {
-                    write!(f, "{expr} IN ({})", expr_vec_fmt!(list))
+                    write!(f, "{} IN ({})", SqlFormat { expr }, expr_vec_fmt!(list))
                 }
             }
             _ => Err(fmt::Error),
@@ -1178,7 +1162,7 @@ mod test {
             parse_generated_column_expression(&schema, &generated_col, &session.state()).unwrap();
         assert_eq!(
             fmt_expr_to_sql(&expr).unwrap(),
-            "arrow_cast(date_trunc('year', event_date), 'Date32')"
+            "arrow_cast(date_trunc('year', `event_date`), 'Date32')"
         );
     }
 
@@ -1214,7 +1198,7 @@ mod test {
                 .unwrap();
             assert_eq!(
                 fmt_expr_to_sql(&expr).unwrap(),
-                format!("arrow_cast(date_trunc('{normalized}', event_date), 'Date32')"),
+                format!("arrow_cast(date_trunc('{normalized}', `event_date`), 'Date32')"),
                 "unit {unit} normalized unexpectedly",
             );
         }
@@ -1235,7 +1219,7 @@ mod test {
 
         let expr =
             parse_generated_column_expression(&schema, &generated_col, &session.state()).unwrap();
-        assert_eq!(fmt_expr_to_sql(&expr).unwrap(), "trunc(amount, 2)");
+        assert_eq!(fmt_expr_to_sql(&expr).unwrap(), "trunc(`amount`, 2)");
     }
 
     #[test]
@@ -1279,7 +1263,7 @@ mod test {
             parse_generated_column_expression(&schema, &generated_col, &session.state()).unwrap();
         assert_eq!(
             fmt_expr_to_sql(&expr).unwrap(),
-            "arrow_cast(coalesce(date_trunc('month', event_date), event_date), 'Date32')"
+            "arrow_cast(coalesce(date_trunc('month', `event_date`), `event_date`), 'Date32')"
         );
     }
 
@@ -1308,24 +1292,24 @@ mod test {
                 Expr::Column(Column::from_qualified_name_ignore_case("Value3")).eq(lit(3_i64)),
                 // Stored Spark-compatible: bare identifiers, never double-quoted
                 // (delta-rs#4993).
-                "Value3 = 3".to_string()
+                "`Value3` = 3".to_string()
             ),
-            simple!(col("active").is_true(), "active IS TRUE".to_string()),
-            simple!(col("active"), "active".to_string()),
-            simple!(col("active").eq(lit(true)), "active = true".to_string()),
-            simple!(col("active").is_null(), "active IS NULL".to_string()),
+            simple!(col("active").is_true(), "`active` IS TRUE".to_string()),
+            simple!(col("active"), "`active`".to_string()),
+            simple!(col("active").eq(lit(true)), "`active` = true".to_string()),
+            simple!(col("active").is_null(), "`active` IS NULL".to_string()),
             simple!(
                 col("modified").eq(lit("2021-02-03")),
-                "modified = '2021-02-03'".to_string()
+                "`modified` = '2021-02-03'".to_string()
             ),
             simple!(
                 col("modified").eq(lit("'validate ' escapi\\ng'")),
-                "modified = '''validate '' escapi\\ng'''".to_string()
+                "`modified` = '''validate '' escapi\\ng'''".to_string()
             ),
-            simple!(col("money").gt(lit(0.10)), "money > 0.1".to_string()),
+            simple!(col("money").gt(lit(0.10)), "`money` > 0.1".to_string()),
             ParseTest {
                 expr: col("_binary").eq(lit(ScalarValue::Binary(Some(vec![0xAA, 0x00, 0xFF])))),
-                expected: "_binary = decode('aa00ff', 'hex')".to_string(),
+                expected: "`_binary` = decode('aa00ff', 'hex')".to_string(),
                 override_expected_expr: Some(col("_binary").eq(decode(lit("aa00ff"), lit("hex")))),
             },
             ParseTest {
@@ -1333,7 +1317,7 @@ mod test {
                     Box::new(ArrowDataType::UInt16),
                     Box::new(ScalarValue::Utf8(Some("A".into()))),
                 ))),
-                expected: "id = 'A'".to_string(),
+                expected: "`id` = 'A'".to_string(),
                 // Parsing canonicalizes away dictionary wrappers.
                 override_expected_expr: Some(col("id").eq(lit(ScalarValue::Utf8(Some("A".into()))))),
             },
@@ -1342,38 +1326,38 @@ mod test {
                     Box::new(ArrowDataType::UInt16),
                     Box::new(ScalarValue::Int32(Some(3))),
                 ))),
-                expected: "value = 3".to_string(),
+                expected: "`value` = 3".to_string(),
                 // Parsing canonicalizes away dictionary wrappers.
                 override_expected_expr: Some(col("value").eq(lit(ScalarValue::Int64(Some(3))))),
             },
             simple!(
                 col("value").between(lit(20_i64), lit(30_i64)),
-                "value BETWEEN 20 AND 30".to_string()
+                "`value` BETWEEN 20 AND 30".to_string()
             ),
             simple!(
                 col("value").not_between(lit(20_i64), lit(30_i64)),
-                "value NOT BETWEEN 20 AND 30".to_string()
+                "`value` NOT BETWEEN 20 AND 30".to_string()
             ),
             simple!(
                 col("modified").like(lit("abc%")),
-                "modified LIKE 'abc%'".to_string()
+                "`modified` LIKE 'abc%'".to_string()
             ),
             simple!(
                 col("modified").not_like(lit("abc%")),
-                "modified NOT LIKE 'abc%'".to_string()
+                "`modified` NOT LIKE 'abc%'".to_string()
             ),
             simple!(
                 (((col("value") * lit(2_i64) + col("value2")) / lit(3_i64)) - col("value"))
                     .gt(lit(0_i64)),
-                "(value * 2 + value2) / 3 - value > 0".to_string()
+                "(`value` * 2 + `value2`) / 3 - `value` > 0".to_string()
             ),
             simple!(
                 col("modified").in_list(vec![lit("a"), lit("c")], false),
-                "modified IN ('a', 'c')".to_string()
+                "`modified` IN ('a', 'c')".to_string()
             ),
             simple!(
                 col("modified").in_list(vec![lit("a"), lit("c")], true),
-                "modified NOT IN ('a', 'c')".to_string()
+                "`modified` NOT IN ('a', 'c')".to_string()
             ),
             // Validate order of operations is maintained
             simple!(
@@ -1383,7 +1367,7 @@ mod test {
                     .or(col("modified")
                         .eq(lit("value2"))
                         .and(col("value").gt(lit(1_i64)))),
-                "modified = 'value' AND value = 1 OR modified = 'value2' AND value > 1".to_string()
+                "`modified` = 'value' AND `value` = 1 OR `modified` = 'value2' AND `value` > 1".to_string()
             ),
             simple!(
                 col("modified")
@@ -1394,13 +1378,13 @@ mod test {
                             .eq(lit("value2"))
                             .or(col("value").gt(lit(1_i64))),
                     ),
-                "(modified = 'value' OR value = 1) AND (modified = 'value2' OR value > 1)"
+                "(`modified` = 'value' OR `value` = 1) AND (`modified` = 'value2' OR `value` > 1)"
                     .to_string()
             ),
             // Validate functions are correctly parsed
             simple!(
                 substring(col("modified"), lit(0_i64), lit(4_i64)).eq(lit("2021")),
-                "substr(modified, 0, 4) = '2021'".to_string()
+                "substr(`modified`, 0, 4) = '2021'".to_string()
             ),
             ParseTest {
                 expr: col("value").cast_to(
@@ -1417,7 +1401,7 @@ mod test {
                     )
                     .unwrap()
                     .eq(lit("1")),
-                expected: "arrow_cast(value, 'Utf8') = '1'".to_string(),
+                expected: "arrow_cast(`value`, 'Utf8') = '1'".to_string(),
                 override_expected_expr: Some(
                     datafusion::logical_expr::Expr::BinaryExpr(BinaryExpr {
                         left: Box::new(datafusion::logical_expr::Expr::ScalarFunction(
@@ -1436,23 +1420,23 @@ mod test {
             },
             simple!(
                 col("_struct").field("a").eq(lit(20_i64)),
-                "get_field(_struct, 'a') = 20".to_string()
+                "get_field(`_struct`, 'a') = 20".to_string()
             ),
             simple!(
                 col("_struct").field("nested").field("b").eq(lit(20_i64)),
-                "get_field(get_field(_struct, 'nested'), 'b') = 20".to_string()
+                "get_field(get_field(`_struct`, 'nested'), 'b') = 20".to_string()
             ),
             simple!(
                 col("_list").index(lit(1_i64)).eq(lit(20_i64)),
-                "array_element(_list, 1) = 20".to_string()
+                "array_element(`_list`, 1) = 20".to_string()
             ),
             simple!(
                 cardinality(col("_list").range(col("value"), lit(10_i64))),
-                "cardinality(array_slice(_list, value, 10))".to_string()
+                "cardinality(array_slice(`_list`, `value`, 10))".to_string()
             ),
             ParseTest {
                 expr: col("_timestamp_ntz").gt(lit(ScalarValue::TimestampMicrosecond(Some(1262304000000000), None))),
-                expected: "_timestamp_ntz > arrow_cast('2010-01-01T00:00:00.000000', 'Timestamp(Microsecond, None)')".to_string(),
+                expected: "`_timestamp_ntz` > arrow_cast('2010-01-01T00:00:00.000000', 'Timestamp(Microsecond, None)')".to_string(),
                 override_expected_expr: Some(col("_timestamp_ntz").gt(
                     datafusion::logical_expr::Expr::ScalarFunction(
                         ScalarFunction {
@@ -1470,7 +1454,7 @@ mod test {
                     Some(1262304000000000),
                     Some("UTC".into())
                 ))),
-                expected: "_timestamp > arrow_cast('2010-01-01T00:00:00.000000', 'Timestamp(Microsecond, Some(\"UTC\"))')".to_string(),
+                expected: "`_timestamp` > arrow_cast('2010-01-01T00:00:00.000000', 'Timestamp(Microsecond, Some(\"UTC\"))')".to_string(),
                 override_expected_expr: Some(col("_timestamp").gt(
                     datafusion::logical_expr::Expr::ScalarFunction(
                         ScalarFunction {
@@ -1489,7 +1473,7 @@ mod test {
                     Some(1262304000000000123),
                     Some("UTC".into())
                 ))),
-                expected: "_timestamp_nanos > arrow_cast('2010-01-01T00:00:00.000000123', 'Timestamp(Nanosecond, Some(\"UTC\"))')".to_string(),
+                expected: "`_timestamp_nanos` > arrow_cast('2010-01-01T00:00:00.000000123', 'Timestamp(Nanosecond, Some(\"UTC\"))')".to_string(),
                 override_expected_expr: Some(col("_timestamp_nanos").gt(
                     datafusion::logical_expr::Expr::ScalarFunction(
                         ScalarFunction {
@@ -1508,7 +1492,7 @@ mod test {
                     Some(1262304000000000123),
                     None
                 ))),
-                expected: "_timestamp_nanos_ntz > arrow_cast('2010-01-01T00:00:00.000000123', 'Timestamp(Nanosecond, None)')".to_string(),
+                expected: "`_timestamp_nanos_ntz` > arrow_cast('2010-01-01T00:00:00.000000123', 'Timestamp(Nanosecond, None)')".to_string(),
                 override_expected_expr: Some(col("_timestamp_nanos_ntz").gt(
                     datafusion::logical_expr::Expr::ScalarFunction(
                         ScalarFunction {
@@ -1523,7 +1507,7 @@ mod test {
             },
             ParseTest {
                 expr: col("_date").eq(lit(ScalarValue::Date32(Some(18262)))),
-                expected: "_date = '2020-01-01'::date".to_string(),
+                expected: "`_date` = '2020-01-01'::date".to_string(),
                 override_expected_expr: Some(col("_date").eq(
                     Expr::Cast(Cast::new(
                         Box::from(lit("2020-01-01")),
@@ -1534,7 +1518,7 @@ mod test {
             // Decimal literals carry an unscaled value; the SQL text must apply the scale.
             ParseTest {
                 expr: col("_decimal").eq(lit(ScalarValue::Decimal128(Some(1), 2, 2))),
-                expected: "_decimal = '0.01'::decimal(2, 2)".to_string(),
+                expected: "`_decimal` = '0.01'::decimal(2, 2)".to_string(),
                 override_expected_expr: Some(col("_decimal").eq(Expr::Cast(Cast::new(
                     Box::from(lit("0.01")),
                     arrow_schema::DataType::Decimal128(2, 2)
@@ -1542,7 +1526,7 @@ mod test {
             },
             ParseTest {
                 expr: col("money").gt(lit(ScalarValue::Decimal128(Some(1050), 12, 2))),
-                expected: "money > '10.50'::decimal(12, 2)".to_string(),
+                expected: "`money` > '10.50'::decimal(12, 2)".to_string(),
                 override_expected_expr: Some(col("money").gt(Expr::Cast(Cast::new(
                     Box::from(lit("10.50")),
                     arrow_schema::DataType::Decimal128(12, 2)
@@ -1550,7 +1534,7 @@ mod test {
             },
             ParseTest {
                 expr: col("money").lt(lit(ScalarValue::Decimal128(Some(-105), 12, 2))),
-                expected: "money < '-1.05'::decimal(12, 2)".to_string(),
+                expected: "`money` < '-1.05'::decimal(12, 2)".to_string(),
                 override_expected_expr: Some(col("money").lt(Expr::Cast(Cast::new(
                     Box::from(lit("-1.05")),
                     arrow_schema::DataType::Decimal128(12, 2)
