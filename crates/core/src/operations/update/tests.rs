@@ -1181,3 +1181,91 @@ async fn test_update_cdc_enabled_partitions() {
     "+-------+------+------------------+-----------------+",
     ], &batches }
 }
+
+/// Writes `values` to a CDC enabled table, runs the update, and returns the change data of the
+/// update commit without `_commit_timestamp`.
+async fn update_cdf(values: Vec<i32>, predicate: Option<Expr>, update: Expr) -> Vec<RecordBatch> {
+    let table: DeltaTable = DeltaTable::new_in_memory()
+        .create()
+        .with_column(
+            "value",
+            DeltaDataType::Primitive(PrimitiveType::Integer),
+            true,
+            None,
+        )
+        .with_actions(vec![Action::Protocol(ProtocolInner::new(1, 4).as_kernel())])
+        .with_configuration_property(TableProperty::EnableChangeDataFeed, Some("true"))
+        .await
+        .unwrap();
+    let schema = Arc::new(Schema::new(vec![Field::new(
+        "value",
+        DataType::Int32,
+        true,
+    )]));
+    let batch = RecordBatch::try_new(schema, vec![Arc::new(Int32Array::from(values))]).unwrap();
+    let table = table.write(vec![batch]).await.unwrap();
+
+    let mut builder = table.update().with_update("value", update);
+    if let Some(predicate) = predicate {
+        builder = builder.with_predicate(predicate);
+    }
+    let (table, _metrics) = builder.await.unwrap();
+    assert_eq!(table.version(), Some(2));
+
+    let ctx = SessionContext::new();
+    let cdf = table
+        .scan_cdf()
+        .with_starting_version(2)
+        .build(&ctx.state(), None)
+        .await
+        .unwrap();
+    let mut batches = collect(cdf, ctx.task_ctx()).await.unwrap();
+    batches.iter_mut().for_each(|b| {
+        b.remove_column(3);
+    });
+    batches
+}
+
+#[tokio::test]
+async fn test_update_cdc_unchanged_value() {
+    let batches = update_cdf(vec![1, 2, 3], Some(col("value").eq(lit(2))), col("value")).await;
+    assert_batches_sorted_eq! {[
+    "+-------+------------------+-----------------+",
+    "| value | _change_type     | _commit_version |",
+    "+-------+------------------+-----------------+",
+    "| 2     | update_postimage | 2               |",
+    "| 2     | update_preimage  | 2               |",
+    "+-------+------------------+-----------------+",
+    ], &batches }
+}
+
+#[tokio::test]
+async fn test_update_cdc_swapped_values() {
+    let swap = when(col("value").eq(lit(1)), lit(2))
+        .otherwise(lit(1))
+        .unwrap();
+    let batches = update_cdf(vec![1, 2], None, swap).await;
+    assert_batches_sorted_eq! {[
+    "+-------+------------------+-----------------+",
+    "| value | _change_type     | _commit_version |",
+    "+-------+------------------+-----------------+",
+    "| 1     | update_postimage | 2               |",
+    "| 1     | update_preimage  | 2               |",
+    "| 2     | update_postimage | 2               |",
+    "| 2     | update_preimage  | 2               |",
+    "+-------+------------------+-----------------+",
+    ], &batches }
+}
+
+#[tokio::test]
+async fn test_update_cdc_value_equal_to_existing_row() {
+    let batches = update_cdf(vec![1, 2], Some(col("value").eq(lit(1))), lit(2)).await;
+    assert_batches_sorted_eq! {[
+    "+-------+------------------+-----------------+",
+    "| value | _change_type     | _commit_version |",
+    "+-------+------------------+-----------------+",
+    "| 1     | update_preimage  | 2               |",
+    "| 2     | update_postimage | 2               |",
+    "+-------+------------------+-----------------+",
+    ], &batches }
+}
