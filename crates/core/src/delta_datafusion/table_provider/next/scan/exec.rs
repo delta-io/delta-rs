@@ -19,6 +19,7 @@ use datafusion::common::tree_node::TreeNodeRecursion;
 use datafusion::common::{
     ColumnStatistics, HashMap, exec_err, internal_datafusion_err, internal_err, plan_err,
 };
+use datafusion::datasource::physical_plan::ParquetSource;
 use datafusion::execution::{RecordBatchStream, SendableRecordBatchStream, TaskContext};
 use datafusion::physical_expr::expressions::Column;
 use datafusion::physical_expr::utils::collect_columns;
@@ -230,14 +231,23 @@ impl DeltaScanExec {
             return plan_err!("DV child schema differs from the planned schema");
         }
 
-        fn collect_sources(plan: &Arc<dyn ExecutionPlan>, sources: &mut HashSet<usize>) {
+        // Rules may rebuild the ParquetSource, but it must keep the planned reader factory,
+        // which serves the Parquet metadata that was checked against each deletion vector.
+        fn reader_factory(config: &FileScanConfig) -> Option<usize> {
+            let source = config.file_source.downcast_ref::<ParquetSource>()?;
+            let factory = source.parquet_file_reader_factory()?;
+            Some(Arc::as_ptr(factory) as *const () as usize)
+        }
+
+        fn collect_reader_factories(plan: &Arc<dyn ExecutionPlan>, factories: &mut HashSet<usize>) {
             if let Some(exec) = plan.downcast_ref::<DataSourceExec>()
                 && let Some(config) = exec.data_source().downcast_ref::<FileScanConfig>()
+                && let Some(factory) = reader_factory(config)
             {
-                sources.insert(Arc::as_ptr(&config.file_source) as *const () as usize);
+                factories.insert(factory);
             }
             for child in plan.children() {
-                collect_sources(child, sources);
+                collect_reader_factories(child, factories);
             }
         }
 
@@ -254,7 +264,7 @@ impl DeltaScanExec {
         fn visit(
             plan: &Arc<dyn ExecutionPlan>,
             expected: &super::PhysicalFileIdentityMap,
-            sources: &HashSet<usize>,
+            reader_factories: &HashSet<usize>,
             file_filter_id: Option<u64>,
             observed: &mut HashSet<String>,
         ) -> Result<()> {
@@ -265,14 +275,14 @@ impl DeltaScanExec {
                 return visit(
                     coalesce.input(),
                     expected,
-                    sources,
+                    reader_factories,
                     file_filter_id,
                     observed,
                 );
             }
             if let Some(union) = plan.downcast_ref::<UnionExec>() {
                 for input in union.inputs() {
-                    visit(input, expected, sources, file_filter_id, observed)?;
+                    visit(input, expected, reader_factories, file_filter_id, observed)?;
                 }
                 return Ok(());
             }
@@ -282,8 +292,8 @@ impl DeltaScanExec {
             let Some(config) = source_exec.data_source().downcast_ref::<FileScanConfig>() else {
                 return plan_err!("DV child must use FileScanConfig");
             };
-            if !sources.contains(&(Arc::as_ptr(&config.file_source) as *const () as usize)) {
-                return plan_err!("DV child changed Parquet source");
+            if !reader_factory(config).is_some_and(|factory| reader_factories.contains(&factory)) {
+                return plan_err!("DV child changed Parquet reader factory");
             }
             if !matches!(
                 config.output_partitioning,
@@ -337,9 +347,15 @@ impl DeltaScanExec {
             .as_ref()
             .and_then(|pruner| pruner.predicate().expression_id());
         let mut observed = HashSet::new();
-        let mut sources = HashSet::new();
-        collect_sources(&self.input, &mut sources);
-        visit(input, expected, &sources, file_filter_id, &mut observed)?;
+        let mut reader_factories = HashSet::new();
+        collect_reader_factories(&self.input, &mut reader_factories);
+        visit(
+            input,
+            expected,
+            &reader_factories,
+            file_filter_id,
+            &mut observed,
+        )?;
         if observed.len() != expected.len() {
             return plan_err!("DV child omits selected files");
         }
@@ -1062,7 +1078,10 @@ mod tests {
     use datafusion::{
         catalog::MemTable,
         common::{ToDFSchema, stats::Precision},
-        datasource::{TableProvider, physical_plan::ParquetSource},
+        datasource::{
+            TableProvider,
+            physical_plan::{ParquetSource, parquet::CachedParquetFileReaderFactory},
+        },
         logical_expr::Operator,
         physical_expr::expressions::{
             BinaryExpr, Column, DynamicFilterPhysicalExpr, lit as physical_lit,
@@ -1989,15 +2008,29 @@ mod tests {
             .file_source
             .downcast_ref::<ParquetSource>()
             .expect("FileScanConfig must hold ParquetSource");
+        let store = session
+            .runtime_env()
+            .object_store(&config.object_store_url)?;
+        let other_factory = Arc::new(CachedParquetFileReaderFactory::new(
+            store,
+            session
+                .runtime_env()
+                .cache_manager
+                .get_file_metadata_cache(),
+        ));
         let rebound_config = FileScanConfigBuilder::from(config.clone())
-            .with_source(Arc::new(parquet_source.clone()))
+            .with_source(Arc::new(
+                parquet_source
+                    .clone()
+                    .with_parquet_file_reader_factory(other_factory),
+            ))
             .build();
         let rebound: Arc<dyn ExecutionPlan> = DataSourceExec::from_data_source(rebound_config);
         assert!(
             Arc::new(exec.clone())
                 .with_new_children(vec![rebound])
                 .is_err(),
-            "legacy child replacement must retain the planned Parquet reader"
+            "DV child replacement must keep the planned Parquet reader factory"
         );
         let mut changed_groups = config.file_groups.clone();
         changed_groups[0][0].object_meta.size += 1;
