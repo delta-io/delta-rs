@@ -23,6 +23,7 @@ use futures::prelude::*;
 use itertools::Itertools;
 use std::{collections::HashMap, sync::Arc, time::Instant};
 
+use arrow_schema::DataType;
 use async_trait::async_trait;
 use datafusion::error::Result as DataFusionResult;
 use datafusion::logical_expr::physical_planning_context::PhysicalPlanningContext;
@@ -40,11 +41,10 @@ use datafusion::{
 };
 use parquet::file::properties::WriterProperties;
 use serde::Serialize;
-use tracing::log::*;
 
 use super::common::assignment::{Assignments, resolve_assignment_key};
 use super::common::cast_expr;
-use super::write::execution::{write_execution_plan, write_execution_plan_cdc};
+use super::write::execution::write_execution_plan_v2;
 use crate::datafile::DeltaWriterProperties;
 use crate::datafile::writer::ArrowWriterOptions;
 use crate::delta_datafusion::{
@@ -73,6 +73,9 @@ use crate::{
 
 /// Custom column name used for marking internal [RecordBatch] rows as updated
 pub(crate) const UPDATE_PREDICATE_COLNAME: &str = "__delta_rs_update_predicate";
+
+/// Internal column holding the change types a matched row is expanded into
+const UPDATE_CHANGE_TYPES_COLNAME: &str = "__delta_rs_update_change_types";
 
 #[cfg(test)]
 mod tests;
@@ -348,6 +351,13 @@ async fn execute(
         }),
     });
 
+    let should_cdc = matches!(should_write_cdc(eager_snapshot), Ok(true));
+    let plan_with_metrics = if should_cdc {
+        expand_update_change_rows(plan_with_metrics)?
+    } else {
+        plan_with_metrics
+    };
+
     let expressions: Vec<_> = plan_with_metrics
         .schema()
         .fields()
@@ -385,16 +395,16 @@ async fn execute(
         .build()?;
 
     let physical_plan = session.create_physical_plan(&plan_updated).await?;
-    let tracker = CDCTracker::new(files_scan.scan().clone(), plan_updated);
 
-    let mut actions = write_execution_plan(
+    let (mut actions, _) = write_execution_plan_v2(
         snapshot.table_configuration(),
         session,
         physical_plan.clone(),
         log_store.object_store(),
-        writer_properties
-            .clone()
-            .apply_table_defaults(snapshot.table_configuration()),
+        writer_properties.apply_table_defaults(snapshot.table_configuration()),
+        None,
+        should_cdc,
+        None,
     )
     .await?;
 
@@ -430,34 +440,60 @@ async fn execute(
         .try_collect()
         .await?;
 
-    metrics.num_added_files = actions.len();
+    metrics.num_added_files = actions
+        .iter()
+        .filter(|action| matches!(action, Action::Add(_)))
+        .count();
     metrics.num_removed_files = removes.len();
 
     actions.extend(removes);
 
     metrics.execution_time_ms = Instant::now().duration_since(exec_start).as_millis() as u64;
 
-    if let Ok(true) = should_write_cdc(eager_snapshot) {
-        match tracker.collect() {
-            Ok(cdc_plan) => {
-                let cdc_exec = session.create_physical_plan(&cdc_plan).await?;
-                let cdc_actions = write_execution_plan_cdc(
-                    snapshot.table_configuration(),
-                    session,
-                    cdc_exec,
-                    log_store.object_store(),
-                    writer_properties.apply_table_defaults(snapshot.table_configuration()),
-                )
-                .await?;
-                actions.extend(cdc_actions);
-            }
-            Err(err) => {
-                error!("Failed to collect CDC batches: {err:#?}");
-            }
-        };
-    }
-
     Ok((actions, metrics))
+}
+
+/// Emits each row the predicate matched twice, as `update_preimage` and `update_postimage`, and
+/// keeps the predicate true only on the postimage so the preimage keeps its original values.
+/// Unmatched rows get an empty `_change_type` and are only copied to the data file.
+fn expand_update_change_rows(plan: LogicalPlan) -> DeltaResult<LogicalPlan> {
+    let change_types = ScalarValue::List(ScalarValue::new_list(
+        &[
+            ScalarValue::Utf8(Some("update_preimage".into())),
+            ScalarValue::Utf8(Some("update_postimage".into())),
+        ],
+        &DataType::Utf8,
+        false,
+    ));
+    let expanded = plan
+        .into_builder()
+        .with_column(
+            UPDATE_CHANGE_TYPES_COLNAME,
+            when(col(UPDATE_PREDICATE_COLNAME).is_true(), lit(change_types)).end()?,
+        )?
+        .unnest_column(UPDATE_CHANGE_TYPES_COLNAME)?
+        .build()?;
+
+    let change_type = col(UPDATE_CHANGE_TYPES_COLNAME);
+    let projection: Vec<_> = expanded
+        .schema()
+        .columns()
+        .into_iter()
+        .filter(|c| c.name != UPDATE_PREDICATE_COLNAME && c.name != UPDATE_CHANGE_TYPES_COLNAME)
+        .map(Expr::Column)
+        .chain([
+            when(change_type.clone().eq(lit("update_postimage")), lit(true))
+                .otherwise(lit(ScalarValue::Boolean(None)))?
+                .alias(UPDATE_PREDICATE_COLNAME),
+            when(change_type.clone().is_null(), lit(""))
+                .otherwise(change_type)?
+                .alias(CDC_COLUMN_NAME),
+        ])
+        .collect();
+
+    Ok(LogicalPlanBuilder::new(expanded)
+        .project(projection)?
+        .build()?)
 }
 
 impl std::future::IntoFuture for UpdateBuilder {
