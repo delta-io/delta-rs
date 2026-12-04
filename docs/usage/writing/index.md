@@ -22,6 +22,12 @@ of Spark's `pyspark.sql.DataFrameWriter.saveAsTable` DataFrame method. To overwr
 >>> write_deltalake('path/to/table', df, mode='append')
 ```
 
+For an unpartitioned append or full overwrite, pass `preserve_order=True` to write
+rows to Parquet files in the order they arrive, including across input batches.
+This can keep row-group statistics narrow when the input is already sorted.
+The option applies to the current write. A scan of the table can return files in
+a different order.
+
 `write_deltalake` will raise `ValueError` if the schema of the data
 passed to it differs from the existing table's schema. If you wish to
 alter the schema as part of an overwrite pass in `schema_mode="overwrite"` or `schema_mode="merge"`.

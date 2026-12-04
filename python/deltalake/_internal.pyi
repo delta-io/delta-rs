@@ -317,6 +317,7 @@ class RawDeltaTable:
         writer_properties: WriterProperties | None,
         commit_properties: CommitProperties | None,
         post_commithook_properties: PostCommitHookProperties | None,
+        preserve_order: bool = False,
     ) -> None: ...
 
 def rust_core_version() -> str: ...
@@ -351,6 +352,7 @@ def write_to_deltalake(
     writer_properties: WriterProperties | None,
     commit_properties: CommitProperties | None,
     post_commithook_properties: PostCommitHookProperties | None,
+    preserve_order: bool = False,
 ) -> None: ...
 def convert_to_deltalake(
     uri: str,
