@@ -160,8 +160,7 @@ impl CdfLoadBuilder {
     async fn calculate_earliest_version(&self, snapshot: &EagerSnapshot) -> DeltaResult<Version> {
         let ts = self.starting_timestamp.unwrap_or(DateTime::UNIX_EPOCH);
         for v in 0..snapshot.version() {
-            if let Ok(Some(bytes)) = self.log_store.read_commit_entry(v).await
-                && let Ok(actions) = get_actions(v, &bytes)
+            if let Ok(actions) = self.read_commit_actions(v).await
                 && actions
                     .iter()
                     .any(|action| Self::timestamp_in_range(action, ts))
@@ -196,20 +195,18 @@ impl CdfLoadBuilder {
         version: Version,
         end: Version,
     ) -> DeltaResult<()> {
-        let enabled = if version == snapshot.version() {
-            snapshot.table_properties().enable_change_data_feed
+        let start_snapshot = if version == snapshot.version() {
+            snapshot.snapshot()
         } else {
-            crate::kernel::Snapshot::try_new(self.log_store.as_ref(), Some(version))
+            &crate::kernel::Snapshot::try_new(self.log_store.as_ref(), Some(version))
                 .await
                 .map_err(|e| {
                     DeltaTableError::generic(format!(
                         "Failed to resolve snapshot at version {version}: {e}"
                     ))
                 })?
-                .table_properties()
-                .enable_change_data_feed
         };
-        match enabled {
+        match start_snapshot.table_properties().enable_change_data_feed {
             Some(true) => Ok(()),
             Some(false) => Err(DeltaTableError::ChangeDataNotRecorded {
                 version,
@@ -1442,35 +1439,35 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn cdf_reads_latest_commit_once() -> TestResult {
+    async fn planning_latest_cdf_version_reads_one_commit() -> TestResult {
         use crate::test_utils::object_store::{
-            RecordedObjectStoreOperation, RecordedPathKind, drain_recorded_object_store_operations,
-            recording_log_store,
+            RecordedObjectStoreOperation::Get, RecordedPathKind::Commit,
+            drain_recorded_object_store_operations, recording_log_store,
         };
+        use crate::test_utils::open_fs_path;
 
-        let table_path = Path::new("../test/tests/data/cdf-table-non-partitioned");
-        let table_uri = Url::from_directory_path(std::fs::canonicalize(table_path)?).unwrap();
-        let table = DeltaTable::try_from_url(table_uri).await?;
-        let (log_store, mut operations) = recording_log_store(table.log_store());
-        let snapshot = table.snapshot()?.snapshot().clone();
-        let latest = snapshot.version();
+        let fixture = open_fs_path("../test/tests/data/cdf-table-non-partitioned");
+        let (log_store, mut operations) = recording_log_store(fixture.log_store());
+        let mut table = DeltaTable::new(log_store);
+        table.load().await?;
+        let latest = table.snapshot()?.version();
+        drain_recorded_object_store_operations(&mut operations).await;
 
-        CdfLoadBuilder::new(log_store, Some(snapshot))
+        let ctx = SessionContext::new();
+        let plan = table
+            .scan_cdf()
             .with_starting_version(latest)
-            .build(&SessionContext::new().state(), None)
+            .build(&ctx.state(), None)
             .await?;
 
         let operations = drain_recorded_object_store_operations(&mut operations).await;
-        let reads = operations
-            .iter()
-            .filter(|op| {
-                matches!(
-                    op,
-                    RecordedObjectStoreOperation::Get(RecordedPathKind::Commit)
-                )
-            })
+        let commit_reads = operations
+            .into_iter()
+            .filter(|op| *op == Get(Commit))
             .count();
-        assert_eq!(reads, 1);
+        assert_eq!(commit_reads, 1);
+        let batches = collect(plan, ctx.task_ctx()).await?;
+        assert_eq!(batches.iter().map(RecordBatch::num_rows).sum::<usize>(), 2);
         Ok(())
     }
 
@@ -1651,22 +1648,14 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn cdf_rejects_starting_version_before_cdf_was_enabled() -> TestResult {
-        let delta_schema = TestSchemas::simple();
+    async fn cdf_rejects_reads_starting_before_it_was_enabled() -> TestResult {
+        use crate::writer::test_utils::{get_delta_schema, get_record_batch};
+
         let table = DeltaTable::new_in_memory()
             .create()
-            .with_columns(delta_schema.fields().cloned())
-            .await?;
-        let batch = RecordBatch::try_new(
-            Arc::new(delta_schema.try_into_arrow()?),
-            vec![
-                Arc::new(StringArray::from(vec!["1"])),
-                Arc::new(Int32Array::from(vec![1])),
-                Arc::new(StringArray::from(vec!["yes"])),
-            ],
-        )?;
-        let table = table
-            .write(vec![batch])
+            .with_columns(get_delta_schema().fields().cloned())
+            .await?
+            .write([get_record_batch(None, false)])
             .await?
             .set_tbl_properties()
             .with_properties(HashMap::from([(
