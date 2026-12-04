@@ -249,11 +249,38 @@ impl DeltaTable {
                 state
                     .snapshot()
                     .snapshot()
-                    .commit_infos(&log_store, limit)
+                    .commit_infos(&log_store, limit, false)
                     .await
             })
             .try_flatten()
-            .try_filter_map(|info| ready(Ok(info))),
+            .try_filter_map(|(_, info)| ready(Ok(info))),
+        )
+    }
+
+    /// Streams the commit info of each write to the table together with the version of the
+    /// commit it was read from, newest commit first.
+    ///
+    /// Unlike [`DeltaTable::history`], the stream is bounded at the version of the loaded table,
+    /// so it never yields more than `limit` entries and never yields commits newer than the
+    /// loaded table. Commits without a `commitInfo` action are skipped.
+    pub fn history_with_versions(
+        &self,
+        limit: Option<usize>,
+    ) -> BoxStream<'_, DeltaResult<(Version, CommitInfo)>> {
+        let Some(state) = self.state.as_ref() else {
+            return Box::pin(once(ready(Err(DeltaTableError::NotInitialized))));
+        };
+        let log_store = self.log_store();
+        Box::pin(
+            once(async move {
+                state
+                    .snapshot()
+                    .snapshot()
+                    .commit_infos(&log_store, limit, true)
+                    .await
+            })
+            .try_flatten()
+            .try_filter_map(|(version, info)| ready(Ok(info.map(|info| (version, info))))),
         )
     }
 
@@ -618,6 +645,47 @@ mod tests {
 
         let history: Vec<_> = table.history(Some(usize::MAX)).try_collect().await?;
         assert_eq!(history.len(), 3);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn history_with_versions_uses_commit_file_versions() -> DeltaResult<()> {
+        let temp_dir = tempfile::tempdir().unwrap();
+        fs_extra::dir::copy(
+            "../test/tests/data/simple_table_with_cdc",
+            temp_dir.path(),
+            &Default::default(),
+        )
+        .unwrap();
+        let table_dir = temp_dir.path().join("simple_table_with_cdc");
+        let table_url = Url::from_directory_path(table_dir.canonicalize().unwrap()).unwrap();
+        let versions = |history: Vec<(Version, CommitInfo)>| -> Vec<Version> {
+            history.into_iter().map(|(version, _)| version).collect()
+        };
+
+        let table = crate::open_table_with_version(table_url.clone(), 1).await?;
+        let history = table.history_with_versions(None).try_collect().await?;
+        assert_eq!(versions(history), vec![1, 0]);
+        let history = table.history_with_versions(Some(1)).try_collect().await?;
+        assert_eq!(versions(history), vec![1]);
+        let history = table
+            .history_with_versions(Some(usize::MAX))
+            .try_collect()
+            .await?;
+        assert_eq!(versions(history), vec![1, 0]);
+
+        let commit_path = table_dir.join(format!("_delta_log/{:020}.json", 1));
+        let commit = std::fs::read_to_string(&commit_path).unwrap();
+        let without_commit_info: String = commit
+            .lines()
+            .filter(|line| !line.contains("\"commitInfo\""))
+            .map(|line| format!("{line}\n"))
+            .collect();
+        std::fs::write(&commit_path, without_commit_info).unwrap();
+
+        let table = crate::open_table(table_url).await?;
+        let history = table.history_with_versions(None).try_collect().await?;
+        assert_eq!(versions(history), vec![2, 0]);
         Ok(())
     }
 

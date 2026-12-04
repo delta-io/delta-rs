@@ -146,9 +146,8 @@ def test_raw_history_iterator_exhausted_keeps_stopping(
     dt = DeltaTable(tmp_path)
 
     raw = dt._table.history(None)
-    assert raw.latest_version == 1
     assert iter(raw) is raw
-    assert len(list(raw)) == 2
+    assert [version for version, _ in raw] == [1, 0]
     with pytest.raises(StopIteration):
         next(raw)
     with pytest.raises(StopIteration):

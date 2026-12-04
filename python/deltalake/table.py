@@ -886,15 +886,12 @@ class DeltaTable:
             iterator over the commit infos registered in the transaction log
         """
         commits = self._table.history(limit)
-        latest_version = commits.latest_version
 
         def _iter() -> Iterator[dict[str, Any]]:
-            version = latest_version
-            for commit_info_raw in commits:
+            for version, commit_info_raw in commits:
                 commit = json.loads(commit_info_raw)
                 commit["version"] = version
                 yield commit
-                version -= 1
 
         return _iter()
 
