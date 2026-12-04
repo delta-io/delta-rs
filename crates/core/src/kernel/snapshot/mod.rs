@@ -327,55 +327,27 @@ impl Snapshot {
     /// When `catalog_log_tail` is `Some`, the catalog is the source of truth: the ratified
     /// commits are passed via `with_log_tail` and the kernel is capped at `max_version` via
     /// `with_max_catalog_version`, so filesystem commits beyond that version are ignored.
-    pub async fn update_with_catalog(
+    pub(crate) async fn update_with_catalog(
         self: Arc<Self>,
         engine: Arc<dyn Engine>,
         target_version: Option<Version>,
         catalog_log_tail: Option<CatalogLogTail>,
     ) -> DeltaResult<Arc<Self>> {
         let current_version = self.version();
-        if let Some(version) = target_version {
-            if version < current_version {
-                return Err(DeltaTableError::VersionDowngrade {
-                    current_version,
-                    requested_version: version,
-                });
-            }
-            if version == current_version {
-                // Only take the same-version checkpoint refresh path when catalog invariants
-                // are satisfied; otherwise fall through to the kernel builder so it surfaces
-                // the canonical MaxCatalogVersion / log-tail validation error.
-                let is_catalog_managed = self.table_configuration().is_catalog_managed();
-                let can_refresh_checkpoint = match &catalog_log_tail {
-                    Some(tail) => {
-                        is_catalog_managed
-                            && version <= tail.max_version
-                            && tail.log_tail.last().is_none_or(|last| {
-                                let parsed: ParsedLogPath = last.clone().into();
-                                parsed.version >= version
-                            })
-                            && tail.log_tail.windows(2).all(|pair| {
-                                let [first, second] = pair else {
-                                    return false;
-                                };
-                                let first: ParsedLogPath = first.clone().into();
-                                let second: ParsedLogPath = second.clone().into();
-                                first.version.checked_add(1) == Some(second.version)
-                            })
-                    }
-                    None => !is_catalog_managed,
-                };
-                if can_refresh_checkpoint {
-                    return self
-                        .refresh_same_version_checkpoint_if_needed(
-                            engine,
-                            version,
-                            catalog_log_tail,
-                        )
-                        .await;
-                }
-            }
+        if let Some(version) = target_version
+            && version < current_version
+        {
+            return Err(DeltaTableError::VersionDowngrade {
+                current_version,
+                requested_version: version,
+            });
         }
+
+        let same_version_catalog_tail = if target_version == Some(current_version) {
+            catalog_log_tail.clone()
+        } else {
+            None
+        };
 
         let current = self.inner.clone();
         let task_engine = engine.clone();
@@ -394,12 +366,27 @@ impl Snapshot {
         .await
         .map_err(|e| DeltaTableError::Generic(e.to_string()))??;
 
-        // Kernel returns the existing snapshot untouched when no update was needed (including
-        // catalog-managed no-op refreshes where `max_version == current_version`), and adopts
-        // late checkpoints when present, so compare both version and checkpoint version.
-        if Arc::ptr_eq(&snapshot, &self.inner)
-            || (snapshot.version() == current_version
-                && snapshot.log_segment().checkpoint_version == self.checkpoint_version())
+        if Arc::ptr_eq(&snapshot, &self.inner) {
+            if target_version == Some(current_version) {
+                return self
+                    .refresh_same_version_checkpoint_if_needed(
+                        engine,
+                        current_version,
+                        same_version_catalog_tail,
+                    )
+                    .await;
+            }
+            // For catalog-managed tables with `target_version == None` and
+            // `max_version == current_version`, kernel returns the existing snapshot without
+            // storage I/O. Intentionally skip probing `_last_checkpoint` here so no-op refreshes
+            // remain zero-I/O; any late checkpoint is adopted on the next commit or an explicit
+            // `Some(current_version)` refresh.
+            return Ok(self);
+        }
+
+        // The kernel adopts late checkpoints on filesystem tables, so compare checkpoints too.
+        if snapshot.version() == current_version
+            && snapshot.log_segment().checkpoint_version == self.checkpoint_version()
         {
             return Ok(self);
         }
@@ -4076,8 +4063,23 @@ mod tests {
             assert_eq!(mock_store.take_catalog_tail_calls(), 1);
             assert_eq!(table.version(), Some(1));
 
-            // Requesting a version below current must return VersionDowngrade without a catalog RPC.
+            // Requesting a version below current must return VersionDowngrade without a catalog
+            // RPC, both via DeltaTable::update_incremental and directly via EagerSnapshot::update.
             let err = table.update_incremental(Some(0)).await.unwrap_err();
+            assert!(matches!(
+                err,
+                DeltaTableError::VersionDowngrade {
+                    current_version: 1,
+                    requested_version: 0,
+                }
+            ));
+            assert_eq!(mock_store.take_catalog_tail_calls(), 0);
+
+            let mut eager = table.snapshot()?.snapshot.clone();
+            let err = eager
+                .update(mock_store.as_ref(), Some(0))
+                .await
+                .unwrap_err();
             assert!(matches!(
                 err,
                 DeltaTableError::VersionDowngrade {
