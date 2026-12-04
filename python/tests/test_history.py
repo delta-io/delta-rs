@@ -155,6 +155,26 @@ def test_raw_history_iterator_exhausted_keeps_stopping(
         next(raw)
 
 
+def test_history_bounded_at_loaded_version(tmp_path: pathlib.Path, sample_table: Table):
+    _write_versions(tmp_path, sample_table, 3)
+    dt = DeltaTable(tmp_path, version=1)
+
+    assert [c["version"] for c in dt.history()] == [1, 0]
+    assert [c["version"] for c in dt.history(1)] == [1]
+
+
+def test_history_versions_follow_commit_files_without_commit_info(
+    tmp_path: pathlib.Path, sample_table: Table
+):
+    _write_versions(tmp_path, sample_table, 3)
+    commit_path = tmp_path / "_delta_log" / f"{1:020}.json"
+    lines = commit_path.read_text().splitlines(keepends=True)
+    commit_path.write_text("".join(x for x in lines if '"commitInfo"' not in x))
+    dt = DeltaTable(tmp_path)
+
+    assert [c["version"] for c in dt.history()] == [2, 0]
+
+
 def test_history_limit_zero_is_empty(tmp_path: pathlib.Path, sample_table: Table):
     _write_versions(tmp_path, sample_table, 2)
     dt = DeltaTable(tmp_path)

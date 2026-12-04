@@ -610,6 +610,17 @@ mod tests {
         Ok(())
     }
 
+    #[tokio::test]
+    async fn history_with_max_limit_returns_all_commits() -> DeltaResult<()> {
+        let table_dir = std::path::Path::new("../test/tests/data/simple_table_with_cdc");
+        let table_url = Url::from_directory_path(table_dir.canonicalize().unwrap()).unwrap();
+        let table = crate::open_table(table_url).await?;
+
+        let history: Vec<_> = table.history(Some(usize::MAX)).try_collect().await?;
+        assert_eq!(history.len(), 3);
+        Ok(())
+    }
+
     async fn create_test_table() -> (DeltaTable, TempDir) {
         let tmp_dir = tempfile::tempdir().unwrap();
         let table_dir = tmp_dir.path().join("test_create");
