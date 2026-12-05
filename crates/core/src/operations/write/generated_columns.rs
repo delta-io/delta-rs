@@ -1,7 +1,7 @@
 use arrow_schema::Schema;
 use datafusion::catalog::Session;
 use datafusion::common::{Result, ScalarValue};
-use datafusion::logical_expr::{ExprSchemable, LogicalPlan, LogicalPlanBuilder, ident, when};
+use datafusion::logical_expr::{Expr, ExprSchemable, LogicalPlan, LogicalPlanBuilder, ident, when};
 use datafusion::prelude::DataFrame;
 use datafusion::prelude::{cast, lit};
 use delta_kernel::engine::arrow_conversion::TryIntoArrow as _;
@@ -143,6 +143,39 @@ pub fn add_generated_columns(
         )?
     }
     Ok(df)
+}
+
+/// Computes `generated_cols` again from the other columns of `plan` in the rows where
+/// `condition` is true. The other rows keep their values.
+pub fn recompute_generated_columns(
+    session: &dyn Session,
+    plan: LogicalPlan,
+    generated_cols: &[GeneratedColumn],
+    condition: Expr,
+) -> DeltaResult<LogicalPlan> {
+    if generated_cols.is_empty() {
+        return Ok(plan);
+    }
+
+    let mut projection = Vec::with_capacity(plan.schema().fields().len());
+    for field in plan.schema().fields() {
+        let name = field.name();
+        let Some(generated_col) = generated_cols.iter().find(|gc| gc.get_name() == name) else {
+            projection.push(ident(name));
+            continue;
+        };
+        debug!("Recomputing generated column {name} in updated rows");
+        let generation_expr =
+            parse_generated_column_expression(plan.schema(), generated_col, session)?;
+        let generated = cast(generation_expr, field.data_type().clone());
+        projection.push(
+            when(condition.clone(), generated)
+                .otherwise(ident(name))?
+                .alias(name),
+        );
+    }
+
+    Ok(LogicalPlanBuilder::new(plan).project(projection)?.build()?)
 }
 
 #[cfg(test)]

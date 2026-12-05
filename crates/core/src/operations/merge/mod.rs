@@ -27,7 +27,7 @@
 //!     })?
 //!     .await?
 //! ````
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt::Debug;
 use std::ops::Deref;
 use std::sync::Arc;
@@ -90,8 +90,8 @@ use crate::delta_datafusion::{Expression, into_expr, maybe_into_expr};
 use crate::kernel::schema::cast::{merge_arrow_field, merge_arrow_schema};
 use crate::kernel::transaction::{CommitBuilder, CommitProperties, PROTOCOL};
 use crate::kernel::{
-    Action, ActiveAddOptions, AddStatsPolicy, EagerSnapshot, StructTypeExt, new_metadata,
-    resolve_snapshot,
+    Action, ActiveAddOptions, AddStatsPolicy, DataCheck as _, EagerSnapshot, StructTypeExt,
+    new_metadata, resolve_snapshot,
 };
 use crate::logstore::with_operation;
 use crate::logstore::{LogStore, LogStoreRef};
@@ -1308,6 +1308,14 @@ async fn execute(
     let mut write_projection = Vec::new();
     let mut write_projection_with_cdf = Vec::new();
 
+    // Generated columns, and the ones that an update clause leaves to be computed again
+    let generated_column_names: HashSet<String> = generated_col_exp
+        .iter()
+        .flatten()
+        .map(|generated_column| generated_column.get_name().to_string())
+        .collect();
+    let mut recomputed_generated_columns = HashSet::new();
+
     let schema = if let Some(schema) = new_schema {
         Arc::new(schema.try_into_kernel()?)
     } else {
@@ -1327,6 +1335,7 @@ async fn execute(
         let mut null_target_column = None;
 
         let name = delta_field.name();
+        let is_generated = generated_column_names.contains(name);
         let kernel_arrow_type: DataType = delta_field.data_type().try_into_arrow()?;
         let mut cast_type: DataType = target_arrow_schema
             .field_with_name(name)
@@ -1383,9 +1392,17 @@ async fn execute(
             } else {
                 &target_type
             };
-            let op: Expr = operations
-                .column_value(name, value_type, current, safe_cast)?
-                .unwrap_or_else(unassigned);
+            let op = operations.column_value(name, value_type, current, safe_cast)?;
+            // An update that doesn't set a generated column leaves it NULL here, and it is
+            // computed from the updated row once the merge is projected.
+            let op: Expr = match op {
+                Some(op) => op,
+                None if is_generated && matches!(operation_type, OperationType::Update) => {
+                    recomputed_generated_columns.insert(name.to_string());
+                    cast_expr(lit(ScalarValue::Null), cast_type.clone(), safe_cast)
+                }
+                None => unassigned(),
+            };
             // `try_cast` can't plan struct casts that add fields (DataFusion checks them with
             // arrow's `can_cast_types`), and the merged type is a superset of the target and
             // source types, so a strict cast loses nothing.
@@ -1680,8 +1697,13 @@ async fn execute(
     };
 
     if let Some(generated_col_expressions) = generated_col_exp
-        && let Some(missing_generated_columns) = missing_generated_col
+        && let Some(mut missing_generated_columns) = missing_generated_col
     {
+        for name in recomputed_generated_columns {
+            if !missing_generated_columns.contains(&name) {
+                missing_generated_columns.push(name);
+            }
+        }
         projected = add_generated_columns(
             projected,
             &generated_col_expressions,

@@ -45,6 +45,7 @@ use serde::Serialize;
 use super::common::assignment::{Assignments, resolve_assignment_key};
 use super::common::cast_expr;
 use super::write::execution::write_execution_plan_v2;
+use super::write::generated_columns::{gc_is_enabled, recompute_generated_columns};
 use crate::datafile::DeltaWriterProperties;
 use crate::datafile::writer::ArrowWriterOptions;
 use crate::delta_datafusion::{
@@ -66,7 +67,8 @@ use crate::{
         resolve_session_state,
     },
     kernel::{
-        Action, ActiveAddOptions, AddStatsPolicy, EagerSnapshot,
+        Action, ActiveAddOptions, AddStatsPolicy, DataCheck as _, EagerSnapshot,
+        StructTypeExt as _,
         transaction::{CommitBuilder, CommitProperties, PROTOCOL},
     },
 };
@@ -391,6 +393,26 @@ async fn execute(
 
     let plan_updated = LogicalPlanBuilder::new(plan_with_metrics)
         .project(expressions.clone())?
+        .build()?;
+
+    // A generated column that the update doesn't set is computed again from the updated row.
+    // One that it does set is checked when the data is written.
+    let mut generated_columns = Vec::new();
+    if gc_is_enabled(eager_snapshot) {
+        for generated_column in eager_snapshot.schema().get_generated_columns()? {
+            if !updates.sets_column(generated_column.get_name()) {
+                generated_columns.push(generated_column);
+            }
+        }
+    }
+    let plan_updated = recompute_generated_columns(
+        session,
+        plan_updated,
+        &generated_columns,
+        col(UPDATE_PREDICATE_COLNAME).is_true(),
+    )?;
+
+    let plan_updated = LogicalPlanBuilder::new(plan_updated)
         .drop_columns([UPDATE_PREDICATE_COLNAME])?
         .build()?;
 
