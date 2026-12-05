@@ -8231,6 +8231,125 @@ mod tests {
         "+----+-------+------------+--------------+-----------------+", "| id | value | modified   | _change_type | _commit_version |", "+----+-------+------------+--------------+-----------------+", "| D  | 100   | 2021-02-02 | delete       | 2               |", "| A  | 1     | 2021-02-01 | insert       | 1               |", "| B  | 10    | 2021-02-01 | insert       | 1               |", "| C  | 10    | 2021-02-02 | insert       | 1               |", "| D  | 100   | 2021-02-02 | insert       | 1               |", "+----+-------+------------+--------------+-----------------+", ], &batches }
     }
 
+    async fn generated_column_table() -> DeltaTable {
+        let table = DeltaTable::new_in_memory()
+            .create()
+            .with_columns([
+                StructField::new("id", DataType::LONG, true),
+                StructField::new("x", DataType::LONG, true),
+                StructField::new("y", DataType::LONG, true).with_metadata([(
+                    "delta.generationExpression",
+                    delta_kernel::schema::MetadataValue::String("x * 2".to_string()),
+                )]),
+            ])
+            .await
+            .unwrap();
+
+        let batch = RecordBatch::try_from_iter([
+            (
+                "id",
+                Arc::new(arrow::array::Int64Array::from(vec![1, 2])) as ArrayRef,
+            ),
+            (
+                "x",
+                Arc::new(arrow::array::Int64Array::from(vec![5, 7])) as ArrayRef,
+            ),
+        ])
+        .unwrap();
+        table.write(vec![batch]).await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn test_merge_update_recomputes_generated_column() {
+        let table = generated_column_table().await;
+
+        let batch = RecordBatch::try_from_iter([
+            (
+                "id",
+                Arc::new(arrow::array::Int64Array::from(vec![1])) as ArrayRef,
+            ),
+            (
+                "x",
+                Arc::new(arrow::array::Int64Array::from(vec![10])) as ArrayRef,
+            ),
+        ])
+        .unwrap();
+        let source = SessionContext::new().read_batch(batch).unwrap();
+
+        let (table, _) = table
+            .merge(source, "target.id = source.id")
+            .with_source_alias("source")
+            .with_target_alias("target")
+            .when_matched_update(|update| update.update("x", "source.x"))
+            .unwrap()
+            .await
+            .unwrap();
+
+        assert_batches_sorted_eq!(
+            &[
+                "+----+----+----+",
+                "| id | x  | y  |",
+                "+----+----+----+",
+                "| 1  | 10 | 20 |",
+                "| 2  | 7  | 14 |",
+                "+----+----+----+",
+            ],
+            &get_data(&table).await
+        );
+    }
+
+    #[tokio::test]
+    async fn test_merge_update_recomputes_generated_column_in_source() {
+        let table = generated_column_table().await;
+
+        // The source has a `y` column, but the update clause doesn't set it.
+        let batch = RecordBatch::try_from_iter([
+            (
+                "id",
+                Arc::new(arrow::array::Int64Array::from(vec![1, 3])) as ArrayRef,
+            ),
+            (
+                "x",
+                Arc::new(arrow::array::Int64Array::from(vec![10, 4])) as ArrayRef,
+            ),
+            (
+                "y",
+                Arc::new(arrow::array::Int64Array::from(vec![20, 8])) as ArrayRef,
+            ),
+        ])
+        .unwrap();
+        let source = SessionContext::new().read_batch(batch).unwrap();
+
+        let (table, _) = table
+            .merge(source, "target.id = source.id")
+            .with_source_alias("source")
+            .with_target_alias("target")
+            .when_matched_update(|update| update.update("x", "source.x"))
+            .unwrap()
+            .when_not_matched_insert(|insert| {
+                insert
+                    .set("id", "source.id")
+                    .set("x", "source.x")
+                    .set("y", "source.y")
+            })
+            .unwrap()
+            .await
+            .unwrap();
+
+        assert_batches_sorted_eq!(
+            &[
+                "+----+----+----+",
+                "| id | x  | y  |",
+                "+----+----+----+",
+                "| 1  | 10 | 20 |",
+                "| 2  | 7  | 14 |",
+                "| 3  | 4  | 8  |",
+                "+----+----+----+",
+            ],
+            &get_data(&table).await
+        );
+    }
+
     #[tokio::test]
     async fn test_merge_generated_column_uses_table_types_for_narrow_source() {
         let table = DeltaTable::new_in_memory()
