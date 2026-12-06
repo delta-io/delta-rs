@@ -22,7 +22,7 @@ use crate::kernel::{
 use crate::logstore::LogStoreRef;
 use crate::operations::commit_actions_in_scope;
 use crate::protocol::DeltaOperation;
-use crate::table::config::TableProperty;
+use crate::table::config::{ENCRYPTION_COLUMN_KEYS_PROP, EncryptionConfig, TableProperty};
 
 /// Remove constraints from the table
 pub struct SetTablePropertiesBuilder {
@@ -152,6 +152,21 @@ fn plan_set_table_properties_actions(
     for (key, value) in &properties {
         metadata = metadata.add_config_key(key.clone(), value.to_string())?;
     }
+    // A resent `column_keys` may use display names; the table stores physical ones. One
+    // that does not resolve is left as given for the commit check to report.
+    if properties.contains_key(ENCRYPTION_COLUMN_KEYS_PROP)
+        && let Ok(Some(encryption)) =
+            EncryptionConfig::try_from_configuration(metadata.configuration())
+        && let Ok(physical) = encryption.with_physical_column_names(
+            snapshot.table_configuration.logical_schema().as_ref(),
+            snapshot.table_configuration.column_mapping_mode(),
+        )
+    {
+        metadata = metadata.add_config_key(
+            ENCRYPTION_COLUMN_KEYS_PROP.to_string(),
+            physical.column_keys_property(),
+        )?;
+    }
 
     if let Some(mode) = properties.get(TableProperty::ColumnMappingMode.as_ref()) {
         metadata = apply_column_mapping_mode(snapshot.table_configuration, metadata, mode)?;
@@ -267,6 +282,46 @@ pub mod tests {
                 mode.to_string(),
             )]))
             .await
+    }
+
+    /// A resent `column_keys` is stored under physical names, so passing back the display
+    /// names (in any case) a column-mapped table was created with is not a change.
+    #[tokio::test]
+    async fn resent_column_keys_are_stored_as_physical_names() -> crate::DeltaResult<()> {
+        use super::plan_set_table_properties_actions;
+        use crate::kernel::Action;
+        use crate::table::config::{
+            ENCRYPTION_COLUMN_KEYS_PROP, ENCRYPTION_FOOTER_KEY_PROP, ENCRYPTION_KMS_ID_PROP,
+        };
+
+        let table = table_with(&[
+            ("delta.columnMapping.mode", "name"),
+            ("delta.minReaderVersion", "2"),
+            ("delta.minWriterVersion", "5"),
+            (ENCRYPTION_KMS_ID_PROP, "kms"),
+            (ENCRYPTION_FOOTER_KEY_PROP, "fk"),
+            (ENCRYPTION_COLUMN_KEYS_PROP, "pii:id"),
+        ])
+        .await?;
+        let snapshot = table.snapshot()?.snapshot();
+        let stored = &snapshot.metadata().configuration()[ENCRYPTION_COLUMN_KEYS_PROP];
+        assert_ne!(stored, "pii:id");
+        let (actions, _) = plan_set_table_properties_actions(
+            snapshot.snapshot().metadata_state(),
+            HashMap::from([(
+                ENCRYPTION_COLUMN_KEYS_PROP.to_string(),
+                "pii:ID".to_string(),
+            )]),
+            true,
+        )?;
+        let Some(Action::Metadata(metadata)) = actions.first() else {
+            panic!("expected a Metadata action")
+        };
+        assert_eq!(
+            &metadata.configuration()[ENCRYPTION_COLUMN_KEYS_PROP],
+            stored
+        );
+        Ok(())
     }
 
     async fn table_with(configuration: &[(&str, &str)]) -> crate::DeltaResult<DeltaTable> {
