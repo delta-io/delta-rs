@@ -1106,24 +1106,21 @@ class Transaction:
 class DeletionVectorDescriptor:
     """Deletion vector of an `AddAction` or `RemoveAction`, as described in the Delta protocol.
 
-    Only the descriptor is stored in the log; the deletion vector itself must already be
-    written by the caller.
-
-    Args:
-        storage_type: `"u"` (path relative to the table, derived from a UUID), `"i"` (inline)
-            or `"p"` (absolute path).
-        path_or_inline_dv: encoded UUID, inline bitmap data or absolute path, depending on
-            `storage_type`.
-        size_in_bytes: size of the serialized deletion vector in bytes.
-        cardinality: number of rows the deletion vector removes from the file.
-        offset: start of the deletion vector in its file. Must be `None` for inline vectors.
+    Parameters
+    ----------
+    storage_type
+        `"u"` for a UUID-derived path relative to the table, `"i"` for an inline
+        bitmap, or `"p"` for an absolute path.
+    path_or_inline_dv
+        Encoded UUID with an optional prefix, encoded bitmap, or absolute
+        path to an existing deletion vector.
+    size_in_bytes
+        Size of the serialized deletion vector before any inline encoding.
+    cardinality
+        Number of rows the deletion vector removes from the file.
+    offset
+        Byte offset in the deletion vector file. Use `None` for inline vectors.
     """
-
-    storage_type: str
-    path_or_inline_dv: str
-    offset: int | None
-    size_in_bytes: int
-    cardinality: int
 
     def __init__(
         self,
@@ -1133,6 +1130,16 @@ class DeletionVectorDescriptor:
         cardinality: int,
         offset: int | None = None,
     ) -> None: ...
+    @property
+    def storage_type(self) -> str: ...
+    @property
+    def path_or_inline_dv(self) -> str: ...
+    @property
+    def offset(self) -> int | None: ...
+    @property
+    def size_in_bytes(self) -> int: ...
+    @property
+    def cardinality(self) -> int: ...
 
 class RemoveAction:
     path: str

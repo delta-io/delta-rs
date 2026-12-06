@@ -1899,13 +1899,17 @@ class DeltaTable:
         partition filters. Tables with `delta.appendOnly=true` reject remove actions
         that have `data_change=True`.
 
-        Each path can be added at most once and removed at most once. A path can be
-        both added and removed only when the two actions have different deletion
-        vectors, for example to replace the deletion vector of a file. A
+        The supplied actions can add each path at most once and remove it at
+        most once. An explicit add and remove can share a path only when their
+        deletion vectors differ, for example to replace the vector of a file. A
         `RemoveAction` without a deletion vector removes the live file at its path,
-        including its current deletion vector. An `AddAction` with a deletion vector
-        requires a table with `delta.enableDeletionVectors=true` and `numRecords` in
-        its stats; the deletion vector itself must already be written.
+        including its current deletion vector. A `RemoveAction` with a deletion
+        vector requires the `deletionVectors` table feature and must match the
+        live file's deletion vector ID. Changing a live file's deletion vector
+        requires removing its old logical file in the same transaction.
+        An `AddAction` with a deletion vector also requires
+        `delta.enableDeletionVectors=true` and the physical row count in
+        `numRecords` in its stats. The caller supplies the vector.
 
         Args:
             actions: `AddAction` and `RemoveAction` entries to commit together.
