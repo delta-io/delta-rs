@@ -2116,7 +2116,8 @@ impl RawDeltaTable {
         configuration=None,
         writer_properties=None,
         commit_properties=None,
-        post_commithook_properties=None
+        post_commithook_properties=None,
+        preserve_order=false
     ))]
     fn write(
         &self,
@@ -2134,17 +2135,33 @@ impl RawDeltaTable {
         writer_properties: Option<PyWriterProperties>,
         commit_properties: Option<PyCommitProperties>,
         post_commithook_properties: Option<PyPostCommitHookProperties>,
+        preserve_order: bool,
     ) -> PyResult<()> {
         let table = py.detach(|| {
             let save_mode = mode.parse().map_err(PythonError::from)?;
-
-            let mut builder = WriteBuilder::new(
-                self.log_store()?,
-                self.with_table(|t| Ok(t.state.as_ref().map(|s| s.snapshot().clone())))?,
-                // Take the Option<state> since it might be the first write,
-                // triggered through `write_to_deltalake`
-            )
-            .with_save_mode(save_mode);
+            let snapshot =
+                self.with_table(|t| Ok(t.state.as_ref().map(|s| s.snapshot().clone())))?;
+            if preserve_order
+                && snapshot
+                    .as_ref()
+                    .is_some_and(|s| !s.metadata().partition_columns().is_empty())
+            {
+                return Err(PyValueError::new_err(
+                    "preserve_order is not supported for partitioned tables",
+                ));
+            }
+            let mut builder =
+                WriteBuilder::new(self.log_store()?, snapshot).with_save_mode(save_mode);
+            if preserve_order {
+                // Keep the Arrow reader's single stream intact through physical planning.
+                let mut session = DeltaSessionContext::new().state();
+                session
+                    .config_mut()
+                    .options_mut()
+                    .execution
+                    .target_partitions = 1;
+                builder = builder.with_session_state(Arc::new(session));
+            }
 
             let table_provider = to_lazy_table(maybe_lazy_cast_reader(
                 data.into_reader()?,
@@ -3060,6 +3077,7 @@ impl<'a, 'py> FromPyObject<'a, 'py> for PyCommitProperties {
     writer_properties=None,
     commit_properties=None,
     post_commithook_properties=None,
+    preserve_order=false,
 ))]
 fn write_to_deltalake(
     py: Python,
@@ -3078,6 +3096,7 @@ fn write_to_deltalake(
     writer_properties: Option<PyWriterProperties>,
     commit_properties: Option<PyCommitProperties>,
     post_commithook_properties: Option<PyPostCommitHookProperties>,
+    preserve_order: bool,
 ) -> PyResult<()> {
     let raw_table: DeltaResult<RawDeltaTable> = py.detach(|| {
         let options = storage_options.clone().unwrap_or_default();
@@ -3112,6 +3131,7 @@ fn write_to_deltalake(
         writer_properties,
         commit_properties,
         post_commithook_properties,
+        preserve_order,
     )
 }
 
