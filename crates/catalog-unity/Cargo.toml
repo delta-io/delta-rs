@@ -35,7 +35,7 @@ unity-catalog-delta-rest-client = "0.1.0"
 rand = "0.10"
 uuid = { workspace = true, features = ["v4"] }
 dashmap = "6"
-datafusion = { workspace = true, optional = true }
+datafusion = { workspace = true, optional = true, default-features = false }
 moka = { version = "0.12", optional = true, features = ["future"] }
 
 [dev-dependencies]

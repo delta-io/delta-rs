@@ -43,8 +43,17 @@ object_store = { workspace = true }
 roaring = "0.11.5"
 
 # datafusion
-datafusion = { workspace = true, optional = true }
-datafusion-datasource = { workspace = true, optional = true }
+datafusion = { workspace = true, optional = true, default-features = false, features = [
+    "datetime_expressions",
+    "encoding_expressions",
+    "nested_expressions",
+    "parquet",
+    "regex_expressions",
+    "sql",
+    "string_expressions",
+    "unicode_expressions",
+] }
+datafusion-datasource = { workspace = true, optional = true, default-features = false }
 datafusion-physical-expr-adapter = { workspace = true, optional = true }
 datafusion-proto = { workspace = true, optional = true }
 deltalake-kernel-executor = { version = "2.0", path = "../kernel-executor", optional = true }
@@ -127,6 +136,12 @@ datafusion = [
     "dep:deltalake-kernel-executor",
 ]
 datafusion-ext = ["datafusion"]
+# DataFusion file codecs (gzip, bzip2, xz, zstd), including liblzma. Parquet codecs do not need this.
+compression = [
+    "datafusion",
+    "datafusion/compression",
+    "datafusion-datasource/compression",
+]
 json = ["parquet/json"]
 python = []
 native-tls = ["delta_kernel_default_engine/native-tls"]
