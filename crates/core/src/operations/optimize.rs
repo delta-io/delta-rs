@@ -2178,3 +2178,362 @@ pub(super) mod zorder {
         }
     }
 }
+
+/// Compaction used to publish bins in plan order and only checked
+/// `min_commit_interval` when that stream yielded. A slow bin at the head of
+/// the window then held finished bins out of the log until it completed.
+#[cfg(test)]
+mod compaction_commit_tests {
+    use std::collections::{BTreeSet, HashSet};
+    use std::fmt::{self, Debug, Display};
+    use std::num::NonZeroU64;
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+
+    use arrow_array::{Int32Array, RecordBatch};
+    use arrow_schema::{DataType as ArrowDataType, Field, Schema as ArrowSchema};
+    use async_trait::async_trait;
+    use bytes::Bytes;
+    use delta_kernel::Engine;
+    use futures::TryStreamExt;
+    use futures::stream::BoxStream;
+    use object_store::path::Path;
+    use object_store::{
+        CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta, ObjectStore,
+        PutMultipartOptions, PutOptions, PutPayload, PutResult,
+    };
+    use tokio::sync::watch;
+
+    use crate::DeltaTable;
+    use crate::kernel::{Action, Version};
+    use crate::logstore::{Committer, LogStore, LogStoreConfig, LogStoreRef, get_actions};
+    use crate::protocol::SaveMode;
+
+    /// How long a finished bin must wait before it may be committed. Longer
+    /// than rewriting two tiny files, so the commit is not due on the yield
+    /// itself.
+    const COMMIT_INTERVAL: Duration = Duration::from_millis(500);
+
+    struct ReadGate {
+        paths: Mutex<HashSet<String>>,
+        seen: Mutex<Vec<String>>,
+        blocked: watch::Sender<bool>,
+        release: watch::Sender<bool>,
+    }
+
+    impl ReadGate {
+        fn new() -> (Arc<Self>, watch::Receiver<bool>) {
+            let (blocked, blocked_rx) = watch::channel(false);
+            let (release, _) = watch::channel(false);
+            let gate = Arc::new(Self {
+                paths: Mutex::new(HashSet::new()),
+                seen: Mutex::new(Vec::new()),
+                blocked,
+                release,
+            });
+            (gate, blocked_rx)
+        }
+
+        fn release(&self) {
+            let _ = self.release.send(true);
+        }
+
+        async fn wait_if_gated(&self, location: &Path) {
+            let loc = location.as_ref().to_string();
+            {
+                let mut seen = self.seen.lock().unwrap();
+                if seen.len() < 40 {
+                    seen.push(loc.clone());
+                }
+            }
+            let gated = self
+                .paths
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|path| path_matches(&loc, path));
+            if !gated {
+                return;
+            }
+            let _ = self.blocked.send(true);
+            let mut release = self.release.subscribe();
+            let _ = release.wait_for(|released| *released).await;
+        }
+    }
+
+    struct ReleaseOnDrop(Arc<ReadGate>);
+
+    impl Drop for ReleaseOnDrop {
+        fn drop(&mut self) {
+            self.0.release();
+        }
+    }
+
+    fn path_matches(location: &str, gated: &str) -> bool {
+        location == gated
+            || location
+                .strip_suffix(gated)
+                .is_some_and(|prefix| prefix.is_empty() || prefix.ends_with('/'))
+    }
+
+    struct GatedStore {
+        inner: Arc<dyn ObjectStore>,
+        gate: Arc<ReadGate>,
+    }
+
+    impl Display for GatedStore {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("GatedStore")
+        }
+    }
+
+    impl Debug for GatedStore {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("GatedStore")
+        }
+    }
+
+    #[async_trait]
+    impl ObjectStore for GatedStore {
+        async fn put_opts(
+            &self,
+            location: &Path,
+            payload: PutPayload,
+            opts: PutOptions,
+        ) -> object_store::Result<PutResult> {
+            self.inner.put_opts(location, payload, opts).await
+        }
+
+        async fn put_multipart_opts(
+            &self,
+            location: &Path,
+            opts: PutMultipartOptions,
+        ) -> object_store::Result<Box<dyn MultipartUpload>> {
+            self.inner.put_multipart_opts(location, opts).await
+        }
+
+        async fn get_opts(
+            &self,
+            location: &Path,
+            options: GetOptions,
+        ) -> object_store::Result<GetResult> {
+            self.gate.wait_if_gated(location).await;
+            self.inner.get_opts(location, options).await
+        }
+
+        fn delete_stream(
+            &self,
+            locations: BoxStream<'static, object_store::Result<Path>>,
+        ) -> BoxStream<'static, object_store::Result<Path>> {
+            self.inner.delete_stream(locations)
+        }
+
+        fn list(
+            &self,
+            prefix: Option<&Path>,
+        ) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
+            self.inner.list(prefix)
+        }
+
+        async fn list_with_delimiter(
+            &self,
+            prefix: Option<&Path>,
+        ) -> object_store::Result<ListResult> {
+            self.inner.list_with_delimiter(prefix).await
+        }
+
+        async fn copy_opts(
+            &self,
+            from: &Path,
+            to: &Path,
+            options: CopyOptions,
+        ) -> object_store::Result<()> {
+            self.inner.copy_opts(from, to, options).await
+        }
+    }
+
+    struct GatedLogStore {
+        inner: LogStoreRef,
+        prefixed: Arc<GatedStore>,
+        root: Arc<GatedStore>,
+    }
+
+    #[async_trait]
+    impl LogStore for GatedLogStore {
+        fn name(&self) -> String {
+            "GatedLogStore".into()
+        }
+
+        async fn read_commit_entry(&self, version: Version) -> crate::DeltaResult<Option<Bytes>> {
+            self.inner.read_commit_entry(version).await
+        }
+
+        async fn get_latest_version(&self, start_version: Version) -> crate::DeltaResult<Version> {
+            self.inner.get_latest_version(start_version).await
+        }
+
+        fn object_store(&self) -> Arc<dyn ObjectStore> {
+            self.prefixed.clone()
+        }
+
+        fn root_object_store(&self) -> Arc<dyn ObjectStore> {
+            self.root.clone()
+        }
+
+        fn engine(&self) -> Arc<dyn Engine> {
+            self.inner.engine()
+        }
+
+        fn committer(&self) -> Arc<dyn Committer> {
+            self.inner.committer()
+        }
+
+        fn config(&self) -> &LogStoreConfig {
+            self.inner.config()
+        }
+    }
+
+    fn batch(schema: &Arc<ArrowSchema>, start: i32) -> RecordBatch {
+        let ids: Vec<i32> = (start..start + 50).collect();
+        RecordBatch::try_new(schema.clone(), vec![Arc::new(Int32Array::from(ids))]).unwrap()
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn test_compact_commits_finished_bin_while_earlier_bin_is_blocked() {
+        let schema = Arc::new(ArrowSchema::new(vec![Field::new(
+            "id",
+            ArrowDataType::Int32,
+            false,
+        )]));
+        let mut table = DeltaTable::new_in_memory();
+        for start in [0, 100, 200, 300] {
+            table = table
+                .write(vec![batch(&schema, start)])
+                .with_save_mode(SaveMode::Append)
+                .await
+                .unwrap();
+        }
+
+        let snapshot = table.snapshot().unwrap().snapshot().clone();
+        let files: Vec<_> = snapshot
+            .file_views(table.log_store().as_ref(), None)
+            .try_collect()
+            .await
+            .unwrap();
+        assert_eq!(files.len(), 4, "expected one file per append");
+
+        let sizes: Vec<u64> = files.iter().map(|file| file.size() as u64).collect();
+        let first_pair = sizes[0] + sizes[1];
+        let second_pair = sizes[2] + sizes[3];
+        let first_three = first_pair + sizes[2];
+        assert!(
+            first_pair.max(second_pair) < first_three,
+            "cannot split four files into two bins of two, sizes={sizes:?}"
+        );
+        let target = first_pair.max(second_pair);
+
+        // file_views is newest first, which is the order compaction bins are planned.
+        // Blocking the first bin leaves the second bin free to finish.
+        let slow_paths: HashSet<String> = files[..2]
+            .iter()
+            .flat_map(|file| {
+                [
+                    file.path().into_owned(),
+                    file.object_store_path().to_string(),
+                ]
+            })
+            .collect();
+        let fast_paths: BTreeSet<String> = files[2..]
+            .iter()
+            .map(|file| file.path().into_owned())
+            .collect();
+
+        let (gate, mut blocked) = ReadGate::new();
+        *gate.paths.lock().unwrap() = slow_paths;
+        let _release = ReleaseOnDrop(gate.clone());
+        let inner = table.log_store();
+        let start_version = table.version().unwrap();
+        let gated = Arc::new(GatedLogStore {
+            prefixed: Arc::new(GatedStore {
+                inner: inner.object_store(),
+                gate: gate.clone(),
+            }),
+            root: Arc::new(GatedStore {
+                inner: inner.root_object_store(),
+                gate: gate.clone(),
+            }),
+            inner: inner.clone(),
+        });
+        let mut gated_table = DeltaTable::new(gated);
+        gated_table.load().await.unwrap();
+
+        let optimize = tokio::spawn(async move {
+            gated_table
+                .optimize()
+                .with_target_size(NonZeroU64::new(target).unwrap())
+                .with_max_concurrent_tasks(2)
+                .with_min_commit_interval(COMMIT_INTERVAL)
+                .await
+        });
+
+        tokio::time::timeout(
+            Duration::from_secs(15),
+            blocked.wait_for(|is_blocked| *is_blocked),
+        )
+        .await
+        .unwrap_or_else(|_| {
+            panic!(
+                "timed out waiting for a read of the first compaction bin, saw {:?}",
+                gate.seen.lock().unwrap()
+            )
+        })
+        .unwrap();
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        let mut committed_at = None;
+        while tokio::time::Instant::now() < deadline {
+            match inner.get_latest_version(start_version).await {
+                Ok(latest) if latest > start_version => {
+                    committed_at = Some(latest);
+                    break;
+                }
+                Ok(_) | Err(_) => {}
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let committed_at = committed_at.unwrap_or_else(|| {
+            panic!(
+                "finished bin was not committed while the earlier bin was still blocked, saw {:?}",
+                gate.seen.lock().unwrap()
+            )
+        });
+
+        let bytes = inner
+            .read_commit_entry(committed_at)
+            .await
+            .unwrap()
+            .expect("commit just written");
+        let removed: BTreeSet<String> = get_actions(committed_at, &bytes)
+            .unwrap()
+            .into_iter()
+            .filter_map(|action| match action {
+                Action::Remove(remove) => Some(remove.path),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            removed, fast_paths,
+            "the commit while the first bin is blocked should remove only the finished bin"
+        );
+
+        gate.release();
+        let (optimized, metrics) = tokio::time::timeout(Duration::from_secs(30), optimize)
+            .await
+            .expect("optimize did not finish after the slow bin was released")
+            .expect("optimize task panicked")
+            .expect("optimize failed");
+        assert_eq!(metrics.num_files_added, 2);
+        assert_eq!(metrics.num_files_removed, 4);
+        assert_eq!(optimized.version().unwrap(), start_version + 2);
+    }
+}
