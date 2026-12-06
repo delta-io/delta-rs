@@ -927,7 +927,9 @@ impl MergePlan {
                         ));
                         util::flatten_join_error(rewrite_result)
                     })
-                    .buffered(max_concurrent_tasks)
+                    // Bins are independent. Yielding in plan order lets a slow
+                    // bin delay the commit of bins that have already finished.
+                    .buffer_unordered(max_concurrent_tasks)
                     .boxed()
             }
             OptimizeOperations::ZOrder(zorder_columns, bins) => {
@@ -991,22 +993,49 @@ impl MergePlan {
         let mut commits_made = 0;
         let mut snapshot = snapshot.clone();
         loop {
-            let next = stream.next().await.transpose()?;
-
-            let end = next.is_none();
-
-            if let Some((partial_actions, partial_metrics)) = next {
-                debug!("Recording metrics for a completed partition");
-                actions.extend(partial_actions);
-                buffered_metrics.add(&partial_metrics);
-                total_metrics.add(&partial_metrics);
-            }
+            let mut end = false;
+            // Commit what is already buffered once the interval has elapsed,
+            // before pulling another finished bin into the same commit.
+            let already_mature = match min_commit_interval {
+                Some(interval) if !actions.is_empty() => last_commit.elapsed() > interval,
+                _ => false,
+            };
+            // The interval used to be checked only after a yield. A bin that
+            // finished just after a commit then waited until the next bin
+            // finished, and a slow bin could block that yield indefinitely.
+            let timer_fired = if already_mature {
+                false
+            } else {
+                let commit_wait = match min_commit_interval {
+                    Some(interval) if !actions.is_empty() => {
+                        Some(interval.saturating_sub(last_commit.elapsed()))
+                    }
+                    _ => None,
+                };
+                tokio::select! {
+                    biased;
+                    next = stream.next() => {
+                        let next = next.transpose()?;
+                        end = next.is_none();
+                        if let Some((partial_actions, partial_metrics)) = next {
+                            debug!("Recording metrics for a completed partition");
+                            actions.extend(partial_actions);
+                            buffered_metrics.add(&partial_metrics);
+                            total_metrics.add(&partial_metrics);
+                        }
+                        false
+                    }
+                    _ = tokio::time::sleep(commit_wait.unwrap_or_default()), if commit_wait.is_some() => true,
+                }
+            };
 
             let now = Instant::now();
-            let mature = match min_commit_interval {
-                None => false,
-                Some(i) => now.duration_since(last_commit) > i,
-            };
+            let mature = already_mature
+                || timer_fired
+                || match min_commit_interval {
+                    None => false,
+                    Some(interval) => now.duration_since(last_commit) > interval,
+                };
             if !actions.is_empty() && (mature || end) {
                 let actions = std::mem::take(&mut actions);
                 last_commit = now;
