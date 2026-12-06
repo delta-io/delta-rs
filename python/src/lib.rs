@@ -150,29 +150,22 @@ type CommitInfo = deltalake::kernel::models::CommitInfo;
 /// bounded channel, so commit files are only read as Python consumes the iterator.
 #[pyclass(module = "deltalake._internal", name = "CommitInfoIterator", frozen)]
 struct CommitInfoIterator {
-    latest_version: Version,
     state: Mutex<CommitInfoIteratorState>,
 }
 
 struct CommitInfoIteratorState {
-    first: Option<CommitInfo>,
-    rx: Option<tokio::sync::mpsc::Receiver<DeltaResult<CommitInfo>>>,
+    first: Option<(Version, CommitInfo)>,
+    rx: Option<tokio::sync::mpsc::Receiver<DeltaResult<(Version, CommitInfo)>>>,
 }
 
 #[pymethods]
 impl CommitInfoIterator {
-    /// Version of the newest commit yielded by this iterator.
-    #[getter]
-    fn latest_version(&self) -> Version {
-        self.latest_version
-    }
-
     fn __iter__(slf: PyRef<'_, Self>) -> PyRef<'_, Self> {
         slf
     }
 
-    fn __next__(&self, py: Python<'_>) -> PyResult<Option<String>> {
-        let commit = py.detach(|| -> PyResult<Option<CommitInfo>> {
+    fn __next__(&self, py: Python<'_>) -> PyResult<Option<(Version, String)>> {
+        let commit = py.detach(|| -> PyResult<Option<(Version, CommitInfo)>> {
             let mut state = self.state.lock().map_err(to_rt_err)?;
             if let Some(commit) = state.first.take() {
                 return Ok(Some(commit));
@@ -193,7 +186,11 @@ impl CommitInfoIterator {
             }
         })?;
         commit
-            .map(|commit| serde_json::to_string(&commit).map_err(to_rt_err))
+            .map(|(version, commit)| {
+                serde_json::to_string(&commit)
+                    .map(|commit| (version, commit))
+                    .map_err(to_rt_err)
+            })
             .transpose()
     }
 }
@@ -1421,25 +1418,18 @@ impl RawDeltaTable {
     /// Run the History command on the Delta Table: Returns provenance information,
     /// including the operation, user, and so on, for each write to a table.
     ///
-    /// Returns a lazy [CommitInfoIterator] whose `latest_version` is the version of
-    /// the most recent commit it yields, captured under the same lock as the table
-    /// snapshot so concurrent writes cannot shift the version numbering on the Python
-    /// side. See https://github.com/delta-io/delta-rs/issues/4488.
+    /// Returns a lazy [CommitInfoIterator] yielding `(version, commit info JSON)` pairs,
+    /// where the version comes from the commit file name. The table clone is taken
+    /// under the same lock as the snapshot, and the listing is bounded at the
+    /// snapshot's version, so concurrent writes cannot change the result.
+    /// See https://github.com/delta-io/delta-rs/issues/4488.
     #[pyo3(signature = (limit=None))]
     pub fn history(&self, py: Python<'_>, limit: Option<usize>) -> PyResult<CommitInfoIterator> {
-        let (table, latest_version) = {
-            let table = self._table.lock().map_err(to_rt_err)?;
-            let version = table.version().ok_or_else(|| {
-                PyRuntimeError::new_err(
-                    "table snapshot is not loaded; cannot determine history version",
-                )
-            })?;
-            (table.clone(), version)
-        };
+        let table = self._table.lock().map_err(to_rt_err)?.clone();
 
         let (tx, mut rx) = tokio::sync::mpsc::channel(1);
         rt().spawn(async move {
-            let mut commits = table.history(limit);
+            let mut commits = table.history_with_versions(limit);
             while let Some(commit) = commits.try_next().await.transpose() {
                 let failed = commit.is_err();
                 if tx.send(commit).await.is_err() || failed {
@@ -1448,15 +1438,13 @@ impl RawDeltaTable {
             }
         });
 
-        // The log listing includes commits newer than the snapshot, so it must finish
-        // before returning; otherwise a later write would shift the version numbering.
+        // Wait for the log listing, so commits written after this call are not picked up.
         let (first, rx) = match py.detach(|| rt().block_on(rx.recv())) {
             Some(Ok(commit)) => (Some(commit), Some(rx)),
             Some(Err(err)) => return Err(PythonError::from(err).into()),
             None => (None, None),
         };
         Ok(CommitInfoIterator {
-            latest_version,
             state: Mutex::new(CommitInfoIteratorState { first, rx }),
         })
     }
