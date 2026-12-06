@@ -22,6 +22,7 @@ use datafusion::common::{
 use datafusion::datasource::physical_plan::ParquetSource;
 use datafusion::execution::{RecordBatchStream, SendableRecordBatchStream, TaskContext};
 use datafusion::physical_expr::expressions::Column;
+use datafusion::physical_expr::projection::ProjectionExprs;
 use datafusion::physical_expr::utils::collect_columns;
 use datafusion::physical_expr::{Distribution, EquivalenceProperties, PhysicalSortExpr};
 use datafusion::physical_plan::execution_plan::{CardinalityEffect, PlanProperties};
@@ -231,23 +232,57 @@ impl DeltaScanExec {
             return plan_err!("DV child schema differs from the planned schema");
         }
 
-        // Rules may rebuild the ParquetSource, but it must keep the planned reader factory,
-        // which serves the Parquet metadata that was checked against each deletion vector.
+        // Rules may rebuild the ParquetSource, for example to attach reader hints. The rebuilt
+        // source must keep the planned reader factory, which serves the Parquet metadata that
+        // was checked against each deletion vector. It must also keep the planned projection,
+        // which computes the file ID and physical row position that deletion masks are looked
+        // up by, and the planned predicate, so it can't drop rows the plan didn't expect.
+        struct PlannedSource {
+            source: usize,
+            projection: Option<ProjectionExprs>,
+            filter: Option<Arc<dyn PhysicalExpr>>,
+        }
+
         fn reader_factory(config: &FileScanConfig) -> Option<usize> {
             let source = config.file_source.downcast_ref::<ParquetSource>()?;
             let factory = source.parquet_file_reader_factory()?;
             Some(Arc::as_ptr(factory) as *const () as usize)
         }
 
-        fn collect_reader_factories(plan: &Arc<dyn ExecutionPlan>, factories: &mut HashSet<usize>) {
+        fn source_ptr(config: &FileScanConfig) -> usize {
+            Arc::as_ptr(&config.file_source) as *const () as usize
+        }
+
+        fn same_filter(
+            left: Option<&Arc<dyn PhysicalExpr>>,
+            right: Option<&Arc<dyn PhysicalExpr>>,
+        ) -> bool {
+            match (left, right) {
+                (None, None) => true,
+                (Some(left), Some(right)) => Arc::ptr_eq(left, right) || left == right,
+                _ => false,
+            }
+        }
+
+        fn collect_sources(
+            plan: &Arc<dyn ExecutionPlan>,
+            sources: &mut HashMap<usize, PlannedSource>,
+        ) {
             if let Some(exec) = plan.downcast_ref::<DataSourceExec>()
                 && let Some(config) = exec.data_source().downcast_ref::<FileScanConfig>()
                 && let Some(factory) = reader_factory(config)
             {
-                factories.insert(factory);
+                sources.insert(
+                    factory,
+                    PlannedSource {
+                        source: source_ptr(config),
+                        projection: config.file_source.projection().cloned(),
+                        filter: config.file_source.filter(),
+                    },
+                );
             }
             for child in plan.children() {
-                collect_reader_factories(child, factories);
+                collect_sources(child, sources);
             }
         }
 
@@ -261,28 +296,26 @@ impl DeltaScanExec {
             }
         }
 
+        struct ChildCheck<'a> {
+            expected: &'a super::PhysicalFileIdentityMap,
+            sources: &'a HashMap<usize, PlannedSource>,
+            retains_row_index: bool,
+        }
+
         fn visit(
             plan: &Arc<dyn ExecutionPlan>,
-            expected: &super::PhysicalFileIdentityMap,
-            reader_factories: &HashSet<usize>,
-            file_filter_id: Option<u64>,
+            cx: &ChildCheck<'_>,
             observed: &mut HashSet<String>,
         ) -> Result<()> {
             if let Some(fetch) = plan.fetch() {
                 return plan_err!("DV child has fetch limit {fetch}");
             }
             if let Some(coalesce) = plan.downcast_ref::<CoalescePartitionsExec>() {
-                return visit(
-                    coalesce.input(),
-                    expected,
-                    reader_factories,
-                    file_filter_id,
-                    observed,
-                );
+                return visit(coalesce.input(), cx, observed);
             }
             if let Some(union) = plan.downcast_ref::<UnionExec>() {
                 for input in union.inputs() {
-                    visit(input, expected, reader_factories, file_filter_id, observed)?;
+                    visit(input, cx, observed)?;
                 }
                 return Ok(());
             }
@@ -292,8 +325,24 @@ impl DeltaScanExec {
             let Some(config) = source_exec.data_source().downcast_ref::<FileScanConfig>() else {
                 return plan_err!("DV child must use FileScanConfig");
             };
-            if !reader_factory(config).is_some_and(|factory| reader_factories.contains(&factory)) {
+            let Some(planned) = reader_factory(config).and_then(|factory| cx.sources.get(&factory))
+            else {
                 return plan_err!("DV child changed Parquet reader factory");
+            };
+            if config.file_source.projection() != planned.projection.as_ref() {
+                return plan_err!("DV child changed the planned Parquet projection");
+            }
+            if !same_filter(
+                config.file_source.filter().as_ref(),
+                planned.filter.as_ref(),
+            ) {
+                return plan_err!("DV child changed the planned Parquet predicate");
+            }
+            // Retained ordinals are assigned in arrival order within a file. A rebuilt source can
+            // reorder row groups (sort pushdown), and DataFusion doesn't expose that, so these
+            // scans keep the planned source.
+            if cx.retains_row_index && source_ptr(config) != planned.source {
+                return plan_err!("DV child changed Parquet source while retaining row ordinals");
             }
             if !matches!(
                 config.output_partitioning,
@@ -302,16 +351,6 @@ impl DeltaScanExec {
             ) {
                 return plan_err!("DV child has invalid file group partitioning");
             }
-            // The only allowed filter is the file filter of the runtime file pruner. It skips
-            // whole files, so the rows of a kept file stay aligned with its deletion vector.
-            if let Some(filter) = config.file_source.filter()
-                && (file_filter_id.is_none() || filter.expression_id() != file_filter_id)
-            {
-                return plan_err!(
-                    "DeltaScanExec rejects file source filters during sequential deletion vector scans"
-                );
-            }
-
             for group in &config.file_groups {
                 for file in group.iter() {
                     let Some(file_id) = file.partition_values.first().and_then(scalar_file_id)
@@ -321,7 +360,7 @@ impl DeltaScanExec {
                     if file.range.is_some() {
                         return plan_err!("DV child file '{file_id}' uses a byte range");
                     }
-                    let Some(expected_file) = expected.get(file_id) else {
+                    let Some(expected_file) = cx.expected.get(file_id) else {
                         return plan_err!("DV child has unknown file ID '{file_id}'");
                     };
                     if expected_file.object_store_url != config.object_store_url
@@ -342,20 +381,15 @@ impl DeltaScanExec {
         let expected = self.dv_state.physical_file_identities().ok_or_else(|| {
             internal_datafusion_err!("DV child validation requires physical state")
         })?;
-        let file_filter_id = self
-            .file_pruner
-            .as_ref()
-            .and_then(|pruner| pruner.predicate().expression_id());
-        let mut observed = HashSet::new();
-        let mut reader_factories = HashSet::new();
-        collect_reader_factories(&self.input, &mut reader_factories);
-        visit(
-            input,
+        let mut sources = HashMap::new();
+        collect_sources(&self.input, &mut sources);
+        let cx = ChildCheck {
             expected,
-            &reader_factories,
-            file_filter_id,
-            &mut observed,
-        )?;
+            sources: &sources,
+            retains_row_index: self.scan_plan.contract.retained_row_index_field().is_some(),
+        };
+        let mut observed = HashSet::new();
+        visit(input, &cx, &mut observed)?;
         if observed.len() != expected.len() {
             return plan_err!("DV child omits selected files");
         }
@@ -2155,6 +2189,155 @@ mod tests {
         assert_eq!(
             arrow::util::pretty::pretty_format_batches(&actual)?.to_string(),
             arrow::util::pretty::pretty_format_batches(&expected)?.to_string(),
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_dv_scan_rejects_rewritten_physical_positions() -> TestResult {
+        use datafusion::physical_expr::expressions::TryCastExpr;
+        use datafusion::physical_expr::projection::{ProjectionExpr, ProjectionExprs};
+
+        let table = open_fs_path(DV_TABLE_PATH);
+        let provider = table.table_provider().await?;
+        let session = Arc::new(create_session().into_inner());
+        let scan = provider.scan(&session.state(), None, &[], None).await?;
+        let exec = scan
+            .downcast_ref::<DeltaScanExec>()
+            .expect("planner must return DeltaScanExec");
+        let source_exec = exec
+            .input
+            .downcast_ref::<DataSourceExec>()
+            .expect("fixture must produce one DataSourceExec");
+        let config = source_exec
+            .data_source()
+            .downcast_ref::<FileScanConfig>()
+            .expect("DataSourceExec must hold a parquet FileScanConfig");
+
+        // Same reader factory, files and output schema, but every row reports position 0.
+        let schema = source_exec.schema();
+        let projection =
+            ProjectionExprs::new(schema.fields().iter().enumerate().map(|(index, field)| {
+                let expr: Arc<dyn PhysicalExpr> =
+                    if field.name() == super::super::PHYSICAL_POSITION_COLUMN {
+                        Arc::new(TryCastExpr::new_with_target_field(
+                            physical_lit(0i64),
+                            Arc::clone(field),
+                        ))
+                    } else {
+                        Arc::new(Column::new(field.name(), index))
+                    };
+                ProjectionExpr::new(expr, field.name().to_string())
+            }));
+        let zeroed_source = config
+            .file_source
+            .try_pushdown_projection(&projection)?
+            .expect("ParquetSource must accept the projection");
+        let zeroed: Arc<dyn ExecutionPlan> = DataSourceExec::from_data_source(
+            FileScanConfigBuilder::from(config.clone())
+                .with_source(zeroed_source)
+                .build(),
+        );
+        assert_eq!(zeroed.schema(), schema);
+
+        let result = Arc::new(exec.clone()).replace_children(
+            vec![zeroed],
+            ReplaceChildrenOptions::new(ChildrenPropertiesMode::Recompute),
+        );
+        let Err(err) = result else {
+            panic!("DV child must keep the planned physical position expression");
+        };
+        assert!(
+            err.to_string().contains("planned Parquet projection"),
+            "{err}"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_dv_scan_rejects_reordered_row_groups_with_row_ordinals() -> TestResult {
+        use arrow::compute::SortOptions;
+        use datafusion::common::tree_node::{Transformed, TreeNode};
+        use datafusion::physical_expr::PhysicalSortExpr;
+        use datafusion::physical_plan::SortOrderPushdownResult;
+
+        // Sort pushdown for `id DESC` reverses the row groups of each file.
+        fn reorder(input: &Arc<dyn ExecutionPlan>) -> Result<Arc<dyn ExecutionPlan>> {
+            Ok(Arc::clone(input)
+                .transform_down(|plan| {
+                    let Some(source_exec) = plan.downcast_ref::<DataSourceExec>() else {
+                        return Ok(Transformed::no(plan));
+                    };
+                    let config = source_exec
+                        .data_source()
+                        .downcast_ref::<FileScanConfig>()
+                        .expect("DataSourceExec must hold a parquet FileScanConfig");
+                    let order = [PhysicalSortExpr::new(
+                        Arc::new(Column::new_with_schema("id", &source_exec.schema())?),
+                        SortOptions {
+                            descending: true,
+                            nulls_first: true,
+                        },
+                    )];
+                    let SortOrderPushdownResult::Inexact { inner } =
+                        config.file_source.try_pushdown_sort(
+                            &order,
+                            source_exec.properties().equivalence_properties(),
+                        )?
+                    else {
+                        return internal_err!("ParquetSource must accept an inexact sort on id");
+                    };
+                    let config = FileScanConfigBuilder::from(config.clone())
+                        .with_source(inner)
+                        .build();
+                    Ok(Transformed::yes(
+                        DataSourceExec::from_data_source(config) as Arc<dyn ExecutionPlan>
+                    ))
+                })?
+                .data)
+        }
+
+        let fixture = physical_dv_fixture()?;
+        let table =
+            crate::open_table(url::Url::from_directory_path(fixture.path()).unwrap()).await?;
+        let session = Arc::new(create_session().into_inner());
+
+        // part-0 has row groups [0, 1, 2] and [3, 4, 5] with 0, 2 and 4 deleted. Reversed, its
+        // live rows arrive as 3, 5, 1, so ordinals assigned in arrival order would be wrong.
+        let provider = table
+            .table_provider()
+            .with_row_index_column("row_ordinal")
+            .await?;
+        let scan = provider.scan(&session.state(), None, &[], None).await?;
+        let exec = scan
+            .downcast_ref::<DeltaScanExec>()
+            .expect("planner must return DeltaScanExec");
+        let result = Arc::new(exec.clone()).replace_children(
+            vec![reorder(&exec.input)?],
+            ReplaceChildrenOptions::new(ChildrenPropertiesMode::Recompute),
+        );
+        let Err(err) = result else {
+            panic!("DV child must not reorder rows when row ordinals are retained");
+        };
+        assert!(err.to_string().contains("retaining row ordinals"), "{err}");
+
+        // Without ordinals, deletion still follows physical positions, so the order is harmless.
+        let provider = table.table_provider().await?;
+        let scan = provider.scan(&session.state(), None, &[], None).await?;
+        let exec = scan
+            .downcast_ref::<DeltaScanExec>()
+            .expect("planner must return DeltaScanExec");
+        let reordered = Arc::new(exec.clone()).replace_children(
+            vec![reorder(&exec.input)?],
+            ReplaceChildrenOptions::new(ChildrenPropertiesMode::Recompute),
+        )?;
+        let batches = collect(reordered, session.task_ctx()).await?;
+        assert_batches_sorted_eq!(
+            [
+                "+----+", "| id |", "+----+", "| 1  |", "| 3  |", "| 5  |", "| 6  |", "| 7  |",
+                "+----+"
+            ],
+            &batches
         );
         Ok(())
     }
