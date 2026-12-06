@@ -102,6 +102,7 @@ use crate::operations::merge::barrier::find_node;
 use crate::operations::write::execution::write_execution_plan_v2;
 use crate::operations::write::generated_columns::{
     add_generated_columns, add_missing_generated_columns, gc_is_enabled,
+    recompute_generated_columns,
 };
 use crate::protocol::{DeltaOperation, MergePredicate};
 use crate::table::state::DeltaTableState;
@@ -1308,13 +1309,14 @@ async fn execute(
     let mut write_projection = Vec::new();
     let mut write_projection_with_cdf = Vec::new();
 
-    // Generated columns, and the ones that an update clause leaves to be computed again
     let generated_column_names: HashSet<String> = generated_col_exp
         .iter()
         .flatten()
         .map(|generated_column| generated_column.get_name().to_string())
         .collect();
-    let mut recomputed_generated_columns = HashSet::new();
+    // For each generated column that an update clause doesn't set, the column that flags the
+    // rows to compute it in
+    let mut recompute_columns: Vec<(String, String)> = Vec::new();
 
     let schema = if let Some(schema) = new_schema {
         Arc::new(schema.try_into_kernel()?)
@@ -1336,6 +1338,9 @@ async fn execute(
 
         let name = delta_field.name();
         let is_generated = generated_column_names.contains(name);
+        // The update clauses that don't set this generated column, so it is computed again
+        let mut recompute_when = Vec::new();
+        let mut recompute_then = Vec::new();
         let kernel_arrow_type: DataType = delta_field.data_type().try_into_arrow()?;
         let mut cast_type: DataType = target_arrow_schema
             .field_with_name(name)
@@ -1392,17 +1397,16 @@ async fn execute(
             } else {
                 &target_type
             };
-            let op = operations.column_value(name, value_type, current, safe_cast)?;
-            // An update that doesn't set a generated column leaves it NULL here, and it is
-            // computed from the updated row once the merge is projected.
-            let op: Expr = match op {
-                Some(op) => op,
-                None if is_generated && matches!(operation_type, OperationType::Update) => {
-                    recomputed_generated_columns.insert(name.to_string());
-                    cast_expr(lit(ScalarValue::Null), cast_type.clone(), safe_cast)
-                }
-                None => unassigned(),
-            };
+            if is_generated
+                && matches!(operation_type, OperationType::Update)
+                && !operations.sets_column(name)
+            {
+                recompute_when.push(lit(idx as i32));
+                recompute_then.push(lit(true));
+            }
+            let op: Expr = operations
+                .column_value(name, value_type, current, safe_cast)?
+                .unwrap_or_else(unassigned);
             // `try_cast` can't plan struct casts that add fields (DataFusion checks them with
             // arrow's `can_cast_types`), and the merged type is a superset of the target and
             // source types, so a strict cast loses nothing.
@@ -1463,9 +1467,31 @@ async fn execute(
             .alias(delta_field.name()),
         );
         new_columns.push((name, case));
+
+        if !recompute_when.is_empty() {
+            let recompute_name = "__delta_rs_recompute_".to_owned() + delta_field.name();
+            let recompute = CaseBuilder::new(
+                Some(Box::new(col(OPERATION_COLUMN))),
+                recompute_when,
+                recompute_then,
+                Some(Box::new(lit(false))),
+            )
+            .end()?;
+            new_columns.push((recompute_name.clone(), recompute));
+            recompute_columns.push((delta_field.name().to_string(), recompute_name));
+        }
     }
 
     write_projection_with_cdf.push(col("_change_type"));
+    for (_, recompute_name) in &recompute_columns {
+        write_projection.push(col(recompute_name.as_str()));
+        // The preimage of an update keeps the target's value
+        write_projection_with_cdf.push(
+            col(recompute_name.as_str())
+                .and(col(CDC_COLUMN_NAME).not_eq(lit("update_preimage")))
+                .alias(recompute_name),
+        );
+    }
 
     let mut insert_when = Vec::with_capacity(ops.len());
     let mut insert_then = Vec::with_capacity(ops.len());
@@ -1603,6 +1629,11 @@ async fn execute(
                 .iter()
                 .map(|name| Expr::Column(Column::from_name(name.clone()))),
         );
+        fields.extend(
+            recompute_columns
+                .iter()
+                .map(|(_, name)| Expr::Column(Column::from_name(name.clone()))),
+        );
 
         LogicalPlanBuilder::from(new_columns)
             .project(fields)?
@@ -1696,14 +1727,31 @@ async fn execute(
             .select(write_projection)?
     };
 
-    if let Some(generated_col_expressions) = generated_col_exp
-        && let Some(mut missing_generated_columns) = missing_generated_col
-    {
-        for name in recomputed_generated_columns {
-            if !missing_generated_columns.contains(&name) {
-                missing_generated_columns.push(name);
-            }
+    if let Some(generated_col_expressions) = &generated_col_exp {
+        for (name, recompute_name) in &recompute_columns {
+            let generated_columns: Vec<_> = generated_col_expressions
+                .iter()
+                .filter(|generated_column| generated_column.get_name() == name)
+                .cloned()
+                .collect();
+            let plan = recompute_generated_columns(
+                &state,
+                projected.into_unoptimized_plan(),
+                &generated_columns,
+                col(recompute_name.as_str()).is_true(),
+            )?;
+            projected = DataFrame::new(state.clone(), plan);
         }
+        let recompute_names: Vec<&str> = recompute_columns
+            .iter()
+            .map(|(_, recompute_name)| recompute_name.as_str())
+            .collect();
+        projected = projected.drop_columns(&recompute_names)?;
+    }
+
+    if let Some(generated_col_expressions) = generated_col_exp
+        && let Some(missing_generated_columns) = missing_generated_col
+    {
         projected = add_generated_columns(
             projected,
             &generated_col_expressions,
