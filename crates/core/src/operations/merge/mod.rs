@@ -8373,6 +8373,45 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_merge_update_checks_generated_column_set_to_null() {
+        let table = generated_column_table().await;
+
+        let batch = RecordBatch::try_from_iter([
+            (
+                "id",
+                Arc::new(arrow::array::Int64Array::from(vec![1, 2])) as ArrayRef,
+            ),
+            (
+                "x",
+                Arc::new(arrow::array::Int64Array::from(vec![10, 7])) as ArrayRef,
+            ),
+            (
+                "y",
+                Arc::new(arrow::array::Int64Array::from(vec![20, 14])) as ArrayRef,
+            ),
+        ])
+        .unwrap();
+        let source = SessionContext::new().read_batch(batch).unwrap();
+
+        // The second clause recomputes `y`, but the first sets it to NULL, which must still fail.
+        let result = table
+            .merge(source, "target.id = source.id")
+            .with_source_alias("source")
+            .with_target_alias("target")
+            .when_matched_update(|update| {
+                update
+                    .predicate("source.id = 1")
+                    .update("x", "source.x")
+                    .update("y", "NULL")
+            })
+            .unwrap()
+            .when_matched_update(|update| update.update("x", "source.x"))
+            .unwrap()
+            .await;
+        assert!(result.is_err());
+    }
+
+    #[tokio::test]
     async fn test_merge_generated_column_uses_table_types_for_narrow_source() {
         let table = DeltaTable::new_in_memory()
             .create()
