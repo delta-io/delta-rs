@@ -1218,6 +1218,8 @@ impl SchemaAdapter {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use arrow::array::AsArray;
     use arrow_array::Array;
     use arrow_array::{
@@ -1227,7 +1229,7 @@ mod tests {
     use arrow_schema::{ArrowError, DataType, Field, Fields, Schema};
     use datafusion::{
         error::DataFusionError,
-        physical_plan::collect,
+        physical_plan::{ExecutionPlan, collect},
         prelude::{col, lit},
     };
     use delta_kernel::FileMeta;
@@ -2739,6 +2741,124 @@ mod tests {
         assert_eq!(batches[0].num_columns(), 3);
         assert_eq!(batches[0].schema().field(2).name(), FILE_ID_COLUMN_DEFAULT);
 
+        Ok(())
+    }
+
+    /// Long object-store roots must not be copied into every planned file.
+    ///
+    /// DataFusion reads through the store registered for the table, so object
+    /// locations only need the path relative to that store. Public `file_id`
+    /// values stay fully qualified.
+    const LONG_STORE_ROOT: &str = "very/long/object/store/root/table";
+
+    fn planned_object_locations(plan: &Arc<dyn ExecutionPlan>) -> Vec<String> {
+        let mut locations = Vec::new();
+        collect_planned_object_locations(plan, &mut locations);
+        locations
+    }
+
+    fn collect_planned_object_locations(
+        plan: &Arc<dyn ExecutionPlan>,
+        locations: &mut Vec<String>,
+    ) {
+        use datafusion_datasource::{file_scan_config::FileScanConfig, source::DataSourceExec};
+
+        if let Some(exec) = plan.downcast_ref::<DataSourceExec>()
+            && let Some(config) = exec.data_source().downcast_ref::<FileScanConfig>()
+        {
+            for group in config.file_groups.iter() {
+                for file in group.files() {
+                    locations.push(file.object_meta.location.to_string());
+                }
+            }
+        }
+        for child in plan.children() {
+            collect_planned_object_locations(child, locations);
+        }
+    }
+
+    #[tokio::test]
+    async fn planned_files_drop_repeated_object_store_root() -> TestResult {
+        use arrow::datatypes::UInt16Type;
+
+        use crate::kernel::{DataType as DeltaType, PrimitiveType, StructField};
+        use crate::protocol::SaveMode;
+
+        let table_url = Url::parse(&format!("memory:///{LONG_STORE_ROOT}/"))?;
+        let mut table = crate::DeltaTableBuilder::from_url(table_url)?.build()?;
+        table = table
+            .create()
+            .with_columns([StructField::new(
+                "id",
+                DeltaType::Primitive(PrimitiveType::Integer),
+                false,
+            )])
+            .await?;
+
+        let arrow_schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int32, false)]));
+        for id in [1, 2] {
+            let batch = RecordBatch::try_new(
+                Arc::clone(&arrow_schema),
+                vec![Arc::new(Int32Array::from(vec![id]))],
+            )?;
+            table = table
+                .write(vec![batch])
+                .with_save_mode(SaveMode::Append)
+                .await?;
+        }
+
+        let provider = table.table_provider().with_file_column("file_id").await?;
+        let session = Arc::new(create_session().into_inner());
+        let plan = provider.scan(&session.state(), None, &[], None).await?;
+        let locations = planned_object_locations(&plan);
+        let batches = collect(plan, session.task_ctx()).await?;
+
+        let rows: usize = batches.iter().map(|batch| batch.num_rows()).sum();
+        assert_eq!(rows, 2, "both files should still be readable");
+        let mut saw_public_file_id = false;
+        for batch in &batches {
+            let file_ids = batch.column(1);
+            let values: Vec<Option<&str>> =
+                if let Some(dict) = file_ids.as_dictionary_opt::<UInt16Type>() {
+                    let strings = dict.values().as_string::<i32>();
+                    dict.keys()
+                        .iter()
+                        .map(|key| key.map(|key| strings.value(key as usize)))
+                        .collect()
+                } else if let Some(array) = file_ids.as_string_view_opt() {
+                    array.iter().collect()
+                } else if let Some(array) = file_ids.as_string_opt::<i32>() {
+                    array.iter().collect()
+                } else {
+                    panic!(
+                        "file_id column should be a string, got {}",
+                        file_ids.data_type()
+                    );
+                };
+            for value in values.into_iter().flatten() {
+                assert!(
+                    value.contains(LONG_STORE_ROOT),
+                    "public file_id should keep the fully qualified path, got {value}"
+                );
+                saw_public_file_id = true;
+            }
+        }
+        assert!(saw_public_file_id, "expected public file_id values");
+
+        assert!(
+            !locations.is_empty(),
+            "scan plan should expose one object location per file"
+        );
+        for location in &locations {
+            assert!(
+                !location.contains(LONG_STORE_ROOT),
+                "planned object path repeats the object store root: {location}"
+            );
+            assert!(
+                location.ends_with(".parquet"),
+                "planned object path should stay a data file path, got {location}"
+            );
+        }
         Ok(())
     }
 }
