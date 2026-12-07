@@ -1915,6 +1915,100 @@ pub(super) mod zorder {
                 assert!(res.is_ok());
             }
 
+            /// Issue <https://github.com/delta-io/delta-rs/issues/4071>
+            #[tokio::test]
+            async fn test_zorder_second_run_without_new_data_is_noop() {
+                use arrow_schema::Field;
+                use arrow_schema::Schema as ArrowSchema;
+                use futures::TryStreamExt;
+
+                let schema = Arc::new(ArrowSchema::new(vec![
+                    Field::new("id", DataType::Int64, false),
+                    Field::new("value", DataType::Int32, true),
+                ]));
+                let batch = |ids: Vec<i64>| {
+                    let values = ids.iter().map(|id| *id as i32).collect::<Vec<_>>();
+                    RecordBatch::try_new(
+                        schema.clone(),
+                        vec![
+                            Arc::new(arrow::array::Int64Array::from(ids)),
+                            Arc::new(arrow::array::Int32Array::from(values)),
+                        ],
+                    )
+                    .unwrap()
+                };
+
+                let table = DeltaTable::new_in_memory()
+                    .write(vec![batch(vec![1, 3, 5])])
+                    .with_save_mode(crate::protocol::SaveMode::Append)
+                    .await
+                    .unwrap();
+                let table = table
+                    .write(vec![batch(vec![2, 4, 6])])
+                    .with_save_mode(crate::protocol::SaveMode::Append)
+                    .await
+                    .unwrap();
+
+                let (table, metrics) = table
+                    .optimize()
+                    .with_type(OptimizeType::ZOrder(vec!["id".into(), "value".into()]))
+                    .await
+                    .unwrap();
+                assert_eq!(metrics.num_files_removed, 2);
+                assert!(metrics.num_files_added > 0);
+                let version = table.version().unwrap();
+
+                let (table, metrics) = table
+                    .optimize()
+                    .with_type(OptimizeType::ZOrder(vec!["id".into(), "value".into()]))
+                    .await
+                    .unwrap();
+                assert_eq!(metrics.num_files_added, 0);
+                assert_eq!(metrics.num_files_removed, 0);
+                assert_eq!(metrics.total_files_skipped, metrics.total_considered_files);
+                assert!(metrics.total_considered_files > 0);
+                assert_eq!(table.version(), Some(version));
+
+                let files = table
+                    .get_active_add_actions_by_partitions(&[])
+                    .try_collect::<Vec<_>>()
+                    .await
+                    .unwrap();
+                assert!(!files.is_empty());
+                for file in &files {
+                    let tags = file.tags().expect("z-ordered file is tagged");
+                    assert_eq!(
+                        tags.get("ZCUBE_ZORDER_BY")
+                            .and_then(|value| value.as_deref()),
+                        Some("[\"id\",\"value\"]")
+                    );
+                    assert_eq!(
+                        tags.get("ZCUBE_ZORDER_CURVE")
+                            .and_then(|value| value.as_deref()),
+                        Some("zorder")
+                    );
+                    assert!(
+                        tags.get("OPTIMIZE_TARGET_SIZE")
+                            .and_then(|value| value.as_deref())
+                            .is_some()
+                    );
+                }
+
+                let table = table
+                    .write(vec![batch(vec![7, 8, 9])])
+                    .with_save_mode(crate::protocol::SaveMode::Append)
+                    .await
+                    .unwrap();
+                let version = table.version().unwrap();
+                let (table, metrics) = table
+                    .optimize()
+                    .with_type(OptimizeType::ZOrder(vec!["id".into(), "value".into()]))
+                    .await
+                    .unwrap();
+                assert!(metrics.num_files_removed > 0);
+                assert!(table.version().unwrap() > version);
+            }
+
             /// Issue <https://github.com/delta-io/delta-rs/issues/2834>
             #[tokio::test]
             async fn test_zorder_space_in_partition_value() {
