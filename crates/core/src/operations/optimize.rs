@@ -644,6 +644,8 @@ pub struct MergeTaskParameters {
     input_parameters: OptimizeInput,
     /// Budget for rolled files awaiting upload, shared by every task of this optimize run.
     upload_budget: UploadBudget,
+    /// Tags stamped on files this run adds. Compaction leaves this empty.
+    file_tags: Option<HashMap<String, Option<String>>>,
 }
 
 /// A stream of record batches, with a ParquetError on failure.
@@ -773,6 +775,9 @@ impl MergePlan {
 
         let add_actions = writer.close().await?.into_iter().map(|mut add| {
             add.data_change = false;
+            if let Some(tags) = &task_parameters.file_tags {
+                add.tags = Some(tags.clone());
+            }
 
             let size = add.size;
 
@@ -1103,6 +1108,10 @@ async fn create_merge_plan_with_deleted_rows_ratio(
     let writer_properties =
         writer_properties.apply_parquet_default(|| Ok(OPTIMIZE_PARQUET_PROPERTIES.clone()))?;
     let partitions_keys = snapshot.metadata().partition_columns();
+    let file_tags = match &optimize_type {
+        OptimizeType::Compact => None,
+        OptimizeType::ZOrder(columns) => Some(zorder_file_tags(columns, target_size.get())?),
+    };
 
     let (operations, metrics, planner_stats) = match optimize_type {
         OptimizeType::Compact => {
@@ -1124,6 +1133,7 @@ async fn create_merge_plan_with_deleted_rows_ratio(
                 snapshot,
                 partitions_keys,
                 filters,
+                target_size,
             )
             .await?
         }
@@ -1159,6 +1169,7 @@ async fn create_merge_plan_with_deleted_rows_ratio(
             writer_properties: writer_properties.apply_table_stats(snapshot.table_configuration()),
             input_parameters,
             upload_budget,
+            file_tags,
         }),
         read_table_version: snapshot.version(),
         read_session: Arc::new(session),
@@ -1406,6 +1417,56 @@ async fn build_compaction_plan(
     ))
 }
 
+/// Add-file tag holding the JSON list of columns a z-order run clustered by.
+const ZORDER_BY_TAG: &str = "ZCUBE_ZORDER_BY";
+/// Add-file tag holding the curve used to cluster the file.
+const ZORDER_CURVE_TAG: &str = "ZCUBE_ZORDER_CURVE";
+/// Add-file tag holding the target file size of the z-order run, in bytes.
+const OPTIMIZE_TARGET_SIZE_TAG: &str = "OPTIMIZE_TARGET_SIZE";
+/// Curve name written for files clustered by this z-order implementation.
+const ZORDER_CURVE_NAME: &str = "zorder";
+
+fn zorder_file_tags(
+    columns: &[String],
+    target_size: u64,
+) -> Result<HashMap<String, Option<String>>, DeltaTableError> {
+    let zorder_by = serde_json::to_string(columns).map_err(|err| {
+        DeltaTableError::Generic(format!("failed to encode z-order columns: {err}"))
+    })?;
+    Ok(HashMap::from([
+        (ZORDER_BY_TAG.to_string(), Some(zorder_by)),
+        (
+            ZORDER_CURVE_TAG.to_string(),
+            Some(ZORDER_CURVE_NAME.to_string()),
+        ),
+        (
+            OPTIMIZE_TARGET_SIZE_TAG.to_string(),
+            Some(target_size.to_string()),
+        ),
+    ]))
+}
+
+/// A file is already z-ordered when its tags name this curve, these columns, and this target size.
+fn add_already_zordered(add: &Add, columns: &[String], target_size: u64) -> bool {
+    let Some(tags) = add.tags.as_ref() else {
+        return false;
+    };
+    match tags.get(ZORDER_CURVE_TAG) {
+        Some(Some(curve)) if curve == ZORDER_CURVE_NAME => {}
+        _ => return false,
+    }
+    match tags.get(OPTIMIZE_TARGET_SIZE_TAG) {
+        Some(Some(size)) if size.parse::<u64>().ok() == Some(target_size) => {}
+        _ => return false,
+    }
+    let Some(Some(zorder_by)) = tags.get(ZORDER_BY_TAG) else {
+        return false;
+    };
+    serde_json::from_str::<Vec<String>>(zorder_by)
+        .ok()
+        .is_some_and(|parsed| parsed == columns)
+}
+
 /// Validates that a z-order column path exists in the schema, supporting nested
 /// struct fields via dot notation (e.g., "meta.field_a").
 fn validate_zorder_column(schema: &StructType, column: &str) -> Result<(), DeltaTableError> {
@@ -1437,6 +1498,7 @@ async fn build_zorder_plan(
     snapshot: &EagerSnapshot,
     partition_keys: &[String],
     filters: &[FilterLiteral<'_>],
+    target_size: NonZeroU64,
 ) -> Result<(OptimizeOperations, Metrics, PlannerStats), DeltaTableError> {
     if zorder_columns.is_empty() {
         return Err(DeltaTableError::Generic(
@@ -1456,7 +1518,9 @@ async fn build_zorder_plan(
         validate_zorder_column(snapshot.schema().as_ref(), col)?;
     }
 
-    // For now, just be naive and optimize all files in each selected partition.
+    // Skip a partition when every file was already z-ordered on these columns
+    // at this target size. A new file, a different column list, or a different
+    // target size rewrites the whole partition.
     let mut metrics = Metrics::default();
 
     let mut partition_files: HashMap<String, (IndexMap<String, Scalar>, MergeBin)> = HashMap::new();
@@ -1486,6 +1550,18 @@ async fn build_zorder_plan(
             "built zorder partition plan"
         );
     }
+    let target_size = target_size.get();
+    partition_files.retain(|_, (_, bin)| {
+        let already_zordered = bin
+            .iter()
+            .all(|add| add_already_zordered(add, &zorder_columns, target_size));
+        if already_zordered {
+            metrics.total_files_skipped += bin.len();
+            false
+        } else {
+            true
+        }
+    });
     metrics.partitions_optimized = partition_files.len() as u64;
 
     let max_bin_span_files = partition_files
@@ -1499,6 +1575,64 @@ async fn build_zorder_plan(
         metrics,
         PlannerStats::z_order(max_bin_span_files),
     ))
+}
+
+#[cfg(test)]
+mod zorder_tag_tests {
+    use super::*;
+
+    fn tagged(columns: &str, curve: &str, size: &str) -> Add {
+        Add {
+            path: "part.parquet".to_string(),
+            partition_values: HashMap::new(),
+            size: 1,
+            modification_time: 0,
+            data_change: false,
+            stats: None,
+            tags: Some(HashMap::from([
+                (ZORDER_BY_TAG.to_string(), Some(columns.to_string())),
+                (ZORDER_CURVE_TAG.to_string(), Some(curve.to_string())),
+                (OPTIMIZE_TARGET_SIZE_TAG.to_string(), Some(size.to_string())),
+            ])),
+            deletion_vector: None,
+            base_row_id: None,
+            default_row_commit_version: None,
+            clustering_provider: None,
+        }
+    }
+
+    #[test]
+    fn zorder_tags_match_only_the_same_columns_curve_and_size() {
+        let columns = vec!["id".to_string(), "value".to_string()];
+        assert!(add_already_zordered(
+            &tagged("[\"id\",\"value\"]", "zorder", "1048576"),
+            &columns,
+            1_048_576
+        ));
+        assert!(add_already_zordered(
+            &tagged("[\"id\", \"value\"]", "zorder", "1048576"),
+            &columns,
+            1_048_576
+        ));
+        assert!(!add_already_zordered(
+            &tagged("[\"value\",\"id\"]", "zorder", "1048576"),
+            &columns,
+            1_048_576
+        ));
+        assert!(!add_already_zordered(
+            &tagged("[\"id\",\"value\"]", "kdtree", "1048576"),
+            &columns,
+            1_048_576
+        ));
+        assert!(!add_already_zordered(
+            &tagged("[\"id\",\"value\"]", "zorder", "1"),
+            &columns,
+            1_048_576
+        ));
+        let mut untagged = tagged("[\"id\",\"value\"]", "zorder", "1048576");
+        untagged.tags = None;
+        assert!(!add_already_zordered(&untagged, &columns, 1_048_576));
+    }
 }
 
 #[cfg(test)]
