@@ -160,8 +160,7 @@ impl CdfLoadBuilder {
     async fn calculate_earliest_version(&self, snapshot: &EagerSnapshot) -> DeltaResult<Version> {
         let ts = self.starting_timestamp.unwrap_or(DateTime::UNIX_EPOCH);
         for v in 0..snapshot.version() {
-            if let Ok(Some(bytes)) = self.log_store.read_commit_entry(v).await
-                && let Ok(actions) = get_actions(v, &bytes)
+            if let Ok(actions) = self.read_commit_actions(v).await
                 && actions
                     .iter()
                     .any(|action| Self::timestamp_in_range(action, ts))
@@ -170,6 +169,15 @@ impl CdfLoadBuilder {
             }
         }
         Ok(0)
+    }
+
+    async fn read_commit_actions(&self, version: Version) -> DeltaResult<Vec<Action>> {
+        let bytes = self
+            .log_store
+            .read_commit_entry(version)
+            .await?
+            .ok_or(DeltaTableError::InvalidVersion(version))?;
+        get_actions(version, &bytes)
     }
 
     /// Validate that change data feed was enabled at `version`.
@@ -183,17 +191,22 @@ impl CdfLoadBuilder {
     /// enabled.
     async fn check_cdf_enabled_at_version(
         &self,
+        snapshot: &EagerSnapshot,
         version: Version,
         end: Version,
     ) -> DeltaResult<()> {
-        let snapshot = crate::kernel::Snapshot::try_new(self.log_store.as_ref(), Some(version))
-            .await
-            .map_err(|e| {
-                DeltaTableError::generic(format!(
-                    "Failed to resolve snapshot at version {version}: {e}"
-                ))
-            })?;
-        match snapshot.table_properties().enable_change_data_feed {
+        let start_snapshot = if version == snapshot.version() {
+            snapshot.snapshot()
+        } else {
+            &crate::kernel::Snapshot::try_new(self.log_store.as_ref(), Some(version))
+                .await
+                .map_err(|e| {
+                    DeltaTableError::generic(format!(
+                        "Failed to resolve snapshot at version {version}: {e}"
+                    ))
+                })?
+        };
+        match start_snapshot.table_properties().enable_change_data_feed {
             Some(true) => Ok(()),
             Some(false) => Err(DeltaTableError::ChangeDataNotRecorded {
                 version,
@@ -268,14 +281,7 @@ impl CdfLoadBuilder {
             .unwrap_or(DateTime::from(SystemTime::now()));
 
         // Check that starting_timestamp is within boundaries of the latest version
-        let latest_snapshot_bytes = self
-            .log_store
-            .read_commit_entry(latest_version)
-            .await?
-            .ok_or(DeltaTableError::InvalidVersion(latest_version))?;
-
-        let latest_version_actions: Vec<Action> =
-            get_actions(latest_version, &latest_snapshot_bytes)?;
+        let mut latest_version_actions = self.read_commit_actions(latest_version).await?;
         let latest_version_commit = latest_version_actions
             .iter()
             .find(|a| matches!(a, Action::CommitInfo(_)));
@@ -304,16 +310,15 @@ impl CdfLoadBuilder {
         // starting version. The per-commit metaData check below only fires when
         // the starting commit itself carries a metaData action, which is not
         // guaranteed (e.g. plain writes after the table was created).
-        self.check_cdf_enabled_at_version(start, end).await?;
+        self.check_cdf_enabled_at_version(snapshot, start, end)
+            .await?;
 
         for version in start..=end {
-            let snapshot_bytes = self
-                .log_store
-                .read_commit_entry(version)
-                .await?
-                .ok_or(DeltaTableError::InvalidVersion(version));
-
-            let version_actions: Vec<Action> = get_actions(version, &snapshot_bytes?)?;
+            let version_actions = if version == latest_version {
+                std::mem::take(&mut latest_version_actions)
+            } else {
+                self.read_commit_actions(version).await?
+            };
 
             let mut ts = 0;
             let mut cdc_actions = Vec::new();
@@ -1434,6 +1439,39 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn planning_latest_cdf_version_reads_one_commit() -> TestResult {
+        use crate::test_utils::object_store::{
+            RecordedObjectStoreOperation::Get, RecordedPathKind::Commit,
+            drain_recorded_object_store_operations, recording_log_store,
+        };
+        use crate::test_utils::open_fs_path;
+
+        let fixture = open_fs_path("../test/tests/data/cdf-table-non-partitioned");
+        let (log_store, mut operations) = recording_log_store(fixture.log_store());
+        let mut table = DeltaTable::new(log_store);
+        table.load().await?;
+        let latest = table.snapshot()?.version();
+        drain_recorded_object_store_operations(&mut operations).await;
+
+        let ctx = SessionContext::new();
+        let plan = table
+            .scan_cdf()
+            .with_starting_version(latest)
+            .build(&ctx.state(), None)
+            .await?;
+
+        let operations = drain_recorded_object_store_operations(&mut operations).await;
+        let commit_reads = operations
+            .into_iter()
+            .filter(|op| *op == Get(Commit))
+            .count();
+        assert_eq!(commit_reads, 1);
+        let batches = collect(plan, ctx.task_ctx()).await?;
+        assert_eq!(batches.iter().map(RecordBatch::num_rows).sum::<usize>(), 2);
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn test_load_local_non_partitioned() -> TestResult {
         let ctx = SessionContext::new();
         let table_path = Path::new("../test/tests/data/cdf-table-non-partitioned");
@@ -1606,6 +1644,36 @@ pub(crate) mod tests {
             DeltaTableError::ChangeDataNotEnabled { .. }
         ));
 
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn cdf_rejects_reads_starting_before_it_was_enabled() -> TestResult {
+        use crate::writer::test_utils::{get_delta_schema, get_record_batch};
+
+        let table = DeltaTable::new_in_memory()
+            .create()
+            .with_columns(get_delta_schema().fields().cloned())
+            .await?
+            .write([get_record_batch(None, false)])
+            .await?
+            .set_tbl_properties()
+            .with_properties(HashMap::from([(
+                TableProperty::EnableChangeDataFeed.as_ref().to_string(),
+                "true".to_string(),
+            )]))
+            .await?;
+
+        let result = table
+            .scan_cdf()
+            .with_starting_version(1)
+            .build(&SessionContext::new().state(), None)
+            .await;
+
+        assert!(matches!(
+            result,
+            Err(DeltaTableError::ChangeDataNotEnabled { version: 1 })
+        ));
         Ok(())
     }
 
