@@ -342,3 +342,38 @@ pub(crate) fn get_target_file_size(
             .unwrap_or(crate::table::config::DEFAULT_TARGET_FILE_SIZE),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_get_num_idx_cols_and_stats_columns_parsing() {
+        let cfg = |val: Option<&str>| {
+            HashMap::from([(
+                "delta.dataSkippingNumIndexedCols".to_string(),
+                val.map(str::to_string),
+            )])
+        };
+
+        assert_eq!(
+            get_num_idx_cols_and_stats_columns(None, cfg(Some("-1"))).0,
+            DataSkippingNumIndexedCols::AllColumns
+        );
+        assert_eq!(
+            get_num_idx_cols_and_stats_columns(None, cfg(Some("40"))).0,
+            DataSkippingNumIndexedCols::NumColumns(40)
+        );
+        assert_eq!(
+            get_num_idx_cols_and_stats_columns(None, HashMap::new()).0,
+            DataSkippingNumIndexedCols::NumColumns(DEFAULT_NUM_INDEX_COLS)
+        );
+        for malformed in [Some("-2"), Some("invalid"), None] {
+            assert_eq!(
+                get_num_idx_cols_and_stats_columns(None, cfg(malformed)).0,
+                DataSkippingNumIndexedCols::NumColumns(DEFAULT_NUM_INDEX_COLS),
+                "unexpected result for malformed/empty value {malformed:?}"
+            );
+        }
+    }
+}
