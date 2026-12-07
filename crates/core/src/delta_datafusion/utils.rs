@@ -57,7 +57,7 @@ impl Expression {
         let expr = simplifier.simplify(expr)?;
         // Simplification folds constant expressions such as `CAST('...' AS TIMESTAMP)` into
         // literals, so the literals that need coercing only show up after it has run.
-        coerce_predicate_literals(expr, schema.as_ref())
+        coerce_predicate_literals_with(expr, schema.as_ref(), lossy)
     }
 }
 
