@@ -918,6 +918,7 @@ impl RawDeltaTable {
         writer_properties=None,
         commit_properties=None,
         post_commithook_properties=None,
+        max_input_bytes_per_bin=None,
     ))]
     pub fn z_order_optimize(
         &self,
@@ -932,6 +933,7 @@ impl RawDeltaTable {
         writer_properties: Option<PyWriterProperties>,
         commit_properties: Option<PyCommitProperties>,
         post_commithook_properties: Option<PyPostCommitHookProperties>,
+        max_input_bytes_per_bin: Option<u64>,
     ) -> PyResult<String> {
         let (table, metrics) = py.detach(|| {
             let table = self._table.lock().map_err(to_rt_err)?.clone();
@@ -944,6 +946,13 @@ impl RawDeltaTable {
                         .unwrap_or(1)
                 }))
                 .with_type(OptimizeType::ZOrder(z_order_columns));
+
+            if let Some(limit) = max_input_bytes_per_bin {
+                let limit = NonZeroU64::new(limit).ok_or_else(|| {
+                    PyValueError::new_err("max_input_bytes_per_bin must be greater than 0")
+                })?;
+                cmd = cmd.with_z_order_max_input_bytes_per_bin(limit);
+            }
 
             if max_spill_size.is_some() || max_temp_directory_size.is_some() {
                 let session =

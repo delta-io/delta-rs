@@ -302,6 +302,8 @@ pub struct OptimizeBuilder<'a> {
     min_commit_interval: Option<Duration>,
     /// Compaction rewrites a file when more than this share of its rows is deleted
     max_deleted_rows_ratio: f64,
+    /// Upper bound on the input bytes Z-ordered together in one bin
+    z_order_max_input_bytes_per_bin: Option<NonZeroU64>,
 }
 
 impl<'a> OptimizeBuilder<'a> {
@@ -322,6 +324,7 @@ impl<'a> OptimizeBuilder<'a> {
             session: None,
             session_fallback_policy: SessionFallbackPolicy::default(),
             max_deleted_rows_ratio: DEFAULT_MAX_DELETED_ROWS_RATIO,
+            z_order_max_input_bytes_per_bin: None,
         }
     }
 
@@ -397,6 +400,15 @@ impl<'a> OptimizeBuilder<'a> {
     /// Defaults to `0.05`, the same as Spark. Must be between `0.0` and `1.0`; `1.0` turns this off.
     pub fn with_max_deleted_rows_ratio(mut self, ratio: f64) -> Self {
         self.max_deleted_rows_ratio = ratio;
+        self
+    }
+
+    /// Z-order each partition in bins of at most `limit` input bytes instead of sorting the
+    /// whole partition at once. Files are grouped whole using the sizes in the Delta log, and
+    /// each bin is sorted on its own, so bins can cover overlapping key ranges. Planning fails
+    /// if a single file is larger than `limit`. Compaction ignores this setting.
+    pub fn with_z_order_max_input_bytes_per_bin(mut self, limit: NonZeroU64) -> Self {
+        self.z_order_max_input_bytes_per_bin = Some(limit);
         self
     }
 
@@ -479,6 +491,7 @@ impl<'a> std::future::IntoFuture for OptimizeBuilder<'a> {
                 this.filters,
                 this.target_size.to_owned(),
                 this.max_deleted_rows_ratio,
+                this.z_order_max_input_bytes_per_bin,
                 writer_properties,
                 session,
             )
@@ -572,10 +585,10 @@ enum OptimizeOperations {
     /// Bins keep partition file order, stop at ordinal gaps, and stop at
     /// skipped large files. Bins of size 1 are dropped.
     Compact(HashMap<String, (IndexMap<String, Scalar>, Vec<MergeBin>)>),
-    /// Plan to Z-order each partition
+    /// Plan to Z-order each partition, as one bin unless an input size limit splits it
     ZOrder(
         Vec<String>,
-        HashMap<String, (IndexMap<String, Scalar>, MergeBin)>,
+        HashMap<String, (IndexMap<String, Scalar>, Vec<MergeBin>)>,
     ),
     // TODO: Sort
 }
@@ -875,7 +888,7 @@ impl MergePlan {
                 .collect(),
             OptimizeOperations::ZOrder(_, bins) => bins
                 .values()
-                .flat_map(|(_, bin)| bin.iter())
+                .flat_map(|(_, bins)| bins.iter().flat_map(MergeBin::iter))
                 .cloned()
                 .collect(),
         };
@@ -953,7 +966,10 @@ impl MergePlan {
                 // to either compute the new value or obtain the old one then write these batches
                 let log_store = log_store.clone();
                 futures::stream::iter(bins)
-                    .map(move |(_, (partition, files))| {
+                    .flat_map(|(_, (partition, bins))| {
+                        futures::stream::iter(bins).map(move |bin| (partition.clone(), bin))
+                    })
+                    .map(move |(partition, files)| {
                         let batch_stream = Self::read_zorder(
                             files.clone(),
                             exec_context.clone(),
@@ -1078,6 +1094,7 @@ pub async fn create_merge_plan(
         filters,
         target_size,
         DEFAULT_MAX_DELETED_ROWS_RATIO,
+        None,
         writer_properties,
         session,
     )
@@ -1093,6 +1110,7 @@ async fn create_merge_plan_with_deleted_rows_ratio(
     filters: &[FilterLiteral<'_>],
     target_size: Option<NonZeroU64>,
     max_deleted_rows_ratio: f64,
+    z_order_max_input_bytes_per_bin: Option<NonZeroU64>,
     writer_properties: DeltaWriterProperties,
     session: SessionState,
 ) -> Result<MergePlan, DeltaTableError> {
@@ -1124,6 +1142,7 @@ async fn create_merge_plan_with_deleted_rows_ratio(
                 snapshot,
                 partitions_keys,
                 filters,
+                z_order_max_input_bytes_per_bin,
             )
             .await?
         }
@@ -1437,6 +1456,7 @@ async fn build_zorder_plan(
     snapshot: &EagerSnapshot,
     partition_keys: &[String],
     filters: &[FilterLiteral<'_>],
+    max_input_bytes_per_bin: Option<NonZeroU64>,
 ) -> Result<(OptimizeOperations, Metrics, PlannerStats), DeltaTableError> {
     if zorder_columns.is_empty() {
         return Err(DeltaTableError::Generic(
@@ -1456,7 +1476,7 @@ async fn build_zorder_plan(
         validate_zorder_column(snapshot.schema().as_ref(), col)?;
     }
 
-    // For now, just be naive and optimize all files in each selected partition.
+    // Optimize all files in each selected partition, split into bins if an input limit is set.
     let mut metrics = Metrics::default();
 
     let mut partition_files: HashMap<String, (IndexMap<String, Scalar>, MergeBin)> = HashMap::new();
@@ -1488,17 +1508,53 @@ async fn build_zorder_plan(
     }
     metrics.partitions_optimized = partition_files.len() as u64;
 
-    let max_bin_span_files = partition_files
+    let mut operations = HashMap::with_capacity(partition_files.len());
+    for (part, (partition, files)) in partition_files {
+        let bins = plan_zorder_bins(files, max_input_bytes_per_bin)?;
+        operations.insert(part, (partition, bins));
+    }
+
+    let max_bin_span_files = operations
         .values()
-        .map(|(_, bin)| bin.len())
+        .flat_map(|(_, bins)| bins.iter().map(MergeBin::len))
         .max()
         .unwrap_or(0);
-    let operation = OptimizeOperations::ZOrder(zorder_columns, partition_files);
+    let operation = OptimizeOperations::ZOrder(zorder_columns, operations);
     Ok((
         operation,
         metrics,
         PlannerStats::z_order(max_bin_span_files),
     ))
+}
+
+/// Splits one partition's files into Z-order bins, keeping file order and starting a new bin
+/// before the next file would push the current one past `max_input_bytes`.
+fn plan_zorder_bins(
+    files: MergeBin,
+    max_input_bytes: Option<NonZeroU64>,
+) -> Result<Vec<MergeBin>, DeltaTableError> {
+    let Some(limit) = max_input_bytes.map(NonZeroU64::get) else {
+        return Ok(vec![files]);
+    };
+    let mut bins = Vec::new();
+    let mut current = MergeBin::new();
+    for add in files {
+        let size = add.size.max(0) as u64;
+        if size > limit {
+            return Err(DeltaTableError::Generic(format!(
+                "Z-order input file {} is {size} bytes, larger than the limit of {limit} bytes per bin",
+                add.path
+            )));
+        }
+        if !current.is_empty() && current.total_file_size().saturating_add(size) > limit {
+            bins.push(std::mem::replace(&mut current, MergeBin::new()));
+        }
+        current.add(add);
+    }
+    if !current.is_empty() {
+        bins.push(current);
+    }
+    Ok(bins)
 }
 
 #[cfg(test)]
@@ -1598,6 +1654,37 @@ mod compact_planner_tests {
         assert_eq!(stats.planner_strategy, PlannerStrategy::PreserveLocality);
         assert!(stats.preserved_stable_order);
         assert_eq!(stats.max_bin_span_files, 3);
+    }
+
+    fn zorder_input(sizes: &[u64]) -> MergeBin {
+        let mut bin = MergeBin::new();
+        for (ordinal, size) in sizes.iter().enumerate() {
+            bin.add(candidate(ordinal, *size).add);
+        }
+        bin
+    }
+
+    #[test]
+    fn test_zorder_bins_without_limit_keep_whole_partition() {
+        let bins = plan_zorder_bins(zorder_input(&[6, 3, 6, 3]), None).unwrap();
+
+        let planned_ordinals = bins.iter().map(ordinals).collect::<Vec<_>>();
+        assert_eq!(planned_ordinals, vec![vec![0, 1, 2, 3]]);
+    }
+
+    #[test]
+    fn test_zorder_bins_split_at_input_limit() {
+        let bins = plan_zorder_bins(zorder_input(&[6, 3, 6, 4, 10]), NonZeroU64::new(10)).unwrap();
+
+        let planned_ordinals = bins.iter().map(ordinals).collect::<Vec<_>>();
+        assert_eq!(planned_ordinals, vec![vec![0, 1], vec![2, 3], vec![4]]);
+    }
+
+    #[test]
+    fn test_zorder_bins_reject_file_larger_than_limit() {
+        let err = plan_zorder_bins(zorder_input(&[3, 11]), NonZeroU64::new(10)).unwrap_err();
+
+        assert!(err.to_string().contains("part-1.parquet is 11 bytes"));
     }
 
     #[test]

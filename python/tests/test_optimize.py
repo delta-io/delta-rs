@@ -284,6 +284,36 @@ def test_zorder_rejects_target_size_larger_than_i64_max(
         dt.optimize.z_order(["sold"], target_size=2**63)
 
 
+def test_zorder_max_input_bytes_per_bin(
+    tmp_path: pathlib.Path,
+    sample_table: Table,
+):
+    write_deltalake(tmp_path, sample_table, mode="append")
+    write_deltalake(tmp_path, sample_table, mode="append")
+    write_deltalake(tmp_path, sample_table, mode="append")
+
+    dt = DeltaTable(tmp_path)
+    file_size = max(dt.get_add_actions(flatten=True)["size_bytes"].to_pylist())
+    metrics = dt.optimize.z_order(["sold"], max_input_bytes_per_bin=file_size)
+
+    assert metrics["numFilesAdded"] == 3
+    assert metrics["numFilesRemoved"] == 3
+    assert metrics["maxBinSpanFiles"] == 1
+
+
+def test_zorder_rejects_zero_max_input_bytes_per_bin(
+    tmp_path: pathlib.Path,
+    sample_table: Table,
+):
+    write_deltalake(tmp_path, sample_table, mode="append")
+    dt = DeltaTable(tmp_path)
+
+    with pytest.raises(
+        ValueError, match="max_input_bytes_per_bin must be greater than 0"
+    ):
+        dt.optimize.z_order(["sold"], max_input_bytes_per_bin=0)
+
+
 def test_compact_preserves_tail_locality_after_small_recent_appends(
     tmp_path: pathlib.Path,
 ):

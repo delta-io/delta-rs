@@ -2258,6 +2258,78 @@ async fn test_zorder_respects_target_size() -> Result<(), Box<dyn Error>> {
 }
 
 #[tokio::test]
+async fn test_zorder_max_input_bytes_per_bin() -> Result<(), Box<dyn Error>> {
+    let context = setup_test(true).await?;
+    let mut dt = context.table;
+    let mut writer = RecordBatchWriter::for_table(&dt)?;
+
+    write(
+        &mut writer,
+        &mut dt,
+        tuples_to_batch(vec![(1, 4), (1, 2), (1, 1)], "2022-05-22")?,
+    )
+    .await?;
+    write(
+        &mut writer,
+        &mut dt,
+        tuples_to_batch(vec![(2, 4), (2, 2), (2, 1)], "2022-05-22")?,
+    )
+    .await?;
+    let version = dt.version();
+
+    // Each file fits under the limit on its own, but the two together do not
+    let largest_file = dt
+        .get_active_add_actions_by_partitions(&[])
+        .map_ok(|file| file.size() as u64)
+        .try_collect::<Vec<_>>()
+        .await?
+        .into_iter()
+        .max()
+        .ok_or("no files")?;
+
+    let (dt, metrics) = dt
+        .optimize()
+        .with_type(OptimizeType::ZOrder(vec!["x".to_string(), "y".to_string()]))
+        .with_z_order_max_input_bytes_per_bin(NonZeroU64::new(largest_file).ok_or("empty file")?)
+        .await?;
+
+    assert_eq!(metrics.num_files_added, 2);
+    assert_eq!(metrics.num_files_removed, 2);
+    assert_eq!(metrics.partitions_optimized, 1);
+    assert_eq!(metrics.max_bin_span_files, 1);
+    assert_eq!(dt.version(), version.map(|v| v + 1));
+
+    let mut files = Vec::new();
+    for path in dt.get_files_by_partitions(&[]).await? {
+        let batch = read_parquet_file(&path, dt.object_store()).await?;
+        let x = batch
+            .column(0)
+            .as_any()
+            .downcast_ref::<Int32Array>()
+            .ok_or("x")?;
+        let y = batch
+            .column(1)
+            .as_any()
+            .downcast_ref::<Int32Array>()
+            .ok_or("y")?;
+        files.push(
+            x.values()
+                .iter()
+                .copied()
+                .zip(y.values().iter().copied())
+                .collect::<Vec<_>>(),
+        );
+    }
+    files.sort();
+    assert_eq!(
+        files,
+        vec![vec![(1, 1), (1, 2), (1, 4)], vec![(2, 1), (2, 2), (2, 4)]]
+    );
+
+    Ok(())
+}
+
+#[tokio::test]
 async fn test_zorder_nested_columns() -> Result<(), Box<dyn Error>> {
     let schema = Arc::new(ArrowSchema::new(vec![
         Field::new(
