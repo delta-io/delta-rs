@@ -19,6 +19,7 @@ dat:
 dat/v$(DAT_VERSION): dat  ## Download the DAT workloads into ./dat
 	curl -L --silent --fail --output dat/dat-workloads-v$(DAT_VERSION).tar.gz \
 		https://github.com/delta-incubator/dat/releases/download/v$(DAT_VERSION)-preview/v$(DAT_VERSION)_dat_workloads.tar.gz
+	rm -rf $@.tmp $@
 	mkdir -p $@.tmp
 	tar --no-same-permissions -xzf dat/dat-workloads-v$(DAT_VERSION).tar.gz -C $@.tmp
 	mv $@.tmp $@

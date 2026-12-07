@@ -283,8 +283,6 @@ struct WriteSinkConfig {
     /// How the files are encoded, with the table's stats config filled in.
     props: DeltaWriterProperties,
     column_mapping: Option<ColumnMappingState>,
-    /// Directory under the table root the data files go below.
-    path_prefix: Option<Path>,
 }
 
 impl WriteSinkConfig {
@@ -298,13 +296,7 @@ impl WriteSinkConfig {
             object_store,
             props: props.apply_table_stats(table_config),
             column_mapping: ColumnMappingState::from_table_config(table_config),
-            path_prefix: None,
         }
-    }
-
-    fn with_path_prefix(mut self, prefix: &str) -> Self {
-        self.path_prefix = Some(Path::from(prefix));
-        self
     }
 }
 
@@ -381,47 +373,6 @@ fn apply_column_mapping_to_plan(
 pub(crate) struct WriteStreamMetrics {
     pub rows_written: u64,
     pub write_time_ms: u64,
-}
-
-pub(crate) async fn write_execution_plan_cdc(
-    table_config: &TableConfiguration,
-    session: &dyn Session,
-    plan: Arc<dyn ExecutionPlan>,
-    object_store: ObjectStoreRef,
-    props: DeltaWriterProperties,
-) -> DeltaResult<Vec<Action>> {
-    let plan = validated_plan(table_config, session, plan, None, false, None)?;
-    let sink_config =
-        WriteSinkConfig::new(table_config, object_store, props).with_path_prefix(CHANGE_DATA_DIR);
-    let (actions, _) = write_data_plan(session, plan, sink_config).await?;
-    Ok(actions
-        .into_iter()
-        .map(|action| match action {
-            Action::Add(add) => add_cdc_file(add),
-            _ => panic!("Expected Add action"),
-        })
-        .collect())
-}
-
-pub(crate) async fn write_execution_plan(
-    table_config: &TableConfiguration,
-    session: &dyn Session,
-    plan: Arc<dyn ExecutionPlan>,
-    object_store: ObjectStoreRef,
-    props: DeltaWriterProperties,
-) -> DeltaResult<Vec<Action>> {
-    let (actions, _) = write_execution_plan_v2(
-        table_config,
-        session,
-        plan,
-        object_store,
-        props,
-        None,
-        false,
-        None,
-    )
-    .await?;
-    Ok(actions)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -755,13 +706,11 @@ async fn write_data_plan(
         object_store,
         props,
         column_mapping,
-        path_prefix,
     } = sink_config;
     let (plan, partition_columns, random_prefix_length) =
         apply_column_mapping_to_plan(plan, partition_columns, &column_mapping)?;
     let config = WriterConfig::new(plan.schema().clone(), partition_columns.clone(), props)
-        .with_random_prefix_length(random_prefix_length)
-        .with_path_prefix(path_prefix);
+        .with_random_prefix_length(random_prefix_length);
 
     // For unpartitioned writes, centralize writer behavior through write_streams.
     if partition_columns.is_empty() {
@@ -910,13 +859,7 @@ async fn write_cdc_plan(
         object_store,
         props,
         column_mapping,
-        path_prefix,
     } = sink_config;
-    if path_prefix.is_some() {
-        return Err(DeltaTableError::generic(
-            "a change data write does not take a path prefix: its files go below `_change_data`",
-        ));
-    }
     let (plan, partition_columns, random_prefix_length) =
         apply_column_mapping_to_plan(plan, partition_columns, &column_mapping)?;
     // Change data goes below `_change_data` in the same store, so paths come back table-relative.
