@@ -203,11 +203,7 @@ impl RecordBatchWriter {
     ) -> Self {
         let num_indexed_cols = configuration
             .get("delta.dataSkippingNumIndexedCols")
-            .and_then(|v| {
-                v.parse::<u64>()
-                    .ok()
-                    .map(DataSkippingNumIndexedCols::NumColumns)
-            })
+            .and_then(|v| DataSkippingNumIndexedCols::try_from(v.as_str()).ok())
             .unwrap_or(DataSkippingNumIndexedCols::NumColumns(
                 DEFAULT_NUM_INDEX_COLS,
             ));

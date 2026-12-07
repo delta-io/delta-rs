@@ -303,9 +303,8 @@ pub fn get_num_idx_cols_and_stats_columns(
             configuration
                 .get("delta.dataSkippingNumIndexedCols")
                 .and_then(|v| {
-                    v.as_ref()
-                        .and_then(|vv| vv.parse::<u64>().ok())
-                        .map(DataSkippingNumIndexedCols::NumColumns)
+                    v.as_deref()
+                        .and_then(|vv| DataSkippingNumIndexedCols::try_from(vv).ok())
                 })
                 .unwrap_or(DataSkippingNumIndexedCols::NumColumns(
                     DEFAULT_NUM_INDEX_COLS,
