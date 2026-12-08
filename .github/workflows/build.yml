@@ -75,6 +75,31 @@ jobs:
       - name: Spot-check build for native-tls features
         run: cargo build --profile=ci --package deltalake --no-default-features --features azure,datafusion,s3-native-tls,gcs,glue
 
+  semver-check:
+    name: SemVer Compliance
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    steps:
+      # v6.0.2
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          # The baseline is a git revision, so the full history must be present
+          fetch-depth: 0
+      - uses: ./.github/actions/setup-builder
+      - name: Semver check (deltalake-core) vs unpublished 2.0.0
+        uses: obi1kenobi/cargo-semver-checks-action@v2
+        with:
+          # Use the stable toolchain installed by setup-builder; the action ignores rust-toolchain.toml
+          rust-toolchain: manual
+          package: deltalake-core
+          # Baseline is the upstream/main commit the 2.0.0 API was stabilized at, until 2.0.0 is published to crates.io.
+          # After release, remove baseline-rev so the crates.io 2.0.0 is used instead.
+          baseline-rev: a093a07b352793f58e989b6a14a3f9d50902a502
+          # Namespace the rustdoc cache by branch so a baseline cached from a
+          # different branch (e.g. one that introduced then reverted a breaking
+          # change) can never produce a false-pass on this branch.
+          prefix-key: ${{ github.head_ref }}
+
   test:
     name: Unit Tests
     needs: test-matrix

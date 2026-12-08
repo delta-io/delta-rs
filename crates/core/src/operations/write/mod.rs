@@ -1483,6 +1483,56 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_write_enforces_spark_char_varchar_length() {
+        let schema: StructType = serde_json::from_value(json!({
+            "type": "struct",
+            "fields": [
+                {"name": "name", "type": "string", "nullable": true,
+                 "metadata": {"__CHAR_VARCHAR_TYPE_STRING": "varchar(5)"}},
+            ]
+        }))
+        .unwrap();
+        let table = DeltaTable::new_in_memory()
+            .create()
+            .with_columns(schema.fields().cloned())
+            .await
+            .unwrap();
+        let arrow_schema = Arc::new(ArrowSchema::new(vec![Field::new(
+            "name",
+            DataType::Utf8,
+            true,
+        )]));
+        let batch = |values: Vec<Option<&str>>| {
+            RecordBatch::try_new(
+                arrow_schema.clone(),
+                vec![Arc::new(StringArray::from(values))],
+            )
+            .unwrap()
+        };
+
+        let table = table
+            .write(vec![batch(vec![
+                Some("hello"),
+                Some("hello"),
+                None,
+                Some("hi     "),
+            ])])
+            .await
+            .unwrap();
+        assert_eq!(table.version(), Some(1));
+
+        let err = table
+            .write(vec![batch(vec![Some("toolong")])])
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("varchar(5) column `name`"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[tokio::test]
     async fn test_merge_schema_preserves_existing_field_metadata() {
         let schema: StructType = serde_json::from_value(json!({
             "type": "struct",
@@ -3942,5 +3992,130 @@ mod tests {
         let batches = get_data(&table).await;
         let total_rows: usize = batches.iter().map(|b| b.num_rows()).sum();
         assert_eq!(total_rows, 2);
+    }
+
+    #[tokio::test]
+    async fn test_generated_column_uses_table_types_for_narrow_source() {
+        use crate::kernel::DataType as KernelDataType;
+
+        let table = DeltaTable::new_in_memory()
+            .create()
+            .with_columns([
+                crate::kernel::StructField::new("a", KernelDataType::LONG, true),
+                crate::kernel::StructField::new("b", KernelDataType::LONG, true),
+                crate::kernel::StructField::new("c", KernelDataType::LONG, true).with_metadata([(
+                    "delta.generationExpression",
+                    MetadataValue::String("a + b".to_string()),
+                )]),
+            ])
+            .await
+            .unwrap();
+
+        let batch = RecordBatch::try_from_iter([
+            (
+                "a",
+                Arc::new(Int32Array::from(vec![2_000_000_000])) as ArrayRef,
+            ),
+            (
+                "b",
+                Arc::new(Int32Array::from(vec![2_000_000_000])) as ArrayRef,
+            ),
+        ])
+        .unwrap();
+        let table = table.write(vec![batch]).await.unwrap();
+
+        assert_batches_eq!(
+            &[
+                "+------------+------------+------------+",
+                "| a          | b          | c          |",
+                "+------------+------------+------------+",
+                "| 2000000000 | 2000000000 | 4000000000 |",
+                "+------------+------------+------------+",
+            ],
+            &get_data(&table).await
+        );
+    }
+
+    #[tokio::test]
+    async fn test_generated_column_evaluated_for_missing_nullable_column() {
+        use crate::kernel::DataType as KernelDataType;
+
+        let table = DeltaTable::new_in_memory()
+            .create()
+            .with_columns([
+                crate::kernel::StructField::new("id", KernelDataType::LONG, true),
+                crate::kernel::StructField::new("a", KernelDataType::LONG, true),
+                crate::kernel::StructField::new("c", KernelDataType::LONG, true).with_metadata([(
+                    "delta.generationExpression",
+                    MetadataValue::String("coalesce(a, 0)".to_string()),
+                )]),
+            ])
+            .await
+            .unwrap();
+
+        let batch =
+            RecordBatch::try_from_iter([("id", Arc::new(Int64Array::from(vec![1])) as ArrayRef)])
+                .unwrap();
+        let table = table
+            .write(vec![batch])
+            .with_schema_mode(SchemaMode::Merge)
+            .await
+            .unwrap();
+
+        assert_batches_eq!(
+            &[
+                "+----+---+---+",
+                "| id | a | c |",
+                "+----+---+---+",
+                "| 1  |   | 0 |",
+                "+----+---+---+",
+            ],
+            &get_data(&table).await
+        );
+    }
+
+    #[tokio::test]
+    async fn test_generated_column_evaluated_after_safe_cast() {
+        use crate::kernel::DataType as KernelDataType;
+
+        let table = DeltaTable::new_in_memory()
+            .create()
+            .with_columns([
+                crate::kernel::StructField::new("a", KernelDataType::INTEGER, true),
+                crate::kernel::StructField::new("c", KernelDataType::INTEGER, true).with_metadata(
+                    [(
+                        "delta.generationExpression",
+                        MetadataValue::String("coalesce(a, 0)".to_string()),
+                    )],
+                ),
+            ])
+            .await
+            .unwrap();
+
+        let batch = RecordBatch::try_from_iter([(
+            "a",
+            Arc::new(Int64Array::from(vec![i64::MAX])) as ArrayRef,
+        )])
+        .unwrap();
+
+        let strict = table.clone().write(vec![batch.clone()]).await;
+        assert!(strict.is_err());
+
+        let table = table
+            .write(vec![batch])
+            .with_cast_safety(true)
+            .await
+            .unwrap();
+
+        assert_batches_eq!(
+            &[
+                "+---+---+",
+                "| a | c |",
+                "+---+---+",
+                "|   | 0 |",
+                "+---+---+",
+            ],
+            &get_data(&table).await
+        );
     }
 }

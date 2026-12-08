@@ -29,4 +29,6 @@ deltalake-core holds the kernel, transaction log, and table operations.
   observable behavior and flag copy-pasted logic that could drift; prefer a
   shared helper.
 - Async tests use `#[tokio::test]`; integration tests live in
-  `crates/core/tests/`.
+  `crates/core/tests/`. Reproduction tests should be the lowest level that
+  shows the bug: prefer a plain `#[test]` unit test in the module over an
+  integration test, and an integration test over Python or PySpark.
