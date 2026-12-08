@@ -45,4 +45,4 @@ By default, all files in a partition are Z Ordered together in one sort. If a pa
         .await?;
     ```
 
-This trades some clustering for the ability to finish. Bins can cover overlapping value ranges, so queries may skip fewer files than after a whole partition Z Order. Up to `max_concurrent_tasks` bins are sorted at the same time, so lower it as well if memory is the constraint. The limit is measured in on-disk file sizes, not memory, and the operation fails if a single file is larger than the limit.
+This trades some clustering for the ability to finish. Bins can cover overlapping value ranges, so queries may skip fewer files than after a whole partition Z Order. Up to `max_concurrent_tasks` bins are sorted at the same time, so lower it as well if memory is the constraint. The limit is measured in on-disk file sizes, not memory, and the operation fails if a single file is larger than the limit. With `min_commit_interval` set, earlier bins of a partition may be committed before a later bin fails, leaving the partition partly Z Ordered until the next run.

@@ -1509,7 +1509,11 @@ async fn build_zorder_plan(
     metrics.partitions_optimized = partition_files.len() as u64;
 
     let mut operations = HashMap::with_capacity(partition_files.len());
-    for (part, (partition, files)) in partition_files {
+    // Sorted so the oversized file error does not depend on HashMap order
+    for (part, (partition, files)) in partition_files
+        .into_iter()
+        .sorted_unstable_by(|(a, _), (b, _)| a.cmp(b))
+    {
         let bins = plan_zorder_bins(files, max_input_bytes_per_bin)?;
         operations.insert(part, (partition, bins));
     }

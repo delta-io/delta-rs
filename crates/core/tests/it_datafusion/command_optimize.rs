@@ -2330,6 +2330,68 @@ async fn test_zorder_max_input_bytes_per_bin() -> Result<(), Box<dyn Error>> {
 }
 
 #[tokio::test]
+async fn test_zorder_max_input_bytes_per_bin_keeps_partitions_apart() -> Result<(), Box<dyn Error>>
+{
+    let context = setup_test(true).await?;
+    let mut dt = context.table;
+    let mut writer = RecordBatchWriter::for_table(&dt)?;
+
+    write(
+        &mut writer,
+        &mut dt,
+        tuples_to_batch(vec![(1, 4), (1, 2), (1, 1)], "2022-05-22")?,
+    )
+    .await?;
+    write(
+        &mut writer,
+        &mut dt,
+        tuples_to_batch(vec![(2, 4), (2, 2), (2, 1)], "2022-05-23")?,
+    )
+    .await?;
+
+    // Both files fit under the limit together, so only the partition boundary keeps them apart
+    let total_size = dt
+        .get_active_add_actions_by_partitions(&[])
+        .map_ok(|file| file.size() as u64)
+        .try_collect::<Vec<_>>()
+        .await?
+        .into_iter()
+        .sum();
+
+    let (dt, metrics) = dt
+        .optimize()
+        .with_type(OptimizeType::ZOrder(vec!["x".to_string(), "y".to_string()]))
+        .with_z_order_max_input_bytes_per_bin(NonZeroU64::new(total_size).ok_or("empty files")?)
+        .await?;
+
+    assert_eq!(metrics.num_files_added, 2);
+    assert_eq!(metrics.partitions_optimized, 2);
+    assert_eq!(metrics.max_bin_span_files, 1);
+
+    let mut files = Vec::new();
+    for path in dt.get_files_by_partitions(&[]).await? {
+        let batch = read_parquet_file(&path, dt.object_store()).await?;
+        let x = batch
+            .column(0)
+            .as_any()
+            .downcast_ref::<Int32Array>()
+            .ok_or("x")?;
+        let partition = path.as_ref().split('/').next().ok_or("partition")?;
+        files.push((partition.to_string(), x.values().to_vec()));
+    }
+    files.sort();
+    assert_eq!(
+        files,
+        vec![
+            ("date=2022-05-22".to_string(), vec![1, 1, 1]),
+            ("date=2022-05-23".to_string(), vec![2, 2, 2]),
+        ]
+    );
+
+    Ok(())
+}
+
+#[tokio::test]
 async fn test_zorder_nested_columns() -> Result<(), Box<dyn Error>> {
     let schema = Arc::new(ArrowSchema::new(vec![
         Field::new(

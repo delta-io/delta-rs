@@ -301,9 +301,11 @@ def test_zorder_max_input_bytes_per_bin(
     assert metrics["maxBinSpanFiles"] == 1
 
 
-def test_zorder_rejects_zero_max_input_bytes_per_bin(
+@pytest.mark.parametrize("limit", [0, -1])
+def test_zorder_rejects_non_positive_max_input_bytes_per_bin(
     tmp_path: pathlib.Path,
     sample_table: Table,
+    limit: int,
 ):
     write_deltalake(tmp_path, sample_table, mode="append")
     dt = DeltaTable(tmp_path)
@@ -311,7 +313,7 @@ def test_zorder_rejects_zero_max_input_bytes_per_bin(
     with pytest.raises(
         ValueError, match="max_input_bytes_per_bin must be greater than 0"
     ):
-        dt.optimize.z_order(["sold"], max_input_bytes_per_bin=0)
+        dt.optimize.z_order(["sold"], max_input_bytes_per_bin=limit)
 
 
 def test_compact_preserves_tail_locality_after_small_recent_appends(
