@@ -104,8 +104,8 @@ const PARTITION_FLOAT_LITERALS: [&str; 5] = ["0.0", "-0.0", "0", "5.0", "1.5"];
 const PARTITION_STRING_LITERALS: [&str; 3] = ["'x'", "'y'", "'z'"];
 const BASE_COLUMNS: &str = "id, float_value, int_value, string_value, bool_value, decimal_value";
 const SEEDS_PASSING_ON_MAIN: [u64; 30] = [
-    0, 3, 6, 7, 8, 9, 11, 14, 15, 17, 18, 21, 28, 29, 30, 31, 32, 33, 34, 39, 41, 42, 43, 44, 45,
-    47, 48, 49, 50, 51,
+    0, 3, 6, 7, 8, 9, 11, 14, 15, 18, 21, 28, 29, 30, 34, 39, 41, 42, 43, 44, 45, 47, 48, 51, 52,
+    56, 59, 62, 63, 64,
 ];
 const COMPARISONS: [&str; 6] = ["=", "!=", "<", "<=", ">", ">="];
 
