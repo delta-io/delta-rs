@@ -793,7 +793,7 @@ mod tests {
                     unit: parquet::basic::TimeUnit::NANOS,
                 })),
                 // Should be truncated to millisecond precision
-                Value::from("2022-01-01 12:34:56.789"),
+                Value::from("2022-01-01T12:34:56.789"),
             ),
             (
                 simple_parquet_stat!(Statistics::Int64, 1641040496789723),
@@ -811,7 +811,7 @@ mod tests {
                     unit: parquet::basic::TimeUnit::MICROS,
                 })),
                 // Should be truncated to millisecond precision
-                Value::from("2022-01-01 12:34:56.789"),
+                Value::from("2022-01-01T12:34:56.789"),
             ),
             (
                 simple_parquet_stat!(Statistics::Int64, 1641040496789),
@@ -827,7 +827,7 @@ mod tests {
                     is_adjusted_to_u_t_c: false, // Maps to TimestampNtz
                     unit: parquet::basic::TimeUnit::MILLIS,
                 })),
-                Value::from("2022-01-01 12:34:56.789"),
+                Value::from("2022-01-01T12:34:56.789"),
             ),
             (
                 simple_parquet_stat!(Statistics::Int64, 1641040496000000000),
@@ -845,7 +845,7 @@ mod tests {
                     unit: parquet::basic::TimeUnit::NANOS,
                 })),
                 // No sub-second component
-                Value::from("2022-01-01 12:34:56"),
+                Value::from("2022-01-01T12:34:56"),
             ),
             (
                 simple_parquet_stat!(Statistics::Int64, 1641040496000000500),
@@ -863,7 +863,7 @@ mod tests {
                     unit: parquet::basic::TimeUnit::NANOS,
                 })),
                 // Sub-second component truncated to zero milliseconds
-                Value::from("2022-01-01 12:34:56.000"),
+                Value::from("2022-01-01T12:34:56.000"),
             ),
             (
                 simple_parquet_stat!(Statistics::Int64, 1234),
