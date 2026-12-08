@@ -460,9 +460,9 @@ impl StatsScalar {
             }
             StatsScalar::TimestampNtz(v) => {
                 let format = if v.nanosecond() == 0 {
-                    "%Y-%m-%d %H:%M:%S"
+                    "%Y-%m-%dT%H:%M:%S"
                 } else {
-                    "%Y-%m-%d %H:%M:%S%.3f"
+                    "%Y-%m-%dT%H:%M:%S%.3f"
                 };
                 serde_json::Value::from(v.format(format).to_string())
             }
