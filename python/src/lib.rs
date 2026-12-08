@@ -2290,6 +2290,7 @@ fn set_writer_properties(
     let data_page_row_count_limit = writer_properties.data_page_row_count_limit;
     let write_batch_size = writer_properties.write_batch_size;
     let max_row_group_size = writer_properties.max_row_group_size;
+    let max_row_group_bytes = writer_properties.max_row_group_bytes;
     let writer_version = writer_properties.writer_version;
     let compression = writer_properties.compression;
     let statistics_truncate_length = writer_properties.statistics_truncate_length;
@@ -2310,6 +2311,9 @@ fn set_writer_properties(
     }
     if let Some(row_group_size) = max_row_group_size {
         properties = properties.set_max_row_group_row_count(Some(row_group_size));
+    }
+    if let Some(row_group_bytes) = max_row_group_bytes {
+        properties = properties.set_max_row_group_bytes(Some(row_group_bytes));
     }
     if let Some(truncate_length) = statistics_truncate_length {
         properties = properties.set_statistics_truncate_length(Some(truncate_length));
@@ -2777,6 +2781,7 @@ pub struct PyWriterProperties {
     data_page_row_count_limit: Option<usize>,
     write_batch_size: Option<usize>,
     max_row_group_size: Option<usize>,
+    max_row_group_bytes: Option<usize>,
     writer_version: Option<String>,
     statistics_truncate_length: Option<usize>,
     compression: Option<String>,
