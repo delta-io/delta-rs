@@ -172,7 +172,7 @@ impl MetadataExt for Metadata {
                     .map(|(k, v)| (k.to_string(), v.to_string()))
                     .collect::<HashMap<String, String>>(),
             },
-            "schemaString": serde_json::to_string(&self.parse_schema().unwrap())?,
+            "schemaString": serde_json::to_string(&self.parse_schema()?)?,
             "partitionColumns": self.partition_columns(),
             "configuration": self.configuration(),
             "createdTime": self.created_time(),
