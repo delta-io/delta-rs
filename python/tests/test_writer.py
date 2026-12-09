@@ -1070,7 +1070,7 @@ def test_writer_stats(existing_table: DeltaTable, sample_data_pyarrow: "pa.Table
         "float64": -0.0,
         "bool": False,
         "timestamp": "2022-01-01T00:00:00Z",
-        "timestamp_ntz": "2022-01-01 00:00:00",
+        "timestamp_ntz": "2022-01-01T00:00:00",
         "struct": {
             "x": 0,
             "y": "0",
@@ -1081,7 +1081,7 @@ def test_writer_stats(existing_table: DeltaTable, sample_data_pyarrow: "pa.Table
     expected_mins["date32"] = "2022-01-01"
     if _nanosecond_timestamps_enabled():
         expected_mins["timestamp_ns"] = "1970-01-01T00:00:00Z"
-        expected_mins["timestamp_ns_ntz"] = "1970-01-01 00:00:00"
+        expected_mins["timestamp_ns_ntz"] = "1970-01-01T00:00:00"
 
     assert stats["minValues"] == expected_mins
 
@@ -1095,7 +1095,7 @@ def test_writer_stats(existing_table: DeltaTable, sample_data_pyarrow: "pa.Table
         "float64": 4.0,
         "bool": True,
         "timestamp": "2022-01-01T04:00:00Z",
-        "timestamp_ntz": "2022-01-01 04:00:00",
+        "timestamp_ntz": "2022-01-01T04:00:00",
         "struct": {"x": 4, "y": "4"},
     }
     # PyArrow added support for decimal and date32 in 8.0.0
@@ -1105,7 +1105,7 @@ def test_writer_stats(existing_table: DeltaTable, sample_data_pyarrow: "pa.Table
         # Nanosecond timestamps are truncated to millisecond precision
         # in the add action statistics.
         expected_maxs["timestamp_ns"] = "1970-01-01T00:00:00.000Z"
-        expected_maxs["timestamp_ns_ntz"] = "1970-01-01 00:00:00.000"
+        expected_maxs["timestamp_ns_ntz"] = "1970-01-01T00:00:00.000"
 
     assert stats["maxValues"] == expected_maxs
 
