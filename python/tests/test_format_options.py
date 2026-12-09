@@ -4,20 +4,24 @@ Format options are a Parquet-format concern per the Delta spec, so they live on
 ``Metadata.format.options`` rather than in the table-level ``configuration`` map.
 """
 
-import pyarrow as pa
 import pytest
+from arro3.core import Array, DataType, Field, Table
 
 from deltalake import DeltaTable, write_deltalake
 from deltalake.query import QueryBuilder
 
 
 @pytest.fixture(scope="module")
-def sample_table() -> pa.Table:
-    return pa.table(
+def sample_table() -> Table:
+    return Table(
         {
-            "id": pa.array(list(range(1000)), type=pa.int32()),
-            "payload": pa.array(
-                [f"row-{i:06d}" for i in range(1000)], type=pa.large_utf8()
+            "id": Array(
+                list(range(1000)),
+                Field("id", type=DataType.int32(), nullable=True),
+            ),
+            "payload": Array(
+                [f"row-{i:06d}" for i in range(1000)],
+                Field("payload", type=DataType.large_utf8(), nullable=True),
             ),
         }
     )
