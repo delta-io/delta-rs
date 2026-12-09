@@ -8460,6 +8460,91 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_merge_update_recomputes_generated_column_with_dot_in_name() {
+        let table = DeltaTable::new_in_memory()
+            .create()
+            .with_columns([
+                StructField::new("id", DataType::LONG, true),
+                StructField::new("x", DataType::LONG, true),
+                StructField::new("y.z", DataType::LONG, true).with_metadata([(
+                    "delta.generationExpression",
+                    delta_kernel::schema::MetadataValue::String("x * 2".to_string()),
+                )]),
+            ])
+            .await
+            .unwrap();
+        let batch = RecordBatch::try_from_iter([
+            (
+                "id",
+                Arc::new(arrow::array::Int64Array::from(vec![1])) as ArrayRef,
+            ),
+            (
+                "x",
+                Arc::new(arrow::array::Int64Array::from(vec![5])) as ArrayRef,
+            ),
+        ])
+        .unwrap();
+        let table = table.write(vec![batch.clone()]).await.unwrap();
+
+        let source = SessionContext::new().read_batch(batch).unwrap();
+        let (table, _) = table
+            .merge(source, "target.id = source.id")
+            .with_source_alias("source")
+            .with_target_alias("target")
+            .when_matched_update(|update| update.update("x", "10"))
+            .unwrap()
+            .await
+            .unwrap();
+
+        assert_batches_sorted_eq!(
+            &[
+                "+----+----+-----+",
+                "| id | x  | y.z |",
+                "+----+----+-----+",
+                "| 1  | 10 | 20  |",
+                "+----+----+-----+",
+            ],
+            &get_data(&table).await
+        );
+    }
+
+    #[tokio::test]
+    async fn test_merge_insert_checks_generated_column_set_to_null() {
+        let table = generated_column_table().await;
+
+        let batch = RecordBatch::try_from_iter([
+            (
+                "id",
+                Arc::new(arrow::array::Int64Array::from(vec![3, 4])) as ArrayRef,
+            ),
+            (
+                "x",
+                Arc::new(arrow::array::Int64Array::from(vec![10, 20])) as ArrayRef,
+            ),
+        ])
+        .unwrap();
+        let source = SessionContext::new().read_batch(batch).unwrap();
+
+        // The source has no `y`. The second clause computes it, but the first sets it to NULL.
+        let result = table
+            .merge(source, "target.id = source.id")
+            .with_source_alias("source")
+            .with_target_alias("target")
+            .when_not_matched_insert(|insert| {
+                insert
+                    .predicate("source.id = 3")
+                    .set("id", "source.id")
+                    .set("x", "source.x")
+                    .set("y", "NULL")
+            })
+            .unwrap()
+            .when_not_matched_insert(|insert| insert.set("id", "source.id").set("x", "source.x"))
+            .unwrap()
+            .await;
+        assert!(result.is_err());
+    }
+
+    #[tokio::test]
     async fn test_merge_generated_column_uses_table_types_for_narrow_source() {
         let table = DeltaTable::new_in_memory()
             .create()
