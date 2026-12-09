@@ -1,10 +1,8 @@
 use arrow_schema::Schema;
 use datafusion::catalog::Session;
 use datafusion::common::{Result, ScalarValue};
-use datafusion::logical_expr::{Expr, ExprSchemable, LogicalPlan, LogicalPlanBuilder, ident, when};
-use datafusion::prelude::DataFrame;
+use datafusion::logical_expr::{Expr, LogicalPlan, LogicalPlanBuilder, ident, when};
 use datafusion::prelude::{cast, lit};
-use delta_kernel::engine::arrow_conversion::TryIntoArrow as _;
 use delta_kernel::table_features::TableFeature;
 use tracing::debug;
 
@@ -87,62 +85,6 @@ pub fn with_generated_columns(
     }
 
     LogicalPlanBuilder::new(plan).project(projection)?.build()
-}
-
-/// Add generated column expressions to a dataframe
-pub fn add_missing_generated_columns(
-    mut df: DataFrame,
-    generated_cols: &Vec<GeneratedColumn>,
-) -> DeltaResult<(DataFrame, Vec<String>)> {
-    let mut missing_cols = vec![];
-    for generated_col in generated_cols {
-        let col_name = generated_col.get_name();
-
-        if df
-            .clone()
-            .schema()
-            .field_with_unqualified_name(col_name)
-            .is_err()
-        // implies it doesn't exist
-        {
-            debug!("Adding missing generated column {col_name} in source as placeholder");
-            // If column doesn't exist, we add a null column, later we will generate the values after
-            // all the merge is projected.
-            // Other generated columns that were provided upon the start we only validate during write
-            missing_cols.push(col_name.to_string());
-            df = df.clone().with_column(col_name, lit(ScalarValue::Null))?;
-        }
-    }
-    Ok((df, missing_cols))
-}
-
-/// Add generated column expressions to a dataframe
-pub fn add_generated_columns(
-    mut df: DataFrame,
-    generated_cols: &Vec<GeneratedColumn>,
-    generated_cols_missing_in_source: &[String],
-    session: &dyn Session,
-) -> DeltaResult<DataFrame> {
-    debug!("Generating columns in dataframe");
-    for generated_col in generated_cols {
-        // We only validate columns that were missing from the start. We don't update
-        // update generated columns that were provided during runtime
-        if !generated_cols_missing_in_source.contains(&generated_col.name) {
-            continue;
-        }
-
-        let generation_expr =
-            parse_generated_column_expression(df.schema(), generated_col, session)?;
-        let col_name = generated_col.get_name();
-
-        df = df.clone().with_column(
-            generated_col.get_name(),
-            when(ident(col_name).is_null(), generation_expr)
-                .otherwise(ident(col_name))?
-                .cast_to(&((&generated_col.data_type).try_into_arrow()?), df.schema())?,
-        )?
-    }
-    Ok(df)
 }
 
 /// Computes `generated_cols` again from the other columns of `plan` in the rows where
@@ -235,10 +177,14 @@ mod tests {
             &Int32Array::from(vec![2, 3])
         );
 
-        let (df, missing) = add_missing_generated_columns(df, &generated_cols)?;
-        let batches = add_generated_columns(df, &generated_cols, &missing, &ctx.state())?
-            .collect()
-            .await?;
+        let df = df.with_column(generated_name, lit(ScalarValue::Int32(None)))?;
+        let plan = recompute_generated_columns(
+            &ctx.state(),
+            df.into_unoptimized_plan(),
+            &generated_cols,
+            lit(true),
+        )?;
+        let batches = ctx.execute_logical_plan(plan).await?.collect().await?;
         assert_eq!(
             batches[0].column_by_name(generated_name).unwrap().as_ref(),
             &Int32Array::from(vec![2, 3])
