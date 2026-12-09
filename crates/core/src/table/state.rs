@@ -818,4 +818,96 @@ mod tests {
 
         Ok(())
     }
+
+    /// <https://github.com/delta-io/delta-rs/issues/5209>
+    #[tokio::test]
+    async fn test_add_actions_flatten_mixed_dv_commits() -> DeltaResult<()> {
+        use crate::kernel::{DeletionVectorDescriptor, StorageType};
+        use crate::logstore::commit_uri_from_version;
+        use crate::table::config::TableProperty;
+        use crate::test_utils::make_test_add;
+        use object_store::ObjectStoreExt;
+
+        let mut plain_add = make_test_add("part-plain.parquet", &[], 1_700_000_000_000);
+        plain_add.stats = Some(r#"{"numRecords":2}"#.to_string());
+
+        let mut table = DeltaTable::new_in_memory()
+            .create()
+            .with_column(
+                "id",
+                DataType::Primitive(delta_kernel::schema::PrimitiveType::Long),
+                true,
+                None,
+            )
+            .with_configuration_property(TableProperty::EnableDeletionVectors, Some("true"))
+            .with_actions(vec![Action::Add(plain_add)])
+            .await?;
+
+        let mut dv_add = make_test_add("part-dv.parquet", &[], 1_700_000_000_001);
+        dv_add.stats = Some(r#"{"numRecords":2}"#.to_string());
+        dv_add.deletion_vector = Some(DeletionVectorDescriptor {
+            storage_type: StorageType::Inline,
+            path_or_inline_dv: "AAAA".to_string(),
+            offset: None,
+            size_in_bytes: 0,
+            cardinality: 1,
+        });
+
+        let commit_bytes = format!("{}\n", serde_json::to_string(&Action::Add(dv_add))?);
+        table
+            .log_store()
+            .object_store()
+            .put(&commit_uri_from_version(Some(1)), commit_bytes.into())
+            .await?;
+
+        table.load().await?;
+        let state = table.snapshot()?;
+
+        // Nested representation already succeeds; flattened representation must match it
+        // even when the newest commit contains only DV-bearing files.
+        let nested = state.add_actions_table(false)?;
+        assert_eq!(nested.num_rows(), 2);
+
+        let flattened = state.add_actions_table(true)?;
+        assert_eq!(flattened.num_rows(), 2);
+        for field_name in [
+            "deletion_vector.storageType",
+            "deletion_vector.pathOrInlineDv",
+            "deletion_vector.offset",
+            "deletion_vector.sizeInBytes",
+            "deletion_vector.cardinality",
+        ] {
+            assert!(
+                flattened
+                    .schema()
+                    .field_with_name(field_name)?
+                    .is_nullable(),
+                "expected flattened {field_name} to be nullable"
+            );
+        }
+
+        let batches = state.add_actions_batches(true)?;
+        assert_eq!(batches.len(), 1);
+        assert_eq!(batches[0], flattened);
+
+        let paths = flattened.column_by_name("path").unwrap().as_string::<i32>();
+        let cardinality = flattened
+            .column_by_name("deletion_vector.cardinality")
+            .unwrap()
+            .as_primitive::<Int64Type>();
+        let actual: HashMap<String, Option<i64>> = paths
+            .iter()
+            .zip(cardinality.iter())
+            .map(|(path, card)| (path.unwrap().to_string(), card))
+            .collect();
+        assert_eq!(
+            actual,
+            HashMap::from([
+                ("part-plain.parquet".to_string(), None),
+                ("part-dv.parquet".to_string(), Some(1)),
+            ])
+        );
+
+        Ok(())
+    }
 }
