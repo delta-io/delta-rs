@@ -211,7 +211,7 @@ struct RawDeltaTableMetaData {
 
 type StringVec = Vec<String>;
 
-const REQUIRED_DATAFUSION_PY_MAJOR: u32 = 55;
+const REQUIRED_DATAFUSION_PY_MAJOR: u32 = 56;
 static FALLBACK_TASK_CTX_PROVIDER: OnceLock<Arc<SessionContext>> = OnceLock::new();
 const MAX_OPTIMIZE_TARGET_SIZE: u64 = i64::MAX as u64;
 
@@ -1616,8 +1616,7 @@ impl RawDeltaTable {
         let active_partitions: HashSet<Vec<(&str, Option<String>)>> = adds
             .iter()
             .flat_map(|add| {
-                #[allow(deprecated)]
-                let partition_values = add.add_action().partition_values;
+                let partition_values = add.partition_values_map();
                 Ok::<_, PythonError>(
                     partition_column_keys
                         .iter()
@@ -2299,6 +2298,7 @@ fn set_writer_properties(
     let data_page_row_count_limit = writer_properties.data_page_row_count_limit;
     let write_batch_size = writer_properties.write_batch_size;
     let max_row_group_size = writer_properties.max_row_group_size;
+    let max_row_group_bytes = writer_properties.max_row_group_bytes;
     let writer_version = writer_properties.writer_version;
     let compression = writer_properties.compression;
     let statistics_truncate_length = writer_properties.statistics_truncate_length;
@@ -2319,6 +2319,9 @@ fn set_writer_properties(
     }
     if let Some(row_group_size) = max_row_group_size {
         properties = properties.set_max_row_group_row_count(Some(row_group_size));
+    }
+    if let Some(row_group_bytes) = max_row_group_bytes {
+        properties = properties.set_max_row_group_bytes(Some(row_group_bytes));
     }
     if let Some(truncate_length) = statistics_truncate_length {
         properties = properties.set_statistics_truncate_length(Some(truncate_length));
@@ -2634,6 +2637,8 @@ fn filestats_to_expression_next<'py>(
                 match value {
                     // TODO: Handle nested field statistics.
                     Scalar::Struct(_) => {}
+                    // No statistic for this column in this file, so no bound.
+                    Scalar::Null(_) => {}
                     _ => {
                         let maybe_minimum =
                             cast_to_type(field.name(), &scalar_to_py(value, &py_date)?, schema);
@@ -2663,6 +2668,8 @@ fn filestats_to_expression_next<'py>(
                 match value {
                     // TODO: Handle nested field statistics.
                     Scalar::Struct(_) => {}
+                    // No statistic for this column in this file, so no bound.
+                    Scalar::Null(_) => {}
                     _ => {
                         let maybe_maximum =
                             cast_to_type(field.name(), &scalar_to_py(value, &py_date)?, schema);
@@ -2782,6 +2789,7 @@ pub struct PyWriterProperties {
     data_page_row_count_limit: Option<usize>,
     write_batch_size: Option<usize>,
     max_row_group_size: Option<usize>,
+    max_row_group_bytes: Option<usize>,
     writer_version: Option<String>,
     statistics_truncate_length: Option<usize>,
     compression: Option<String>,

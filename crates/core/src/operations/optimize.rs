@@ -20,7 +20,7 @@
 //! let (table, metrics) = OptimizeBuilder::new(table.object_store(), table.state).await?;
 //! ````
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::num::NonZeroU64;
 use std::sync::Arc;
@@ -55,10 +55,11 @@ use crate::delta_datafusion::{
 use crate::errors::{ColumnMappingOperation, DeltaResult, DeltaTableError};
 use crate::kernel::transaction::{CommitBuilder, CommitProperties, DEFAULT_RETRIES, PROTOCOL};
 use crate::kernel::{Action, Add, DataType, PartitionsExt, Remove, StructType, Version};
-use crate::kernel::{EagerSnapshot, resolve_snapshot};
+use crate::kernel::{EagerSnapshot, LogicalFileView, resolve_snapshot};
 use crate::logstore::with_operation;
 use crate::logstore::{LogStore, LogStoreRef, ObjectStoreRef};
 use crate::protocol::DeltaOperation;
+use crate::protocol::checkpoints::catalog_managed_maintenance_error;
 use crate::table::config::TablePropertiesExt as _;
 use crate::table::state::DeltaTableState;
 use crate::writer::utils::arrow_schema_without_partitions;
@@ -299,6 +300,8 @@ pub struct OptimizeBuilder<'a> {
     session: Option<Arc<dyn Session>>,
     session_fallback_policy: SessionFallbackPolicy,
     min_commit_interval: Option<Duration>,
+    /// Compaction rewrites a file when more than this share of its rows is deleted
+    max_deleted_rows_ratio: f64,
 }
 
 impl<'a> OptimizeBuilder<'a> {
@@ -318,6 +321,7 @@ impl<'a> OptimizeBuilder<'a> {
             min_commit_interval: None,
             session: None,
             session_fallback_policy: SessionFallbackPolicy::default(),
+            max_deleted_rows_ratio: DEFAULT_MAX_DELETED_ROWS_RATIO,
         }
     }
 
@@ -388,6 +392,14 @@ impl<'a> OptimizeBuilder<'a> {
         self
     }
 
+    /// Rewrite files during compaction when more than `ratio` of their rows are marked deleted
+    /// by a deletion vector, even if they are already large or have no other file to merge with.
+    /// Defaults to `0.05`, the same as Spark. Must be between `0.0` and `1.0`; `1.0` turns this off.
+    pub fn with_max_deleted_rows_ratio(mut self, ratio: f64) -> Self {
+        self.max_deleted_rows_ratio = ratio;
+        self
+    }
+
     /// Min commit interval
     pub fn with_min_commit_interval(mut self, min_commit_interval: Duration) -> Self {
         self.min_commit_interval = Some(min_commit_interval);
@@ -425,7 +437,19 @@ impl<'a> std::future::IntoFuture for OptimizeBuilder<'a> {
         let this = self;
 
         Box::pin(async move {
+            if !(0.0..=1.0).contains(&this.max_deleted_rows_ratio) {
+                return Err(DeltaTableError::Generic(format!(
+                    "optimize max_deleted_rows_ratio must be between 0 and 1, got {}",
+                    this.max_deleted_rows_ratio
+                )));
+            }
+
             let snapshot = resolve_snapshot(&this.log_store, this.snapshot.clone(), None).await?;
+
+            if this.log_store.is_catalog_managed() {
+                return Err(catalog_managed_maintenance_error("OPTIMIZE"));
+            }
+
             if snapshot.table_configuration().column_mapping_mode() != ColumnMappingMode::None {
                 return Err(DeltaTableError::unsupported_column_mapping(
                     ColumnMappingOperation::Write,
@@ -448,12 +472,13 @@ impl<'a> std::future::IntoFuture for OptimizeBuilder<'a> {
             // Register the parent store before the write scope opens: the caller's session
             // outlives the scope, and a scoped store refuses every call once the scope is closed.
             update_datafusion_session(&session, &this.log_store)?;
-            let plan = create_merge_plan(
+            let plan = create_merge_plan_with_deleted_rows_ratio(
                 &this.log_store,
                 this.optimize_type,
                 &snapshot,
                 this.filters,
                 this.target_size.to_owned(),
+                this.max_deleted_rows_ratio,
                 writer_properties,
                 session,
             )
@@ -491,6 +516,10 @@ struct OptimizeInput {
 }
 
 const MAX_OPTIMIZE_TARGET_SIZE: u64 = i64::MAX as u64;
+
+/// Compaction rewrites files with more than this share of rows deleted, matching Spark's
+/// `spark.databricks.delta.optimize.maxDeletedRowsRatio`.
+pub const DEFAULT_MAX_DELETED_ROWS_RATIO: f64 = 0.05;
 
 fn optimize_target_size_to_i64(target_size: NonZeroU64) -> Result<i64, DeltaTableError> {
     i64::try_from(target_size.get()).map_err(|_| {
@@ -625,24 +654,47 @@ struct SelectedFileScanFactory {
     snapshot: EagerSnapshot,
     log_store: LogStoreRef,
     scan_config: DeltaScanConfig,
+    row_by_path: Arc<HashMap<String, (usize, usize)>>,
 }
 
 impl SelectedFileScanFactory {
     fn new(snapshot: &EagerSnapshot, log_store: LogStoreRef, scan_config: DeltaScanConfig) -> Self {
+        let row_by_path = snapshot
+            .snapshot()
+            .materialized_files()
+            .into_iter()
+            .flat_map(|materialized_files| materialized_files.batches.iter().enumerate())
+            .flat_map(|(batch_index, batch)| {
+                (0..batch.num_rows()).map(move |row| {
+                    let path = LogicalFileView::new(batch.clone(), row).path().into_owned();
+                    (path, (batch_index, row))
+                })
+            })
+            .collect();
         Self {
             snapshot: snapshot.clone(),
             log_store,
             scan_config,
+            row_by_path: Arc::new(row_by_path),
         }
     }
 
-    fn provider_for(
-        &self,
-        adds: impl IntoIterator<Item = Add>,
-    ) -> Result<DeltaScanNext, DeltaTableError> {
+    fn provider_for(&self, files: &MergeBin) -> Result<DeltaScanNext, DeltaTableError> {
         let provider = DeltaScanNext::new(self.snapshot.clone(), self.scan_config.clone())?
             .with_log_store(self.log_store.clone());
-        Ok(provider.with_adds(adds))
+        let provider = match self.seed_rows(files) {
+            Some(seed_rows) => provider.with_seed_rows(seed_rows),
+            None => provider,
+        };
+        Ok(provider.with_adds(files.iter().cloned()))
+    }
+
+    /// Positions of the bin's files, or `None` if one is not materialized.
+    fn seed_rows(&self, files: &MergeBin) -> Option<Vec<(usize, usize)>> {
+        files
+            .iter()
+            .map(|add| self.row_by_path.get(&add.path).copied())
+            .collect()
     }
 }
 
@@ -744,7 +796,7 @@ impl MergePlan {
         context: Arc<SessionContext>,
         scan_factory: SelectedFileScanFactory,
     ) -> Result<ParquetReadStream, DeltaTableError> {
-        let provider = scan_factory.provider_for(files.iter().cloned())?;
+        let provider = scan_factory.provider_for(&files)?;
         let df = context.read_table(Arc::new(provider))?;
         let stream = df
             .execute_stream()
@@ -768,7 +820,7 @@ impl MergePlan {
         use datafusion::logical_expr::expr::ScalarFunction;
         use datafusion::logical_expr::{Expr, ScalarUDF, ident};
 
-        let provider = scan_factory.provider_for(files.iter().cloned())?;
+        let provider = scan_factory.provider_for(&files)?;
         let df = context.ctx.read_table(Arc::new(provider))?;
 
         let cols = context
@@ -1019,6 +1071,31 @@ pub async fn create_merge_plan(
     writer_properties: DeltaWriterProperties,
     session: SessionState,
 ) -> Result<MergePlan, DeltaTableError> {
+    create_merge_plan_with_deleted_rows_ratio(
+        log_store,
+        optimize_type,
+        snapshot,
+        filters,
+        target_size,
+        DEFAULT_MAX_DELETED_ROWS_RATIO,
+        writer_properties,
+        session,
+    )
+    .await
+}
+
+/// Build a merge plan that also rewrites files whose deleted-row share exceeds the given ratio.
+#[allow(clippy::too_many_arguments)]
+async fn create_merge_plan_with_deleted_rows_ratio(
+    log_store: &dyn LogStore,
+    optimize_type: OptimizeType,
+    snapshot: &EagerSnapshot,
+    filters: &[FilterLiteral<'_>],
+    target_size: Option<NonZeroU64>,
+    max_deleted_rows_ratio: f64,
+    writer_properties: DeltaWriterProperties,
+    session: SessionState,
+) -> Result<MergePlan, DeltaTableError> {
     let target_size = target_size.unwrap_or_else(|| snapshot.table_properties().target_file_size());
     let _ = optimize_target_size_to_i64(target_size)?;
     // Compacted files are written rarely and read often, so unset parquet
@@ -1030,7 +1107,14 @@ pub async fn create_merge_plan(
     let (operations, metrics, planner_stats) = match optimize_type {
         OptimizeType::Compact => {
             info!("building compaction plan");
-            build_compaction_plan(log_store, snapshot, filters, target_size).await?
+            build_compaction_plan(
+                log_store,
+                snapshot,
+                filters,
+                target_size,
+                max_deleted_rows_ratio,
+            )
+            .await?
         }
         OptimizeType::ZOrder(zorder_columns) => {
             info!("building z-order plan");
@@ -1205,17 +1289,38 @@ fn plan_compaction_bins_in_stable_order(
     (bins, planner_stats)
 }
 
+/// Returns `true` when the file's deletion vector marks more than `max_ratio` of its rows deleted,
+/// or when the file has a deletion vector but no row count in its stats.
+fn exceeds_deleted_rows_ratio(file: &LogicalFileView, max_ratio: f64) -> bool {
+    if max_ratio >= 1.0 {
+        return false;
+    }
+    let Some(deletion_vector) = file.deletion_vector_descriptor() else {
+        return false;
+    };
+    let Some(num_records) = file.num_records() else {
+        return true;
+    };
+    if num_records == 0 {
+        return false;
+    }
+    let deleted_rows = deletion_vector.cardinality.max(0) as f64;
+    deleted_rows / num_records as f64 > max_ratio
+}
+
 async fn build_compaction_plan(
     log_store: &dyn LogStore,
     snapshot: &EagerSnapshot,
     filters: &[FilterLiteral<'_>],
     target_size: NonZeroU64,
+    max_deleted_rows_ratio: f64,
 ) -> Result<(OptimizeOperations, Metrics, PlannerStats), DeltaTableError> {
     type PartitionFileEntry = (IndexMap<String, Scalar>, usize, Vec<OrderedFileCandidate>);
 
     let mut metrics = Metrics::default();
     let mut planner_stats = PlannerStats::preserve_locality();
     let mut partition_files: HashMap<String, PartitionFileEntry> = HashMap::new();
+    let mut files_with_many_deleted_rows: HashSet<String> = HashSet::new();
     let partition_columns = snapshot.metadata().partition_columns();
     let table_schema = snapshot.schema();
 
@@ -1244,7 +1349,12 @@ async fn build_compaction_plan(
         let stable_ordinal = entry.1;
         entry.1 += 1;
 
-        if object_meta.size > target_size.get() {
+        let has_many_deleted_rows = exceeds_deleted_rows_ratio(&file, max_deleted_rows_ratio);
+        if has_many_deleted_rows {
+            files_with_many_deleted_rows.insert(file.path().into_owned());
+        }
+
+        if object_meta.size > target_size.get() && !has_many_deleted_rows {
             metrics.total_files_skipped += 1;
             continue;
         }
@@ -1265,10 +1375,14 @@ async fn build_compaction_plan(
         operations.insert(part, (partition, merge_bins));
     }
 
-    // Prune merge bins with only 1 file, since they have no effect
+    // Prune merge bins with only 1 file, since they have no effect,
+    // unless rewriting that file purges its deleted rows
     for (_, (_, bins)) in operations.iter_mut() {
         bins.retain(|bin| {
-            if bin.len() == 1 {
+            let purges_deleted_rows = bin
+                .iter()
+                .any(|add| files_with_many_deleted_rows.contains(&add.path));
+            if bin.len() == 1 && !purges_deleted_rows {
                 metrics.total_files_skipped += 1;
                 false
             } else {
@@ -1498,6 +1612,46 @@ mod compact_planner_tests {
         let err = crate::protocol::DeltaOperation::try_from(input).unwrap_err();
         assert!(err.to_string().contains("optimize target_size"));
         assert!(err.to_string().contains("i64::MAX"));
+    }
+
+    #[tokio::test]
+    async fn test_bin_scan_replays_only_the_bin_files() -> DeltaResult<()> {
+        use crate::delta_datafusion::{FileSelection, MissingSelectedFilePolicy, create_session};
+        use crate::test_utils::TestTables;
+
+        let table = TestTables::Delta0_8_0SpecialPartitioned
+            .table_builder()?
+            .load()
+            .await?;
+        let snapshot = table.snapshot()?.snapshot();
+        let adds: Vec<_> = snapshot
+            .try_log_data()?
+            .iter()
+            .map(|file| file.to_add())
+            .collect();
+        let bin_file = adds
+            .iter()
+            .find(|add| add.partition_values["x"].as_deref() == Some("B B"))
+            .expect("file for partition B B");
+        let factory =
+            SelectedFileScanFactory::new(snapshot, table.log_store(), DeltaScanConfig::default());
+        let bin = MergeBin::from_file(bin_file.clone());
+        let provider = factory.provider_for(&bin)?;
+
+        // Request both files so the bin's seed alone determines which rows are visible.
+        let selection = FileSelection::from_adds(adds)
+            .with_missing_file_policy(MissingSelectedFilePolicy::Ignore);
+        let batches = create_session()
+            .into_inner()
+            .read_table(Arc::new(provider.with_file_selection(selection)))?
+            .select_columns(&["x"])?
+            .collect()
+            .await?;
+        datafusion::assert_batches_eq!(
+            &["+-----+", "| x   |", "+-----+", "| B B |", "+-----+"],
+            &batches
+        );
+        Ok(())
     }
 }
 

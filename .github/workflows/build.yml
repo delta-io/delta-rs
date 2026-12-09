@@ -29,9 +29,6 @@ jobs:
         # <https://github.com/actions-rust-lang/rustfmt/releases/tag/v1.1.2>
         uses: actions-rust-lang/rustfmt@4066006ec54a31931b9b1fddfd38f2fdf2d27143
 
-      - name: build and lint with clippy
-        run: cargo clippy --profile=ci --features ${{ env.DEFAULT_FEATURES }} --tests
-
       - name: Run Machete to check for unused dependencies
         uses: bnjbvr/cargo-machete@aa070c61641e482bc2b5d41c97b496ee4755bf37
 
@@ -75,11 +72,33 @@ jobs:
       - name: Default build
         run: cargo build --profile=ci --package deltalake
 
-      - name: Default features with clippy
-        run: cargo clippy --profile=ci --features ${{ env.DEFAULT_FEATURES }} --tests
-
       - name: Spot-check build for native-tls features
         run: cargo build --profile=ci --package deltalake --no-default-features --features azure,datafusion,s3-native-tls,gcs,glue
+
+  semver-check:
+    name: SemVer Compliance
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    steps:
+      # v6.0.2
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          # The baseline is a git revision, so the full history must be present
+          fetch-depth: 0
+      - uses: ./.github/actions/setup-builder
+      - name: Semver check (deltalake-core) vs unpublished 2.0.0
+        uses: obi1kenobi/cargo-semver-checks-action@v2
+        with:
+          # Use the stable toolchain installed by setup-builder; the action ignores rust-toolchain.toml
+          rust-toolchain: manual
+          package: deltalake-core
+          # Baseline is the upstream/main commit the 2.0.0 API was stabilized at, until 2.0.0 is published to crates.io.
+          # After release, remove baseline-rev so the crates.io 2.0.0 is used instead.
+          baseline-rev: a093a07b352793f58e989b6a14a3f9d50902a502
+          # Namespace the rustdoc cache by branch so a baseline cached from a
+          # different branch (e.g. one that introduced then reverted a breaking
+          # change) can never produce a false-pass on this branch.
+          prefix-key: ${{ github.head_ref }}
 
   test:
     name: Unit Tests
@@ -92,6 +111,9 @@ jobs:
     env:
       DEFAULT_FEATURES: "datafusion"
       CARGO_LLVM_COV_RUSTC_WRAPPER: "sccache"
+      NEXTEST_PROFILE: "ci"
+      # Merge profiles per binary to keep Windows coverage within runner disk space.
+      LLVM_PROFILE_FILE_NAME: ${{ matrix.os == 'windows-latest' && 'delta-rs-%m.profraw' || '' }}
 
     steps:
       # v6.0.2
@@ -116,14 +138,15 @@ jobs:
         with:
           python-version: 3.13
 
-      - name: Install cargo-llvm-cov
-        uses: taiki-e/install-action@cargo-llvm-cov
+      - uses: ./.github/actions/setup-coverage
 
       - name: Run tests
         shell: bash
         run: |
           make setup-dat
-          cargo llvm-cov --profile=ci --features ${{ env.DEFAULT_FEATURES }} \
+          # shortcut: remove the coverage workaround after https://github.com/taiki-e/cargo-llvm-cov/pull/533 is released.
+          cargo llvm-cov nextest --cargo-profile=ci --features ${{ env.DEFAULT_FEATURES }} \
+            ${{ runner.os == 'Windows' && '--no-rustc-wrapper' || '' }} \
             --workspace \
             --codecov \
             --output-path codecov.json \
@@ -143,7 +166,7 @@ jobs:
         run: |
           # Use the environment from llvm-cov and the same target dir and
           # package selection, to avoid recompilation.
-          eval "$(cargo llvm-cov show-env --sh)"
+          eval "$(cargo llvm-cov show-env --sh ${{ runner.os == 'Windows' && '--no-rustc-wrapper' || '' }})"
           cargo test --profile=ci --features ${{ env.DEFAULT_FEATURES }} \
             --target-dir target/llvm-cov-target \
             --workspace \

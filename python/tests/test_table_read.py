@@ -662,6 +662,20 @@ def test_file_uris_local_directory(
     assert files == expected
 
 
+@pytest.mark.pyarrow
+def test_file_uris_in_predicate_with_empty_string(tmp_path: Path):
+    import pyarrow as pa
+
+    data = pa.table({"s": pa.array([None, None, None, ""], pa.string())})
+    write_deltalake(tmp_path, data)
+    dt = DeltaTable(tmp_path)
+
+    eq_files = dt.file_uris(file_pruning_predicate=[("s", "=", "")])
+    in_files = dt.file_uris(file_pruning_predicate=[("s", "in", [""])])
+    assert len(eq_files) == 1
+    assert in_files == eq_files
+
+
 def assert_correct_files(dt: DeltaTable, partition_filters, expected_paths):
     table_path = Path(url2pathname(urlparse(dt.table_uri).path))
     absolute_paths = [(table_path / path).as_posix() for path in expected_paths]
@@ -795,6 +809,20 @@ def test_file_uris_dnf_filters():
 
     # tuple filters via the new parameter match the deprecated positional form
     assert dt.file_uris(file_pruning_predicate=dnf) == dt.file_uris(dnf)
+
+
+@pytest.mark.parametrize("collection", [list, tuple, set])
+def test_file_uris_in_filter_collections(collection):
+    dt = DeltaTable("../crates/test/tests/data/delta-0.8.0-partitioned")
+    days = collection(["3", "20"])
+
+    uris = dt.file_uris(file_pruning_predicate=[("day", "in", days)])
+    assert set(uris) == _partitioned_table_uris((2020, 2, 3), (2021, 12, 20))
+
+    uris = dt.file_uris(file_pruning_predicate=[("day", "not in", days)])
+    assert set(uris) == _partitioned_table_uris(
+        (2020, 1, 1), (2020, 2, 5), (2021, 4, 5), (2021, 12, 4)
+    )
 
 
 def test_file_uris_predicate_equals_dnf():

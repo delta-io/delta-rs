@@ -67,7 +67,7 @@ impl<'a> LogDataHandler<'a> {
         Self { data, config }
     }
 
-    pub(crate) fn table_configuration(&self) -> &TableConfiguration {
+    pub(crate) fn table_configuration(&self) -> &'a TableConfiguration {
         self.config
     }
 
@@ -131,6 +131,7 @@ mod datafusion {
     use crate::{DeltaResult, DeltaTableError};
 
     use crate::kernel::ARROW_HANDLER;
+    use crate::kernel::scalars::create_escaped_binary_string;
     use crate::kernel::snapshot::ceil_timestamps;
 
     impl LogDataHandler<'_> {
@@ -253,25 +254,21 @@ mod datafusion {
             // This means the stored bytes are the UTF-8 encoding of that escape string,
             // NOT the original raw bytes.  We must apply the same encoding to the predicate
             // scalars before comparing so that equality holds.
-            fn encode_binary_bytes(bytes: &[u8]) -> Vec<u8> {
-                bytes
-                    .iter()
-                    .flat_map(|&b| format!("\\u{b:04X}").into_bytes())
-                    .collect()
-            }
-
+            //
             // Unwrap the dictionary wrapper that `_arrow_schema` adds to binary
             // partition columns.
             fn unwrap_binary_scalar(scalar: &ScalarValue) -> Option<Vec<u8>> {
                 match scalar {
                     ScalarValue::Binary(Some(v)) | ScalarValue::LargeBinary(Some(v)) => {
-                        Some(encode_binary_bytes(v))
+                        Some(create_escaped_binary_string(v).into_bytes())
                     }
                     ScalarValue::Dictionary(_, inner) => unwrap_binary_scalar(inner),
                     _ => None,
                 }
             }
 
+            let encoded_values: Vec<Vec<u8>> =
+                values.iter().filter_map(unwrap_binary_scalar).collect();
             let mut contains = Vec::with_capacity(binary_arr.len());
             for i in 0..binary_arr.len() {
                 if binary_arr.is_null(i) {
@@ -279,12 +276,7 @@ mod datafusion {
                     contains.push(true);
                 } else {
                     let pv: &[u8] = binary_arr.value(i);
-                    contains.push(
-                        values
-                            .iter()
-                            .filter_map(unwrap_binary_scalar)
-                            .any(|encoded| encoded.as_slice() == pv),
-                    );
+                    contains.push(encoded_values.iter().any(|encoded| encoded == pv));
                 }
             }
             Some(BooleanArray::from(contains))
@@ -630,5 +622,32 @@ mod df_tests {
         //     json_action.min_values().unwrap(),
         //     struct_action.min_values().unwrap()
         // );
+    }
+
+    #[tokio::test]
+    async fn test_open_column_mapping_table() -> crate::DeltaResult<()> {
+        let table_path = std::path::Path::new("../test/tests/data/table_with_column_mapping");
+        let table_uri =
+            url::Url::from_directory_path(std::fs::canonicalize(table_path).unwrap()).unwrap();
+        let table = crate::open_table(table_uri).await?;
+        let file_stats = table.snapshot().unwrap().snapshot.log_data();
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn df_stats_delta_1_2_1_struct_stats_table() {
+        let table_path = std::path::Path::new("../test/tests/data/delta-1.2.1-only-struct-stats");
+        let table_uri =
+            url::Url::from_directory_path(std::fs::canonicalize(table_path).unwrap()).unwrap();
+        let table_from_struct_stats = crate::open_table(table_uri).await.unwrap();
+
+        let file_stats = table_from_struct_stats
+            .snapshot()
+            .unwrap()
+            .snapshot
+            .log_data();
+
+        let col_stats: Vec<_> = file_stats.iter().filter_map(|f| f.stats()).collect();
+        println!("{col_stats:?}");
     }
 }

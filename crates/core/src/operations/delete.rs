@@ -984,7 +984,7 @@ mod tests {
             .options_mut()
             .execution
             .parquet
-            .compression = Some("gzip(6)".into());
+            .compression = Some("gzip(6)".parse().unwrap());
 
         for (path, metadata) in delete_and_read_footers(Some(Arc::new(state))).await {
             assert!(path.as_ref().ends_with(".gz.parquet"), "{path}");
@@ -3031,9 +3031,7 @@ mod tests {
             matches!(
                 result,
                 Err(DeltaTableError::Transaction {
-                    source: TransactionError::CommitConflict(
-                        CommitConflictError::ConcurrentDeleteDelete
-                    )
+                    source: TransactionError::CommitConflict(CommitConflictError::ConcurrentAppend)
                 })
             ),
             "stale full delete should conflict with the compaction: {result:?}"

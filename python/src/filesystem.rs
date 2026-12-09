@@ -99,11 +99,13 @@ impl DeltaFileSystemHandler {
         Ok(format!("{path}{suffix}"))
     }
 
-    fn copy_file(&self, src: String, dest: String) -> PyResult<()> {
+    fn copy_file(&self, src: String, dest: String, py: Python<'_>) -> PyResult<()> {
         let from_path = Self::parse_path(&src);
         let to_path = Self::parse_path(&dest);
-        rt().block_on(self.inner.copy(&from_path, &to_path))
-            .map_err(PythonError::from)?;
+        py.detach(|| {
+            rt().block_on(self.inner.copy(&from_path, &to_path))
+                .map_err(PythonError::from)
+        })?;
         Ok(())
     }
 
@@ -112,17 +114,21 @@ impl DeltaFileSystemHandler {
         Ok(())
     }
 
-    fn delete_dir(&self, path: String) -> PyResult<()> {
+    fn delete_dir(&self, path: String, py: Python<'_>) -> PyResult<()> {
         let path = Self::parse_path(&path);
-        rt().block_on(delete_dir(self.inner.as_ref(), &path))
-            .map_err(PythonError::from)?;
+        py.detach(|| {
+            rt().block_on(delete_dir(self.inner.as_ref(), &path))
+                .map_err(PythonError::from)
+        })?;
         Ok(())
     }
 
-    fn delete_file(&self, path: String) -> PyResult<()> {
+    fn delete_file(&self, path: String, py: Python<'_>) -> PyResult<()> {
         let path = Self::parse_path(&path);
-        rt().block_on(self.inner.delete(&path))
-            .map_err(PythonError::from)?;
+        py.detach(|| {
+            rt().block_on(self.inner.delete(&path))
+                .map_err(PythonError::from)
+        })?;
         Ok(())
     }
 
@@ -209,21 +215,24 @@ impl DeltaFileSystemHandler {
         };
 
         let path = Self::parse_path(&base_dir);
-        let list_result = match rt().block_on(walk_tree(self.inner.clone(), &path, recursive)) {
-            Ok(res) => Ok(res),
-            Err(ObjectStoreError::NotFound { path, source }) => {
-                if allow_not_found {
-                    Ok(ListResult {
-                        common_prefixes: vec![],
-                        objects: vec![],
-                    })
-                } else {
-                    Err(ObjectStoreError::NotFound { path, source })
+        let list_result = py.detach(|| {
+            match rt().block_on(walk_tree(self.inner.clone(), &path, recursive)) {
+                Ok(res) => Ok(res),
+                Err(ObjectStoreError::NotFound { path, source }) => {
+                    if allow_not_found {
+                        Ok(ListResult {
+                            common_prefixes: vec![],
+                            objects: vec![],
+                            extensions: Default::default(),
+                        })
+                    } else {
+                        Err(ObjectStoreError::NotFound { path, source })
+                    }
                 }
+                Err(err) => Err(err),
             }
-            Err(err) => Err(err),
-        }
-        .map_err(PythonError::from)?;
+            .map_err(PythonError::from)
+        })?;
 
         let mut infos = vec![];
         infos.extend(
@@ -265,30 +274,33 @@ impl DeltaFileSystemHandler {
         Ok(infos)
     }
 
-    fn move_file(&self, src: String, dest: String) -> PyResult<()> {
+    fn move_file(&self, src: String, dest: String, py: Python<'_>) -> PyResult<()> {
         let from_path = Self::parse_path(&src);
         let to_path = Self::parse_path(&dest);
         // TODO check the if not exists semantics
-        rt().block_on(self.inner.rename(&from_path, &to_path))
-            .map_err(PythonError::from)?;
+        py.detach(|| {
+            rt().block_on(self.inner.rename(&from_path, &to_path))
+                .map_err(PythonError::from)
+        })?;
         Ok(())
     }
 
-    fn open_input_file(&self, path: String) -> PyResult<ObjectInputFile> {
+    fn open_input_file(&self, path: String, py: Python<'_>) -> PyResult<ObjectInputFile> {
         let size = match &self.known_sizes {
             Some(sz) => sz.get(&path),
             None => None,
         };
 
         let path = Self::parse_path(&path);
-        let file = tokio::task::block_in_place(|| {
-            rt().block_on(ObjectInputFile::try_new(
-                self.inner.clone(),
-                path,
-                size.copied(),
-            ))
-        })
-        .map_err(PythonError::from)?;
+        let file = py
+            .detach(|| {
+                rt().block_on(ObjectInputFile::try_new(
+                    self.inner.clone(),
+                    path,
+                    size.copied(),
+                ))
+            })
+            .map_err(PythonError::from)?;
         Ok(file)
     }
 
@@ -319,12 +331,14 @@ impl DeltaFileSystemHandler {
                 Some(2),
             )?;
         }
-        let file = rt()
-            .block_on(ObjectOutputStream::try_new(
-                self.inner.clone(),
-                path,
-                max_buffer_size,
-            ))
+        let file = py
+            .detach(|| {
+                rt().block_on(ObjectOutputStream::try_new(
+                    self.inner.clone(),
+                    path,
+                    max_buffer_size,
+                ))
+            })
             .map_err(PythonError::from)?;
         Ok(file)
     }
@@ -339,7 +353,7 @@ impl DeltaFileSystemHandler {
 
 // TODO the C++ implementation track an internal lock on all random access files, DO we need this here?
 // TODO add buffer to store data ...
-#[pyclass(weakref, module = "deltalake._internal", skip_from_py_object)]
+#[pyclass(weakref, module = "deltalake._internal")]
 #[derive(Debug, Clone)]
 pub struct ObjectInputFile {
     store: Arc<DynObjectStore>,

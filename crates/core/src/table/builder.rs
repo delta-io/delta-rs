@@ -327,6 +327,31 @@ pub fn parse_table_uri(table_uri: impl AsRef<str>) -> DeltaResult<Url> {
     Ok(url)
 }
 
+/// Creates `path` and any missing parents, then syncs the parent of each new directory.
+///
+/// A new directory entry is durable only after its parent is synced (fsync(2)), so without
+/// this a power loss can drop a new table location whose files were synced (#4934).
+fn create_dir_all_durably(path: &std::path::Path) -> std::io::Result<()> {
+    let path = std::path::absolute(path)?;
+    let existing = path
+        .ancestors()
+        .find(|dir| dir.exists())
+        .map(std::path::Path::to_path_buf);
+    std::fs::create_dir_all(&path)?;
+    // Directories cannot be opened and synced portably; object_store also skips this off Unix.
+    if cfg!(unix) {
+        for dir in path
+            .ancestors()
+            .take_while(|dir| Some(*dir) != existing.as_deref())
+        {
+            if let Some(parent) = dir.parent() {
+                std::fs::File::open(parent)?.sync_all()?;
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Will return an error if the location is not valid. For example,
 /// Creates directories for local paths if they don't exist.
 pub fn ensure_table_uri(table_uri: impl AsRef<str>) -> DeltaResult<Url> {
@@ -338,7 +363,7 @@ pub fn ensure_table_uri(table_uri: impl AsRef<str>) -> DeltaResult<Url> {
     let url = match uri_type {
         UriType::LocalPath(path) => {
             if !path.exists() {
-                std::fs::create_dir_all(&path).map_err(|err| {
+                create_dir_all_durably(&path).map_err(|err| {
                     let msg =
                         format!("Could not create local directory: {table_uri}\nError: {err:?}");
                     DeltaTableError::InvalidTableLocation(msg)

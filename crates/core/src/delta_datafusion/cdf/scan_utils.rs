@@ -4,6 +4,7 @@ use std::sync::Arc;
 use crate::DeltaResult;
 use crate::delta_datafusion::cdf::{CHANGE_TYPE_COL, CdcDataSpec, FileAction, ResolvedPair};
 use crate::delta_datafusion::{get_null_of_arrow_type, to_correct_scalar_value};
+use crate::kernel::Version;
 use arrow_array::{Array, BooleanArray, RecordBatch, RecordBatchOptions};
 use arrow_schema::{DataType, Field, Schema, SchemaRef};
 use chrono::{TimeZone, Utc};
@@ -92,17 +93,26 @@ fn map_action_to_scalar_for_pruning<F: FileAction>(
     }
 }
 
+fn commit_version_scalar(version: Version) -> DeltaResult<ScalarValue> {
+    let version = i64::try_from(version).map_err(|_| {
+        crate::DeltaTableError::generic(format!(
+            "CDF commit version {version} exceeds the signed 64-bit range"
+        ))
+    })?;
+    Ok(ScalarValue::Int64(Some(version)))
+}
+
 pub fn create_spec_partition_values<F: FileAction>(
     spec: &CdcDataSpec<F>,
     action_type: Option<&ScalarValue>,
-) -> Vec<ScalarValue> {
+) -> DeltaResult<Vec<ScalarValue>> {
     let mut spec_partition_values = action_type.cloned().map(|at| vec![at]).unwrap_or_default();
-    spec_partition_values.push(ScalarValue::UInt64(Some(spec.version)));
+    spec_partition_values.push(commit_version_scalar(spec.version)?);
     spec_partition_values.push(ScalarValue::TimestampMillisecond(
         Some(spec.timestamp),
         None,
     ));
-    spec_partition_values
+    Ok(spec_partition_values)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -168,6 +178,7 @@ async fn push_pair_selection(
     }
     let access_plan = access_plan_for_selection(
         selection,
+        true,
         &pair.add.path,
         pair.add.size as u64,
         Arc::clone(&cache),
@@ -177,7 +188,7 @@ async fn push_pair_selection(
 
     let mut part_values = vec![
         ScalarValue::Utf8(Some(change_type.to_string())),
-        ScalarValue::UInt64(Some(pair.version)),
+        commit_version_scalar(pair.version)?,
         ScalarValue::TimestampMillisecond(Some(pair.timestamp), None),
     ];
     part_values.extend_from_slice(table_partition_values);
@@ -426,6 +437,7 @@ fn access_plan_from_treemap(
 
 async fn access_plan_for_selection(
     selection: roaring::RoaringTreemap,
+    keep_marked: bool,
     file_path_str: &str,
     file_size: u64,
     cache: Arc<CachedParquetFileReaderFactory>,
@@ -436,12 +448,14 @@ async fn access_plan_for_selection(
     Ok(access_plan_from_treemap(
         &selection,
         &parquet_metadata,
-        true,
+        keep_marked,
     ))
 }
 
 /// This function is a side effect of having 2 separate types of data at points in the scan
 /// process, but this exists for any actions that aren't paired up add/remove actions.
+/// The deletion vector of such an action marks the rows that are not part of the file, so the
+/// plan reads the unmarked rows.
 pub async fn create_file_scan_plan<F: FileAction>(
     engine: Arc<dyn Engine>,
     file_action: F,
@@ -454,6 +468,7 @@ pub async fn create_file_scan_plan<F: FileAction>(
         return Ok(Some(
             access_plan_for_selection(
                 tree_map,
+                false,
                 &file_action.path(),
                 file_action.size()? as u64,
                 cache,
@@ -472,6 +487,16 @@ mod tests {
     use datafusion::logical_expr::{col, lit};
     use datafusion::prelude::SessionContext;
     use std::collections::HashMap;
+
+    #[test]
+    fn cdf_partition_values_check_signed_version_range() {
+        let spec = CdcDataSpec::<Add>::new(i64::MAX as u64, 0, vec![]);
+        let values = create_spec_partition_values(&spec, None).unwrap();
+        assert_eq!(values[0], ScalarValue::Int64(Some(i64::MAX)));
+
+        let spec = CdcDataSpec::<Add>::new(i64::MAX as u64 + 1, 0, vec![]);
+        assert!(create_spec_partition_values(&spec, None).is_err());
+    }
 
     /// A constant `false` pruning predicate over an empty schema.
     fn constant_false_predicate() -> PartitionPruningPredicate {
