@@ -315,7 +315,7 @@ impl Snapshot {
                 table_schema.clone(),
             )?;
             let batch = evaluator.evaluate_arrow(batch.clone())?;
-            Ok(batch.normalize(".", None)?)
+            Ok(flatten_record_batch(&batch)?)
         });
 
         coalesce_batches(evaluated_batches)
@@ -347,7 +347,7 @@ impl Snapshot {
             let file = add_missing_stats_parsed(file, input_arrow_schema.as_ref())?;
             let batch = evaluator.evaluate_arrow(file)?;
             if flatten {
-                Ok(batch.normalize(".", None)?)
+                Ok(flatten_record_batch(&batch)?)
             } else {
                 Ok(batch)
             }
@@ -443,7 +443,7 @@ impl Snapshot {
         let empty_batch = RecordBatch::new_empty(Arc::new(arrow_schema));
 
         if flatten {
-            Ok(empty_batch.normalize(".", None)?)
+            Ok(flatten_record_batch(&empty_batch)?)
         } else {
             Ok(empty_batch)
         }
@@ -494,6 +494,64 @@ fn add_missing_stats_parsed(
         Arc::new(ArrowSchema::new(fields)),
         columns,
     )?)
+}
+
+/// Flatten nested struct columns with `.` separators and propagate parent struct nullability
+/// to flattened leaf fields.
+///
+/// `RecordBatch::normalize` relies on `StructArray::flatten`, which only marks child fields
+/// nullable when the batch's runtime struct array has a null buffer. Propagating schema-level
+/// nullability keeps flattened schemas identical across batches with and without nulls so
+/// `BatchCoalescer` and `concat_batches` do not fail on mixed commits.
+fn flatten_record_batch(batch: &RecordBatch) -> Result<RecordBatch, arrow::error::ArrowError> {
+    let normalized = batch.normalize(".", None)?;
+    let mut expected_nullable = Vec::with_capacity(normalized.num_columns());
+    collect_flattened_nullability(batch.schema().fields(), false, &mut expected_nullable);
+    debug_assert_eq!(expected_nullable.len(), normalized.num_columns());
+
+    let needs_update = normalized
+        .schema()
+        .fields()
+        .iter()
+        .zip(&expected_nullable)
+        .any(|(field, &nullable)| !field.is_nullable() && nullable);
+    if !needs_update {
+        return Ok(normalized);
+    }
+
+    let fields: Vec<_> = normalized
+        .schema()
+        .fields()
+        .iter()
+        .zip(expected_nullable)
+        .map(|(field, nullable)| {
+            if !field.is_nullable() && nullable {
+                Arc::new(field.as_ref().clone().with_nullable(true))
+            } else {
+                Arc::clone(field)
+            }
+        })
+        .collect();
+    let schema = Arc::new(ArrowSchema::new_with_metadata(
+        fields,
+        normalized.schema().metadata().clone(),
+    ));
+    RecordBatch::try_new(schema, normalized.columns().to_vec())
+}
+
+fn collect_flattened_nullability(
+    fields: &arrow::datatypes::Fields,
+    ancestor_nullable: bool,
+    out: &mut Vec<bool>,
+) {
+    for field in fields {
+        let nullable = ancestor_nullable || field.is_nullable();
+        if let arrow::datatypes::DataType::Struct(children) = field.data_type() {
+            collect_flattened_nullability(children, nullable, out);
+        } else {
+            out.push(nullable);
+        }
+    }
 }
 
 /// Coalesce many small [RecordBatch]es into fewer, larger ones.
