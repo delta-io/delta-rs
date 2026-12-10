@@ -1175,7 +1175,9 @@ async fn create_merge_plan_with_deleted_rows_ratio(
         planner_stats,
         task_parameters: Arc::new(MergeTaskParameters {
             file_schema,
-            writer_properties: writer_properties.apply_table_stats(snapshot.table_configuration()),
+            writer_properties: writer_properties
+                .apply_table_stats(snapshot.table_configuration())
+                .apply_table_format(snapshot.table_configuration())?,
             input_parameters,
             upload_budget,
         }),
