@@ -154,6 +154,7 @@ class RawDeltaTable:
         writer_properties: WriterProperties | None,
         commit_properties: CommitProperties | None,
         post_commithook_properties: PostCommitHookProperties | None,
+        max_input_bytes_per_bin: int | None,
     ) -> str: ...
     def add_columns(
         self,

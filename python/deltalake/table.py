@@ -2895,6 +2895,7 @@ class TableOptimizer:
         *args: Any,
         commit_properties: CommitProperties | None = None,
         post_commithook_properties: PostCommitHookProperties | None = None,
+        max_input_bytes_per_bin: int | None = None,
     ) -> dict[str, Any]:
         """
         Reorders the data using a Z-order curve to improve data skipping.
@@ -2914,10 +2915,17 @@ class TableOptimizer:
             max_temp_directory_size: the maximum disk space for temporary spill files. If not specified, uses DataFusion's default.
             min_commit_interval: minimum interval in seconds or as timedeltas before a new commit is
                                     created. Interval is useful for long running executions. Set to 0 or timedelta(0), if you
-                                    want a commit per partition.
+                                    want a commit per partition, or per bin when ``max_input_bytes_per_bin`` is set.
             writer_properties: Pass writer properties to the Rust parquet writer.
             commit_properties: properties of the transaction commit. If None, default values are used.
             post_commithook_properties: properties for the post commit hook. If None, default values are used.
+            max_input_bytes_per_bin: if set, Z-order each partition in bins of at most this many input bytes
+                                    instead of all at once. Each bin is sorted on its own, so bins can cover
+                                    overlapping key ranges. Up to ``max_concurrent_tasks`` bins are sorted at
+                                    the same time, so lower it as well if memory is the constraint. Fails if a
+                                    single file is larger than this limit. With ``min_commit_interval`` set, earlier
+                                    bins of a partition may be committed before a later bin fails, leaving the
+                                    partition partly Z-ordered until the next run.
 
         Returns:
             optimize metrics
@@ -2963,6 +2971,7 @@ class TableOptimizer:
             writer_properties,
             commit_properties,
             post_commithook_properties,
+            max_input_bytes_per_bin,
         )
         self.table.update_incremental()
         return json.loads(metrics)
