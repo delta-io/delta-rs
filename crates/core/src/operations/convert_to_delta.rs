@@ -1331,4 +1331,83 @@ mod tests {
         let state = table.snapshot().unwrap();
         assert_eq!(state.log_data().num_files(), 1);
     }
+
+    async fn convert_wide_parquet_and_read_stats(
+        num_cols: usize,
+        indexed_cols_cfg: Option<&str>,
+    ) -> serde_json::Value {
+        use arrow::array::{ArrayRef, Int64Array};
+
+        let temp_dir = tempdir().expect("Failed to create temp directory");
+        let parquet_path = temp_dir.path().join("wide.parquet");
+
+        let col_names: Vec<String> = (0..num_cols).map(|i| format!("c{i:02}")).collect();
+        let schema = Arc::new(ArrowSchema::new(
+            col_names
+                .iter()
+                .map(|name| ArrowField::new(name, ArrowDataType::Int64, true))
+                .collect::<Vec<_>>(),
+        ));
+        let columns: Vec<ArrayRef> = (0..num_cols)
+            .map(|i| Arc::new(Int64Array::from(vec![Some(i as i64)])) as ArrayRef)
+            .collect();
+        let batch = RecordBatch::try_new(schema.clone(), columns).unwrap();
+
+        let file = File::create(&parquet_path).unwrap();
+        let mut writer = ArrowWriter::try_new(file, schema, None).unwrap();
+        writer.write(&batch).unwrap();
+        writer.close().unwrap();
+
+        let mut builder =
+            ConvertToDeltaBuilder::new().with_location(temp_dir.path().to_str().unwrap());
+        if let Some(val) = indexed_cols_cfg {
+            builder = builder.with_configuration([(
+                "delta.dataSkippingNumIndexedCols".to_string(),
+                Some(val.to_string()),
+            )]);
+        }
+        let table = builder.await.expect("Failed to convert to Delta table");
+
+        let files: Vec<_> = table
+            .snapshot()
+            .unwrap()
+            .snapshot()
+            .file_views(&table.log_store(), None)
+            .try_collect()
+            .await
+            .unwrap();
+        assert_eq!(files.len(), 1);
+        serde_json::from_str(&files[0].stats().unwrap()).unwrap()
+    }
+
+    #[tokio::test]
+    async fn test_convert_to_delta_num_indexed_cols_all_columns() {
+        let stats = convert_wide_parquet_and_read_stats(40, Some("-1")).await;
+        for stat_key in ["minValues", "maxValues", "nullCount"] {
+            let len = stats[stat_key].as_object().unwrap().len();
+            assert_eq!(
+                len, 40,
+                "expected 40 columns in {stat_key} for -1, got {len}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn test_convert_to_delta_num_indexed_cols_explicit_default_and_malformed() {
+        for (cfg, expected) in [
+            (Some("40"), 40),
+            (None, 32),
+            (Some("-2"), 32),
+            (Some("not-an-int"), 32),
+        ] {
+            let stats = convert_wide_parquet_and_read_stats(40, cfg).await;
+            for stat_key in ["minValues", "maxValues", "nullCount"] {
+                let len = stats[stat_key].as_object().unwrap().len();
+                assert_eq!(
+                    len, expected,
+                    "cfg={cfg:?}: expected {expected} columns in {stat_key}, got {len}"
+                );
+            }
+        }
+    }
 }
