@@ -841,7 +841,8 @@ impl RawDeltaTable {
         min_commit_interval = None,
         writer_properties=None,
         commit_properties=None,
-        post_commithook_properties=None
+        post_commithook_properties=None,
+        max_deleted_rows_ratio=None
     ))]
     #[allow(clippy::too_many_arguments)]
     pub fn compact_optimize(
@@ -856,6 +857,7 @@ impl RawDeltaTable {
         writer_properties: Option<PyWriterProperties>,
         commit_properties: Option<PyCommitProperties>,
         post_commithook_properties: Option<PyPostCommitHookProperties>,
+        max_deleted_rows_ratio: Option<f64>,
     ) -> PyResult<String> {
         let (table, metrics) = py.detach(|| {
             let table = self._table.lock().map_err(to_rt_err)?.clone();
@@ -880,6 +882,9 @@ impl RawDeltaTable {
             }
             if let Some(commit_interval) = min_commit_interval {
                 cmd = cmd.with_min_commit_interval(time::Duration::from_secs(commit_interval));
+            }
+            if let Some(ratio) = max_deleted_rows_ratio {
+                cmd = cmd.with_max_deleted_rows_ratio(ratio);
             }
 
             if let Some(writer_props) = writer_properties {
