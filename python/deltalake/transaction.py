@@ -5,6 +5,7 @@ from dataclasses import dataclass
 from typing import Any, Literal
 
 from deltalake import Schema
+from deltalake._internal import DeletionVectorDescriptor as DeletionVectorDescriptor
 from deltalake._internal import RemoveAction as RemoveAction
 from deltalake._internal import Transaction as Transaction
 from deltalake._internal import (
@@ -15,12 +16,34 @@ from deltalake._util import deprecate_positional_commit_args
 
 @dataclass
 class AddAction:
+    """Register a data file that is already at the table location.
+
+    Parameters
+    ----------
+    path
+        Path of the data file.
+    size
+        Data file size in bytes.
+    partition_values
+        Partition column names and their values, if the table is partitioned.
+    modification_time
+        File modification time in milliseconds since the Unix epoch.
+    data_change
+        Whether the action changes the logical contents of the table.
+    stats
+        Per-file statistics as JSON. Include the physical row count in
+        `numRecords` when supplying a deletion vector.
+    deletion_vector
+        Optional descriptor for a deletion vector supplied by the caller.
+    """
+
     path: str
     size: int
     partition_values: Mapping[str, str | None]
     modification_time: int
     data_change: bool
     stats: str
+    deletion_vector: DeletionVectorDescriptor | None = None
 
 
 @dataclass(init=True)

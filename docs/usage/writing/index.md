@@ -34,6 +34,24 @@ partition columns. This is only supported for full table overwrites. Overwrites
 that use a `predicate` (also known as `replaceWhere`) must keep the existing
 partition columns because they replace only a subset of the table.
 
+## Committing files from an external writer
+
+Use `DeltaTable.create_write_transaction` to commit file actions for data files
+that are already at the table location. Import `AddAction`, `RemoveAction`, and
+`DeletionVectorDescriptor` from [`deltalake.transaction`](../../api/transaction.md).
+
+To replace a file's deletion vector, commit a remove for its current logical
+file and an add for the same path with the new descriptor. An omitted remove
+descriptor is filled in from the current file. An explicit descriptor must
+match the live file's deletion vector ID. The supplied actions can add each
+path once and remove it once. An explicit add and remove for the same path
+must refer to different logical files.
+
+Adding a file with a deletion vector requires the `deletionVectors` table
+feature, `delta.enableDeletionVectors=true`, and the physical row count in the
+add action's `stats.numRecords`. Supply the descriptor for an existing vector
+or inline bitmap.
+
 ## Generated column expressions
 
 delta-rs evaluates generated column expressions using
