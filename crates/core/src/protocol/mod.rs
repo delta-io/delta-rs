@@ -514,6 +514,12 @@ impl DeltaOperation {
             {
                 true
             }
+            // Create-or-replace removes every file it read, so is treated the same
+            // as a delete or update without a predicate.
+            Self::Create {
+                mode: SaveMode::Overwrite,
+                ..
+            } => true,
             _ => false,
         }
     }
