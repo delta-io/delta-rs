@@ -2096,18 +2096,30 @@ mod tests {
             .expect("fixture must have one deletion vector mask");
 
         let duplicate_file_id = "duplicate".to_string();
-        let source_url = url::Url::parse(&format!(
-            "{}{}",
-            source_config.object_store_url.as_str(),
-            original_file.object_meta.location.as_ref()
-        ))?;
+        // Planned locations are relative to the table root. The duplicate has to live
+        // under that root so the scan's prefixed store can read it.
+        let table_root = table.table_url().clone();
+        let source_url = table_root
+            .join(original_file.object_meta.location.as_ref())
+            .map_err(|err| std::io::Error::other(err.to_string()))?;
         let source_path = source_url.to_file_path().map_err(|_| {
             std::io::Error::other(format!("fixture requires a file URL: {source_url}"))
         })?;
-        let temp_dir = tempfile::tempdir()?;
-        let duplicate_path = temp_dir.path().join("duplicate.parquet");
+        let duplicate_url = table_root
+            .join("duplicate.parquet")
+            .map_err(|err| std::io::Error::other(err.to_string()))?;
+        let duplicate_path = duplicate_url.to_file_path().map_err(|_| {
+            std::io::Error::other(format!("fixture requires a file URL: {duplicate_url}"))
+        })?;
         std::fs::copy(&source_path, &duplicate_path)?;
-        let duplicate_location = object_store::path::Path::from_filesystem_path(&duplicate_path)?;
+        struct RemoveFile<'a>(&'a std::path::Path);
+        impl Drop for RemoveFile<'_> {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_file(self.0);
+            }
+        }
+        let _cleanup = RemoveFile(&duplicate_path);
+        let duplicate_location = object_store::path::Path::from("duplicate.parquet");
 
         let mut duplicate_file = original_file.clone();
         duplicate_file.object_meta.location = duplicate_location.clone();
@@ -2546,10 +2558,9 @@ mod tests {
             .runtime_env()
             .cache_manager
             .get_file_metadata_cache();
-        let dv_path =
-            object_store::path::Path::from_filesystem_path(fixture.path().join("part-0.parquet"))?;
-        let non_dv_path =
-            object_store::path::Path::from_filesystem_path(fixture.path().join("part-1.parquet"))?;
+        // Cache keys are the planned object locations, relative to the table root.
+        let dv_path = object_store::path::Path::from("part-0.parquet");
+        let non_dv_path = object_store::path::Path::from("part-1.parquet");
         assert!(runtime_cache.get(&dv_path).is_none());
         assert!(runtime_cache.get(&non_dv_path).is_some());
         Ok(())
