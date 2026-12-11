@@ -31,7 +31,7 @@ never keys or credentials. Key material for each data file lives in the file's o
 key metadata.
 
 `footer_key` is always required: Parquet encrypts the footer with it, or signs the footer with
-it under `plaintext_footer`. There is no footer-less mode. An encrypted footer hides which
+it under `plaintext_footer`. An encrypted footer hides which
 columns are encrypted and the Parquet-level statistics. This is stricter than the RFC, which
 lets a table keep `kms_id` and `kms_configuration` after its footer key was unset, meaning
 encryption was turned off; delta-rs refuses such a table rather than treat it as plaintext.
