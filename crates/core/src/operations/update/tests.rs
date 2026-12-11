@@ -262,7 +262,7 @@ async fn test_update_non_partition() {
 
     let last_commit = table.last_commit().await.unwrap();
     let parameters = last_commit.operation_parameters.clone().unwrap();
-    assert_eq!(parameters["predicate"], json!("modified = '2021-02-03'"));
+    assert_eq!(parameters["predicate"], json!("`modified` = '2021-02-03'"));
 
     let expected = vec![
         "+----+-------+------------+",
