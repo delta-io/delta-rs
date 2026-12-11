@@ -514,8 +514,8 @@ impl DeltaOperation {
             {
                 true
             }
-            // Create-or-replace removes every file it read; a file appended concurrently
-            // would survive under the new metadata (and its encryption configuration).
+            // Create-or-replace removes every file it read, so is treated the same
+            // as a delete or update without a predicate.
             Self::Create {
                 mode: SaveMode::Overwrite,
                 ..
