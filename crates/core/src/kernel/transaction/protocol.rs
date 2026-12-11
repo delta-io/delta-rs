@@ -1298,6 +1298,7 @@ mod tests {
             matches!(err, TransactionError::UnsupportedTableFeatures(_)),
             "{err}"
         );
+        // A Create with encryption configured is allowed if no files are added
         checker
             .can_create(&[Action::Metadata(metadata.clone())], &create)
             .unwrap();
