@@ -573,7 +573,23 @@ impl DeltaScan {
 
     /// Restrict reads to Add action paths. File metadata comes from the scan snapshot.
     pub fn with_adds(self, adds: impl IntoIterator<Item = Add>) -> Self {
-        self.with_file_selection(FileSelection::from_adds(adds))
+        let adds: Vec<Add> = adds.into_iter().collect();
+        // If the cached file list has all selected files, replay only those files.
+        let seed_rows = self
+            .snapshot
+            .snapshot()
+            .materialized_files()
+            .and_then(|files| {
+                let row_by_path = files.row_by_path();
+                adds.iter()
+                    .map(|add| row_by_path.get(&add.path).copied())
+                    .collect::<Option<Vec<_>>>()
+            });
+        let scan = match seed_rows {
+            Some(seed_rows) => self.with_seed_rows(seed_rows),
+            None => self,
+        };
+        scan.with_file_selection(FileSelection::from_adds(adds))
     }
 
     /// Restrict reads to file paths.
@@ -2340,6 +2356,35 @@ mod tests {
         let returned_rows = batches.iter().map(|batch| batch.num_rows()).sum::<usize>();
         assert_eq!(returned_rows, expected_raw_rows - deleted_rows);
 
+        Ok(())
+    }
+
+    /// `with_adds` replays only the selected files, also through the builder.
+    /// If a selected file is not in the snapshot, it replays all files.
+    #[tokio::test]
+    async fn test_with_adds_seeds_the_selected_files() -> TestResult {
+        let table = TestTables::Simple.table_builder()?.load().await?;
+        let snapshot = table.snapshot()?.snapshot().clone();
+        let adds: Vec<_> = snapshot
+            .try_log_data()?
+            .iter()
+            .map(|f| f.to_add())
+            .collect();
+        let provider = DeltaScan::builder()
+            .with_eager_snapshot(snapshot.clone())
+            .with_adds(adds[..2].to_vec())
+            .build()
+            .await?;
+        assert_eq!(provider.seed_rows.as_deref().map(<[_]>::len), Some(2));
+
+        let mut missing = adds[0].clone();
+        missing.path = "missing.parquet".to_string();
+        let provider = DeltaScan::builder()
+            .with_eager_snapshot(snapshot)
+            .with_adds([missing])
+            .build()
+            .await?;
+        assert!(provider.seed_rows.is_none());
         Ok(())
     }
 

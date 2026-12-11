@@ -163,6 +163,7 @@ impl MaterializedFilesWire {
             scope,
             existing_predicate: None,
             batches: deserialize_batches(self.batches)?.into(),
+            row_by_path: Default::default(),
         };
 
         Ok(Some(materialized_files))
