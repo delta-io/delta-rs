@@ -62,7 +62,7 @@ Encryption is set when a table is created and is frozen after that. Every commit
 | Turn encryption on or off for an existing table                  | No                                          |
 | Change `kms_id`, `footer_key`, `plaintext_footer` or `column_keys` | No                                       |
 | Restore to a version with a different configuration              | No                                          |
-| Create a table from existing data files with encryption          | No, the files are plaintext                 |
+| Create a table from existing data files with encryption          | No, not supported                           |
 
 Configurations are compared as parsed values, so reordering `column_keys` or spelling the
 `plaintext_footer` default is not a change.

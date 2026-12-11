@@ -471,8 +471,8 @@ impl WriteBuilder {
         if let Some(key) = changed {
             return Err(DeltaTableError::Generic(format!(
                 "'{key}' was given in the write configuration with a value that differs \
-                 from the table's, but a write does not change the configuration of an \
-                 existing table; to change its encryption, recreate it with \
+                 from the table's, but a write cannot change the encryption configuration of \
+                 an existing table; to change its encryption, recreate it with \
                  create-or-replace, or write to a new table"
             )));
         }

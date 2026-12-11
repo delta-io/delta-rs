@@ -947,7 +947,7 @@ mod tests {
         }
     }
 
-    /// Files registered at creation are plaintext, so they cannot be committed as encrypted.
+    /// Creating an encrypted table from existing data files is not supported.
     #[tokio::test]
     async fn create_with_existing_files_rejects_encryption() {
         use crate::kernel::{Action, Add};

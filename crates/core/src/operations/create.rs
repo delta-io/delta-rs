@@ -356,12 +356,12 @@ impl CreateBuilder {
             &[], // delta-rs does not create clustered tables
             &mut configuration,
         )? {
-            // Files registered at creation (CONVERT TO DELTA) are plaintext, so they cannot
-            // be committed under an encrypted configuration.
+            // Creating an encrypted table from existing data files (CONVERT TO DELTA) is
+            // not supported: whether those files are encrypted to match is not checked.
             if self.actions.iter().any(|a| matches!(a, Action::Add(_))) {
                 return Err(DeltaTableError::Generic(
-                    "Invalid table encryption configuration: encryption cannot be configured \
-                     on a table created from existing data files, which are not encrypted"
+                    "Invalid table encryption configuration: creating an encrypted table \
+                     from existing data files is not supported"
                         .to_string(),
                 ));
             }
