@@ -654,47 +654,21 @@ struct SelectedFileScanFactory {
     snapshot: EagerSnapshot,
     log_store: LogStoreRef,
     scan_config: DeltaScanConfig,
-    row_by_path: Arc<HashMap<String, (usize, usize)>>,
 }
 
 impl SelectedFileScanFactory {
     fn new(snapshot: &EagerSnapshot, log_store: LogStoreRef, scan_config: DeltaScanConfig) -> Self {
-        let row_by_path = snapshot
-            .snapshot()
-            .materialized_files()
-            .into_iter()
-            .flat_map(|materialized_files| materialized_files.batches.iter().enumerate())
-            .flat_map(|(batch_index, batch)| {
-                (0..batch.num_rows()).map(move |row| {
-                    let path = LogicalFileView::new(batch.clone(), row).path().into_owned();
-                    (path, (batch_index, row))
-                })
-            })
-            .collect();
         Self {
             snapshot: snapshot.clone(),
             log_store,
             scan_config,
-            row_by_path: Arc::new(row_by_path),
         }
     }
 
     fn provider_for(&self, files: &MergeBin) -> Result<DeltaScanNext, DeltaTableError> {
         let provider = DeltaScanNext::new(self.snapshot.clone(), self.scan_config.clone())?
             .with_log_store(self.log_store.clone());
-        let provider = match self.seed_rows(files) {
-            Some(seed_rows) => provider.with_seed_rows(seed_rows),
-            None => provider,
-        };
         Ok(provider.with_adds(files.iter().cloned()))
-    }
-
-    /// Positions of the bin's files, or `None` if one is not materialized.
-    fn seed_rows(&self, files: &MergeBin) -> Option<Vec<(usize, usize)>> {
-        files
-            .iter()
-            .map(|add| self.row_by_path.get(&add.path).copied())
-            .collect()
     }
 }
 
@@ -1637,13 +1611,17 @@ mod compact_planner_tests {
             SelectedFileScanFactory::new(snapshot, table.log_store(), DeltaScanConfig::default());
         let bin = MergeBin::from_file(bin_file.clone());
         let provider = factory.provider_for(&bin)?;
+        let seed_rows = provider.seed_rows().expect("bin seed").to_vec();
 
         // Request both files so the bin's seed alone determines which rows are visible.
         let selection = FileSelection::from_adds(adds)
             .with_missing_file_policy(MissingSelectedFilePolicy::Ignore);
+        let provider = provider
+            .with_file_selection(selection)
+            .with_seed_rows(seed_rows);
         let batches = create_session()
             .into_inner()
-            .read_table(Arc::new(provider.with_file_selection(selection)))?
+            .read_table(Arc::new(provider))?
             .select_columns(&["x"])?
             .collect()
             .await?;
