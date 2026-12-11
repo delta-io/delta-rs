@@ -27,7 +27,7 @@
 //!     })?
 //!     .await?
 //! ````
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt::Debug;
 use std::ops::Deref;
 use std::sync::Arc;
@@ -90,8 +90,8 @@ use crate::delta_datafusion::{Expression, into_expr, maybe_into_expr};
 use crate::kernel::schema::cast::{merge_arrow_field, merge_arrow_schema};
 use crate::kernel::transaction::{CommitBuilder, CommitProperties, PROTOCOL};
 use crate::kernel::{
-    Action, ActiveAddOptions, AddStatsPolicy, EagerSnapshot, StructTypeExt, new_metadata,
-    resolve_snapshot,
+    Action, ActiveAddOptions, AddStatsPolicy, DataCheck as _, EagerSnapshot, MetadataExt,
+    StructTypeExt, new_metadata, resolve_snapshot,
 };
 use crate::logstore::with_operation;
 use crate::logstore::{LogStore, LogStoreRef};
@@ -100,9 +100,7 @@ use crate::operations::common::assignment::{Assignments, resolve_assignment_key}
 use crate::operations::common::cast_expr;
 use crate::operations::merge::barrier::find_node;
 use crate::operations::write::execution::write_execution_plan_v2;
-use crate::operations::write::generated_columns::{
-    add_generated_columns, add_missing_generated_columns, gc_is_enabled,
-};
+use crate::operations::write::generated_columns::{gc_is_enabled, recompute_generated_columns};
 use crate::protocol::{DeltaOperation, MergePredicate};
 use crate::table::state::DeltaTableState;
 use crate::{DeltaResult, DeltaTable, DeltaTableError};
@@ -846,7 +844,7 @@ fn build_merge_barrier_validation_plan(
 #[tracing::instrument(skip_all, fields(operation = "merge", version = snapshot.version(), table_uri = %log_store.root_url()))]
 async fn execute(
     predicate: Expression,
-    mut source: DataFrame,
+    source: DataFrame,
     log_store: LogStoreRef,
     snapshot: EagerSnapshot,
     state: SessionState,
@@ -898,18 +896,11 @@ async fn execute(
         None => TableReference::bare(UNNAMED_TABLE),
     };
 
-    let mut generated_col_exp = None;
-    let mut missing_generated_col = None;
-
-    if gc_is_enabled(&snapshot) {
-        let generated_col_expressions = snapshot.schema().get_generated_columns()?;
-        let (source_with_gc, missing_generated_columns) =
-            add_missing_generated_columns(source, &generated_col_expressions)?;
-
-        source = source_with_gc;
-        generated_col_exp = Some(generated_col_expressions);
-        missing_generated_col = Some(missing_generated_columns);
-    }
+    let generated_col_exp = if gc_is_enabled(&snapshot) {
+        Some(snapshot.schema().get_generated_columns()?)
+    } else {
+        None
+    };
     // This is only done to provide the source columns with a correct table reference. Just renaming the columns does not work
     let source = LogicalPlanBuilder::scan(
         source_name.clone(),
@@ -1172,11 +1163,14 @@ async fn execute(
         new_schema = Some(schema.clone());
         let schema_struct: StructType = schema.try_into_kernel()?;
         if &schema_struct != snapshot.schema().as_ref() {
-            let action = Action::Metadata(new_metadata(
-                &schema_struct,
-                current_metadata.partition_columns(),
-                snapshot.metadata().configuration(),
-            )?);
+            let action = Action::Metadata(
+                new_metadata(
+                    &schema_struct,
+                    current_metadata.partition_columns(),
+                    snapshot.metadata().configuration(),
+                )?
+                .with_format_options(snapshot.metadata().format_options())?,
+            );
             schema_action = Some(action);
         }
     }
@@ -1308,6 +1302,15 @@ async fn execute(
     let mut write_projection = Vec::new();
     let mut write_projection_with_cdf = Vec::new();
 
+    let generated_column_names: HashSet<String> = generated_col_exp
+        .iter()
+        .flatten()
+        .map(|generated_column| generated_column.get_name().to_string())
+        .collect();
+    // For each generated column that an update or insert clause doesn't set, the column that
+    // flags the rows to compute it in
+    let mut recompute_columns: Vec<(String, String)> = Vec::new();
+
     let schema = if let Some(schema) = new_schema {
         Arc::new(schema.try_into_kernel()?)
     } else {
@@ -1327,6 +1330,10 @@ async fn execute(
         let mut null_target_column = None;
 
         let name = delta_field.name();
+        let is_generated = generated_column_names.contains(name);
+        // The update and insert clauses that don't set this generated column, so it is computed
+        let mut recompute_when = Vec::new();
+        let mut recompute_then = Vec::new();
         let kernel_arrow_type: DataType = delta_field.data_type().try_into_arrow()?;
         let mut cast_type: DataType = target_arrow_schema
             .field_with_name(name)
@@ -1383,6 +1390,16 @@ async fn execute(
             } else {
                 &target_type
             };
+            if is_generated
+                && matches!(
+                    operation_type,
+                    OperationType::Update | OperationType::Insert
+                )
+                && !operations.sets_column(name)
+            {
+                recompute_when.push(lit(idx as i32));
+                recompute_then.push(lit(true));
+            }
             let op: Expr = operations
                 .column_value(name, value_type, current, safe_cast)?
                 .unwrap_or_else(unassigned);
@@ -1446,9 +1463,32 @@ async fn execute(
             .alias(delta_field.name()),
         );
         new_columns.push((name, case));
+
+        if !recompute_when.is_empty() {
+            let recompute_name = "__delta_rs_recompute_".to_owned() + delta_field.name();
+            let recompute = CaseBuilder::new(
+                Some(Box::new(col(OPERATION_COLUMN))),
+                recompute_when,
+                recompute_then,
+                Some(Box::new(lit(false))),
+            )
+            .end()?;
+            new_columns.push((recompute_name.clone(), recompute));
+            recompute_columns.push((delta_field.name().to_string(), recompute_name));
+        }
     }
 
     write_projection_with_cdf.push(col("_change_type"));
+    for (_, recompute_name) in &recompute_columns {
+        let recompute = Expr::Column(Column::from_name(recompute_name));
+        write_projection.push(recompute.clone());
+        // The preimage of an update keeps the target's value
+        write_projection_with_cdf.push(
+            recompute
+                .and(col(CDC_COLUMN_NAME).not_eq(lit("update_preimage")))
+                .alias(recompute_name),
+        );
+    }
 
     let mut insert_when = Vec::with_capacity(ops.len());
     let mut insert_then = Vec::with_capacity(ops.len());
@@ -1586,6 +1626,11 @@ async fn execute(
                 .iter()
                 .map(|name| Expr::Column(Column::from_name(name.clone()))),
         );
+        fields.extend(
+            recompute_columns
+                .iter()
+                .map(|(_, name)| Expr::Column(Column::from_name(name.clone()))),
+        );
 
         LogicalPlanBuilder::from(new_columns)
             .project(fields)?
@@ -1679,15 +1724,26 @@ async fn execute(
             .select(write_projection)?
     };
 
-    if let Some(generated_col_expressions) = generated_col_exp
-        && let Some(missing_generated_columns) = missing_generated_col
-    {
-        projected = add_generated_columns(
-            projected,
-            &generated_col_expressions,
-            &missing_generated_columns,
-            &state,
-        )?;
+    if let Some(generated_col_expressions) = &generated_col_exp {
+        for (name, recompute_name) in &recompute_columns {
+            let generated_columns: Vec<_> = generated_col_expressions
+                .iter()
+                .filter(|generated_column| generated_column.get_name() == name)
+                .cloned()
+                .collect();
+            let plan = recompute_generated_columns(
+                &state,
+                projected.into_unoptimized_plan(),
+                &generated_columns,
+                Expr::Column(Column::from_name(recompute_name)).is_true(),
+            )?;
+            projected = DataFrame::new(state.clone(), plan);
+        }
+        let recompute_columns: Vec<Column> = recompute_columns
+            .iter()
+            .map(|(_, recompute_name)| Column::from_name(recompute_name))
+            .collect();
+        projected = projected.drop_columns(&recompute_columns)?;
     }
 
     let merge_final = &projected.into_unoptimized_plan();
@@ -8229,6 +8285,249 @@ mod tests {
 
         assert_batches_sorted_eq! {[
         "+----+-------+------------+--------------+-----------------+", "| id | value | modified   | _change_type | _commit_version |", "+----+-------+------------+--------------+-----------------+", "| D  | 100   | 2021-02-02 | delete       | 2               |", "| A  | 1     | 2021-02-01 | insert       | 1               |", "| B  | 10    | 2021-02-01 | insert       | 1               |", "| C  | 10    | 2021-02-02 | insert       | 1               |", "| D  | 100   | 2021-02-02 | insert       | 1               |", "+----+-------+------------+--------------+-----------------+", ], &batches }
+    }
+
+    async fn generated_column_table() -> DeltaTable {
+        let table = DeltaTable::new_in_memory()
+            .create()
+            .with_columns([
+                StructField::new("id", DataType::LONG, true),
+                StructField::new("x", DataType::LONG, true),
+                StructField::new("y", DataType::LONG, true).with_metadata([(
+                    "delta.generationExpression",
+                    delta_kernel::schema::MetadataValue::String("x * 2".to_string()),
+                )]),
+            ])
+            .await
+            .unwrap();
+
+        let batch = RecordBatch::try_from_iter([
+            (
+                "id",
+                Arc::new(arrow::array::Int64Array::from(vec![1, 2])) as ArrayRef,
+            ),
+            (
+                "x",
+                Arc::new(arrow::array::Int64Array::from(vec![5, 7])) as ArrayRef,
+            ),
+        ])
+        .unwrap();
+        table.write(vec![batch]).await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn test_merge_update_recomputes_generated_column() {
+        let table = generated_column_table().await;
+
+        let batch = RecordBatch::try_from_iter([
+            (
+                "id",
+                Arc::new(arrow::array::Int64Array::from(vec![1])) as ArrayRef,
+            ),
+            (
+                "x",
+                Arc::new(arrow::array::Int64Array::from(vec![10])) as ArrayRef,
+            ),
+        ])
+        .unwrap();
+        let source = SessionContext::new().read_batch(batch).unwrap();
+
+        let (table, _) = table
+            .merge(source, "target.id = source.id")
+            .with_source_alias("source")
+            .with_target_alias("target")
+            .when_matched_update(|update| update.update("x", "source.x"))
+            .unwrap()
+            .await
+            .unwrap();
+
+        assert_batches_sorted_eq!(
+            &[
+                "+----+----+----+",
+                "| id | x  | y  |",
+                "+----+----+----+",
+                "| 1  | 10 | 20 |",
+                "| 2  | 7  | 14 |",
+                "+----+----+----+",
+            ],
+            &get_data(&table).await
+        );
+    }
+
+    #[tokio::test]
+    async fn test_merge_update_recomputes_generated_column_in_source() {
+        let table = generated_column_table().await;
+
+        // The source has a `y` column, but the update clause doesn't set it.
+        let batch = RecordBatch::try_from_iter([
+            (
+                "id",
+                Arc::new(arrow::array::Int64Array::from(vec![1, 3])) as ArrayRef,
+            ),
+            (
+                "x",
+                Arc::new(arrow::array::Int64Array::from(vec![10, 4])) as ArrayRef,
+            ),
+            (
+                "y",
+                Arc::new(arrow::array::Int64Array::from(vec![20, 8])) as ArrayRef,
+            ),
+        ])
+        .unwrap();
+        let source = SessionContext::new().read_batch(batch).unwrap();
+
+        let (table, _) = table
+            .merge(source, "target.id = source.id")
+            .with_source_alias("source")
+            .with_target_alias("target")
+            .when_matched_update(|update| update.update("x", "source.x"))
+            .unwrap()
+            .when_not_matched_insert(|insert| {
+                insert
+                    .set("id", "source.id")
+                    .set("x", "source.x")
+                    .set("y", "source.y")
+            })
+            .unwrap()
+            .await
+            .unwrap();
+
+        assert_batches_sorted_eq!(
+            &[
+                "+----+----+----+",
+                "| id | x  | y  |",
+                "+----+----+----+",
+                "| 1  | 10 | 20 |",
+                "| 2  | 7  | 14 |",
+                "| 3  | 4  | 8  |",
+                "+----+----+----+",
+            ],
+            &get_data(&table).await
+        );
+    }
+
+    #[tokio::test]
+    async fn test_merge_update_checks_generated_column_set_to_null() {
+        let table = generated_column_table().await;
+
+        let batch = RecordBatch::try_from_iter([
+            (
+                "id",
+                Arc::new(arrow::array::Int64Array::from(vec![1, 2])) as ArrayRef,
+            ),
+            (
+                "x",
+                Arc::new(arrow::array::Int64Array::from(vec![10, 7])) as ArrayRef,
+            ),
+            (
+                "y",
+                Arc::new(arrow::array::Int64Array::from(vec![20, 14])) as ArrayRef,
+            ),
+        ])
+        .unwrap();
+        let source = SessionContext::new().read_batch(batch).unwrap();
+
+        // The second clause recomputes `y`, but the first sets it to NULL, which must still fail.
+        let result = table
+            .merge(source, "target.id = source.id")
+            .with_source_alias("source")
+            .with_target_alias("target")
+            .when_matched_update(|update| {
+                update
+                    .predicate("source.id = 1")
+                    .update("x", "source.x")
+                    .update("y", "NULL")
+            })
+            .unwrap()
+            .when_matched_update(|update| update.update("x", "source.x"))
+            .unwrap()
+            .await;
+        assert!(result.is_err());
+    }
+
+    #[tokio::test]
+    async fn test_merge_update_recomputes_generated_column_with_dot_in_name() {
+        let table = DeltaTable::new_in_memory()
+            .create()
+            .with_columns([
+                StructField::new("id", DataType::LONG, true),
+                StructField::new("x", DataType::LONG, true),
+                StructField::new("y.z", DataType::LONG, true).with_metadata([(
+                    "delta.generationExpression",
+                    delta_kernel::schema::MetadataValue::String("x * 2".to_string()),
+                )]),
+            ])
+            .await
+            .unwrap();
+        let batch = RecordBatch::try_from_iter([
+            (
+                "id",
+                Arc::new(arrow::array::Int64Array::from(vec![1])) as ArrayRef,
+            ),
+            (
+                "x",
+                Arc::new(arrow::array::Int64Array::from(vec![5])) as ArrayRef,
+            ),
+        ])
+        .unwrap();
+        let table = table.write(vec![batch.clone()]).await.unwrap();
+
+        let source = SessionContext::new().read_batch(batch).unwrap();
+        let (table, _) = table
+            .merge(source, "target.id = source.id")
+            .with_source_alias("source")
+            .with_target_alias("target")
+            .when_matched_update(|update| update.update("x", "10"))
+            .unwrap()
+            .await
+            .unwrap();
+
+        assert_batches_sorted_eq!(
+            &[
+                "+----+----+-----+",
+                "| id | x  | y.z |",
+                "+----+----+-----+",
+                "| 1  | 10 | 20  |",
+                "+----+----+-----+",
+            ],
+            &get_data(&table).await
+        );
+    }
+
+    #[tokio::test]
+    async fn test_merge_insert_checks_generated_column_set_to_null() {
+        let table = generated_column_table().await;
+
+        let batch = RecordBatch::try_from_iter([
+            (
+                "id",
+                Arc::new(arrow::array::Int64Array::from(vec![3, 4])) as ArrayRef,
+            ),
+            (
+                "x",
+                Arc::new(arrow::array::Int64Array::from(vec![10, 20])) as ArrayRef,
+            ),
+        ])
+        .unwrap();
+        let source = SessionContext::new().read_batch(batch).unwrap();
+
+        // The source has no `y`. The second clause computes it, but the first sets it to NULL.
+        let result = table
+            .merge(source, "target.id = source.id")
+            .with_source_alias("source")
+            .with_target_alias("target")
+            .when_not_matched_insert(|insert| {
+                insert
+                    .predicate("source.id = 3")
+                    .set("id", "source.id")
+                    .set("x", "source.x")
+                    .set("y", "NULL")
+            })
+            .unwrap()
+            .when_not_matched_insert(|insert| insert.set("id", "source.id").set("x", "source.x"))
+            .unwrap()
+            .await;
+        assert!(result.is_err());
     }
 
     #[tokio::test]

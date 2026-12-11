@@ -138,6 +138,11 @@ impl Assignments {
         self.columns.values().flatten().map(|(key, _)| key.path())
     }
 
+    /// Whether an assignment sets the column `name` or a field in it
+    pub(crate) fn sets_column(&self, name: &str) -> bool {
+        self.columns.contains_key(name)
+    }
+
     /// Returns the new value of the column `name`, which has the type `data_type`
     ///
     /// - No assignment sets the column: `None`.
