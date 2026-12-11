@@ -10,6 +10,7 @@ use deltalake::arrow::error::ArrowError;
 use deltalake::arrow::error::Result as ArrowResult;
 use deltalake::arrow::record_batch::RecordBatch;
 use deltalake::datafusion::catalog::TableProvider;
+use deltalake::datafusion::physical_plan::execution_plan::Boundedness;
 use deltalake::datafusion::physical_plan::memory::LazyBatchGenerator;
 use deltalake::kernel::schema::cast_record_batch;
 use parking_lot::RwLock;
@@ -22,8 +23,15 @@ pub fn to_lazy_table(
     source: Box<dyn RecordBatchReader + Send + 'static>,
 ) -> DeltaResult<Arc<dyn TableProvider>> {
     let schema = source.schema();
+    // Treat the reader as potentially unbounded so repartition forwards each batch promptly.
+    let generator = ArrowStreamBatchGenerator {
+        boundedness: Boundedness::Unbounded {
+            requires_infinite_memory: false,
+        },
+        ..ArrowStreamBatchGenerator::new(source)
+    };
     let arrow_stream_batch_generator: Arc<RwLock<dyn LazyBatchGenerator>> =
-        Arc::new(RwLock::new(ArrowStreamBatchGenerator::new(source)));
+        Arc::new(RwLock::new(generator));
 
     Ok(Arc::new(LazyTableProvider::try_new(
         schema.clone(),
@@ -47,6 +55,7 @@ impl fmt::Debug for ReaderWrapper {
 #[derive(Debug)]
 pub struct ArrowStreamBatchGenerator {
     pub array_stream: ReaderWrapper,
+    boundedness: Boundedness,
 }
 
 impl fmt::Display for ArrowStreamBatchGenerator {
@@ -65,6 +74,7 @@ impl ArrowStreamBatchGenerator {
             array_stream: ReaderWrapper {
                 reader: Mutex::new(Some(array_stream)),
             },
+            boundedness: Boundedness::Bounded,
         }
     }
 }
@@ -72,6 +82,10 @@ impl ArrowStreamBatchGenerator {
 impl LazyBatchGenerator for ArrowStreamBatchGenerator {
     fn as_any(&self) -> &dyn Any {
         self
+    }
+
+    fn boundedness(&self) -> Boundedness {
+        self.boundedness
     }
 
     fn generate_next_batch(
@@ -107,7 +121,10 @@ impl LazyBatchGenerator for ArrowStreamBatchGenerator {
     fn reset_state(&self) -> Arc<RwLock<dyn LazyBatchGenerator>> {
         match self.array_stream.reader.lock() {
             Ok(mut guard) => match guard.take() {
-                Some(reader) => Arc::new(RwLock::new(ArrowStreamBatchGenerator::new(reader))),
+                Some(reader) => Arc::new(RwLock::new(Self {
+                    boundedness: self.boundedness,
+                    ..Self::new(reader)
+                })),
                 None => Arc::new(RwLock::new(ExhaustedStreamGenerator)),
             },
             Err(_) => Arc::new(RwLock::new(ExhaustedStreamGenerator)),
@@ -193,6 +210,10 @@ mod tests {
 
     use arrow_schema::{DataType, Field, Schema as ArrowSchema};
     use deltalake::arrow::array::{Int32Array, RecordBatchIterator};
+    use deltalake::datafusion::physical_plan::repartition::RepartitionExec;
+    use deltalake::datafusion::physical_plan::{Partitioning, execute_stream};
+    use deltalake::datafusion::prelude::{SessionConfig, SessionContext};
+    use futures::TryStreamExt as _;
 
     fn sample_reader() -> (Box<dyn RecordBatchReader + Send + 'static>, RecordBatch) {
         let schema = Arc::new(ArrowSchema::new(vec![Field::new(
@@ -207,6 +228,24 @@ mod tests {
         .unwrap();
         let reader = RecordBatchIterator::new(vec![Ok(batch.clone())], schema);
         (Box::new(reader), batch)
+    }
+
+    #[tokio::test]
+    async fn test_write_reader_streams_small_batches_through_repartition() {
+        let (_, batch) = sample_reader();
+        let rows_per_batch = batch.num_rows();
+        let schema = batch.schema();
+        let batches = (0..4).map(move |_| Ok(batch.clone()));
+        let reader = RecordBatchIterator::new(batches, schema);
+        let table = to_lazy_table(Box::new(reader)).unwrap();
+
+        let ctx = SessionContext::new_with_config(SessionConfig::new().with_batch_size(16));
+        let input = table.scan(&ctx.state(), None, &[], None).await.unwrap();
+        let plan = RepartitionExec::try_new(input, Partitioning::RoundRobinBatch(2)).unwrap();
+        let mut stream = execute_stream(Arc::new(plan), ctx.task_ctx()).unwrap();
+
+        let first = stream.try_next().await.unwrap().unwrap();
+        assert_eq!(first.num_rows(), rows_per_batch);
     }
 
     /// The generator from `reset_state` must yield the original data, not fail
