@@ -40,6 +40,7 @@ def write_deltalake(
     writer_properties: WriterProperties | None = ...,
     commit_properties: CommitProperties | None = ...,
     post_commithook_properties: PostCommitHookProperties | None = ...,
+    preserve_order: bool = False,
 ) -> None: ...
 
 
@@ -61,6 +62,7 @@ def write_deltalake(
     writer_properties: WriterProperties | None = ...,
     commit_properties: CommitProperties | None = ...,
     post_commithook_properties: PostCommitHookProperties | None = ...,
+    preserve_order: bool = False,
 ) -> None: ...
 
 
@@ -81,6 +83,7 @@ def write_deltalake(
     writer_properties: WriterProperties | None = None,
     commit_properties: CommitProperties | None = None,
     post_commithook_properties: PostCommitHookProperties | None = None,
+    preserve_order: bool = False,
 ) -> None:
     """Write to a Delta Lake table
 
@@ -111,6 +114,9 @@ def write_deltalake(
         writer_properties: Pass writer properties to the Rust parquet writer.
         commit_properties: properties of the transaction commit. If None, default values are used.
         post_commithook_properties: properties for the post commit hook. If None, default values are used.
+        preserve_order: Write rows to data files in input order. Only supported for
+            unpartitioned appends and full overwrites. Table scans may return files
+            in a different order.
     """
     table, table_uri = try_get_table_and_table_uri(table_or_uri, storage_options)
     if table is not None:
@@ -119,6 +125,14 @@ def write_deltalake(
 
     if isinstance(partition_by, str):
         partition_by = [partition_by]
+
+    if preserve_order:
+        if partition_by:
+            raise ValueError("preserve_order cannot be combined with partition_by")
+        if mode not in ("append", "overwrite"):
+            raise ValueError("preserve_order requires append or overwrite mode")
+        if predicate is not None:
+            raise ValueError("preserve_order cannot be combined with a predicate")
 
     if table is not None and mode == "ignore":
         return
@@ -154,6 +168,7 @@ def write_deltalake(
             writer_properties=writer_properties,
             commit_properties=commit_properties,
             post_commithook_properties=post_commithook_properties,
+            preserve_order=preserve_order,
         )
     else:
         write_deltalake_rust(
@@ -173,4 +188,5 @@ def write_deltalake(
             writer_properties=writer_properties,
             commit_properties=commit_properties,
             post_commithook_properties=post_commithook_properties,
+            preserve_order=preserve_order,
         )

@@ -985,6 +985,74 @@ def test_write_recordbatchreader(
     assert pa.table(table).to_pydict() == pa.table(sample_table).to_pydict()
 
 
+@pytest.mark.pyarrow
+@pytest.mark.parametrize(
+    ("mode", "preserve_order"),
+    [("overwrite", True), ("append", True), ("append", False)],
+)
+def test_preserve_order_stream(tmp_path: pathlib.Path, mode: str, preserve_order: bool):
+    import numpy as np
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    keys = np.arange(64 * 8192, dtype=np.int64)
+    schema = pa.schema([("key", pa.int64())])
+    batches = (pa.record_batch([batch], schema=schema) for batch in np.split(keys, 64))
+    reader = pa.RecordBatchReader.from_batches(schema, batches)
+
+    target = tmp_path
+    old_files = set()
+    if mode == "append":
+        write_deltalake(tmp_path, pa.table({"key": [-1]}))
+        target = DeltaTable(tmp_path)
+        old_files.update(target.file_uris())
+
+    write_deltalake(
+        target, reader, mode=mode, preserve_order=preserve_order, partition_by=[]
+    )
+
+    (new_file,) = set(DeltaTable(tmp_path).file_uris()) - old_files
+    actual = pq.ParquetFile(new_file).read().column("key").to_numpy()
+    np.testing.assert_array_equal(actual if preserve_order else np.sort(actual), keys)
+
+
+@pytest.mark.parametrize("options", [{}, {"preserve_order": False}])
+def test_preserve_order_disabled(tmp_path: pathlib.Path, sample_table: Table, options):
+    write_deltalake(tmp_path, sample_table, partition_by="id", **options)
+    table = DeltaTable(tmp_path)
+    assert table.metadata().partition_columns == ["id"]
+    assert table.count() == sample_table.num_rows
+
+
+@pytest.mark.parametrize(
+    ("options", "message"),
+    [
+        ({"mode": "append", "partition_by": "id"}, "partition_by"),
+        ({"mode": "overwrite", "predicate": "price = 1"}, "predicate"),
+        ({"mode": "error"}, "append or overwrite"),
+        ({"mode": "ignore"}, "append or overwrite"),
+    ],
+)
+def test_preserve_order_unsupported_options(
+    existing_sample_table: DeltaTable, sample_table: Table, options, message
+):
+    version = existing_sample_table.version()
+    with pytest.raises(ValueError, match=f"preserve_order.*{message}"):
+        write_deltalake(
+            existing_sample_table, sample_table, preserve_order=True, **options
+        )
+    assert existing_sample_table.version() == version
+
+
+def test_preserve_order_inherited_partitions(
+    tmp_path: pathlib.Path, sample_table: Table
+):
+    write_deltalake(tmp_path, sample_table, partition_by=["id"])
+    with pytest.raises(ValueError, match="preserve_order.*partitioned"):
+        write_deltalake(tmp_path, sample_table, mode="append", preserve_order=True)
+    assert DeltaTable(tmp_path).version() == 0
+
+
 def test_writer_partitioning(tmp_path: pathlib.Path):
     table = Table(
         {
