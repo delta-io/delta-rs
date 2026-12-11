@@ -384,15 +384,9 @@ async fn replay_files(
         }
     }
 
-    let transforms: HashMap<_, _> = files
-        .iter_mut()
-        .enumerate()
-        .flat_map(|(file_index, file)| {
-            file.transform
-                .take()
-                .map(|t| (compact_internal_file_id(file_index), t))
-        })
-        .collect();
+    // Intern equivalent transforms so files that share partition / column-mapping
+    // behavior reuse one Expression allocation (#4523).
+    let transforms = intern_scan_transforms(&mut files);
 
     let dv_stream = stream.dv_stream.build();
     let dvs_by_url: HashMap<_, _> = dv_stream
@@ -795,6 +789,73 @@ type FilesByStore = (
     bool,
     Option<Arc<FileMetadataCache>>,
 );
+
+/// Deduplicate equivalent per-file transforms by their materialized value.
+///
+/// Partitioned scans historically retained one [`Expression`] tree per file even when
+/// many files shared the same partition values and column-mapping transform. Interning
+/// keeps the compact file-id → transform map but shares the underlying allocations.
+fn intern_scan_transforms(files: &mut [ScanFileContext]) -> HashMap<String, Arc<Expression>> {
+    let mut interned = InternedTransforms::new();
+    let mut transforms = HashMap::with_capacity(files.len());
+    for (file_index, file) in files.iter_mut().enumerate() {
+        let Some(transform) = file.transform.take() else {
+            continue;
+        };
+        let shared = interned.intern(transform);
+        transforms.insert(compact_internal_file_id(file_index), shared);
+    }
+    transforms
+}
+
+/// The transforms a scan has already shared, keyed by a hash of their serialized form.
+///
+/// Transforms are matched on that serialized form rather than on [`Expression`]'s `==`,
+/// which compares floating-point literals by value: `-0.0` and `0.0` are equal there,
+/// while Arrow keeps the sign bit, so sharing on `==` would materialize one file's
+/// literal in another file's rows.
+///
+/// Keys are hashed so a scan compares each transform only with the transforms in one
+/// bucket instead of with every transform seen before it, which matters for a table whose
+/// files all have a different partition value. A hash match is confirmed by comparing
+/// the serialized forms, so a collision cannot share two different transforms.
+#[derive(Default)]
+struct InternedTransforms {
+    by_hash: HashMap<u64, Vec<Arc<Expression>>>,
+}
+
+impl InternedTransforms {
+    fn new() -> Self {
+        Self::default()
+    }
+
+    /// Return the already interned transform with the same materialized value as
+    /// `transform`, recording `transform` when there is none.
+    fn intern(&mut self, transform: Arc<Expression>) -> Arc<Expression> {
+        // A transform whose form cannot be serialized has no comparable key, so it keeps
+        // its own tree rather than being shared with anything.
+        let Ok(key) = serde_json::to_string(transform.as_ref()) else {
+            return transform;
+        };
+        let candidates = self.by_hash.entry(transform_key_hash(&key)).or_default();
+        for candidate in candidates.iter() {
+            if serde_json::to_string(candidate.as_ref()).is_ok_and(|seen| seen == key) {
+                return Arc::clone(candidate);
+            }
+        }
+        candidates.push(Arc::clone(&transform));
+        transform
+    }
+}
+
+fn transform_key_hash(key: &str) -> u64 {
+    use std::hash::{Hash, Hasher};
+
+    // A fixed hasher, so equal keys always land in the same bucket.
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    key.hash(&mut hasher);
+    hasher.finish()
+}
 
 fn compact_internal_file_id(file_index: usize) -> String {
     file_index.to_string()
@@ -1603,6 +1664,140 @@ mod tests {
             &[true, false, true]
         );
         Ok(())
+    }
+
+    #[test]
+    fn test_intern_scan_transforms_shares_equal_expressions() {
+        use delta_kernel::expressions::Scalar;
+
+        let shared_expr = Arc::new(Expression::literal(Scalar::Integer(7)));
+        let other_expr = Arc::new(Expression::literal(Scalar::Integer(8)));
+
+        let mut files = vec![
+            {
+                let mut f = scan_file_context("s3://bucket/part=a/f1.parquet");
+                f.transform = Some(Arc::clone(&shared_expr));
+                f
+            },
+            {
+                let mut f = scan_file_context("s3://bucket/part=a/f2.parquet");
+                // Equal content, distinct allocation — must intern onto the first Arc.
+                f.transform = Some(Arc::new(Expression::literal(Scalar::Integer(7))));
+                f
+            },
+            {
+                let mut f = scan_file_context("s3://bucket/part=b/f3.parquet");
+                f.transform = Some(Arc::clone(&other_expr));
+                f
+            },
+            scan_file_context("s3://bucket/part=none/f4.parquet"),
+        ];
+
+        let transforms = intern_scan_transforms(&mut files);
+        assert_eq!(transforms.len(), 3);
+        assert!(files.iter().all(|f| f.transform.is_none()));
+
+        let t0 = transforms.get("0").expect("file 0 transform");
+        let t1 = transforms.get("1").expect("file 1 transform");
+        let t2 = transforms.get("2").expect("file 2 transform");
+        assert!(Arc::ptr_eq(t0, t1), "equal transforms must share one Arc");
+        assert!(
+            !Arc::ptr_eq(t0, t2),
+            "distinct transforms must stay distinct"
+        );
+        assert_eq!(t0.as_ref(), &Expression::literal(Scalar::Integer(7)));
+        assert_eq!(t2.as_ref(), &Expression::literal(Scalar::Integer(8)));
+    }
+
+    #[test]
+    fn test_intern_scan_transforms_keeps_signed_zero_transforms_apart() {
+        use delta_kernel::expressions::Scalar;
+
+        let positive_zero = Arc::new(Expression::literal(Scalar::Double(0.0)));
+        let negative_zero = Arc::new(Expression::literal(Scalar::Double(-0.0)));
+        // Kernel compares float literals by value, so these two transforms compare equal
+        // even though Arrow materializes a different sign bit for each of them.
+        assert_eq!(positive_zero.as_ref(), negative_zero.as_ref());
+
+        let mut files = vec![
+            {
+                let mut f = scan_file_context("s3://bucket/part=0.0/f1.parquet");
+                f.transform = Some(Arc::clone(&positive_zero));
+                f
+            },
+            {
+                let mut f = scan_file_context("s3://bucket/part=-0.0/f2.parquet");
+                f.transform = Some(negative_zero);
+                f
+            },
+            {
+                let mut f = scan_file_context("s3://bucket/part=0.0/f3.parquet");
+                f.transform = Some(Arc::new(Expression::literal(Scalar::Double(0.0))));
+                f
+            },
+        ];
+
+        let transforms = intern_scan_transforms(&mut files);
+        let positive = transforms.get("0").expect("file 0 transform");
+        let negative = transforms.get("1").expect("file 1 transform");
+        let positive_again = transforms.get("2").expect("file 2 transform");
+
+        assert!(
+            !Arc::ptr_eq(positive, negative),
+            "+0.0 and -0.0 must not share one transform"
+        );
+        assert!(
+            Arc::ptr_eq(positive, positive_again),
+            "equal transforms must still share"
+        );
+        // The shared trees keep the literal bits each file materializes.
+        assert_ne!(
+            serde_json::to_string(positive.as_ref()).expect("serializable transform"),
+            serde_json::to_string(negative.as_ref()).expect("serializable transform"),
+        );
+    }
+
+    #[test]
+    fn test_intern_scan_transforms_scales_to_distinct_transforms() {
+        use delta_kernel::expressions::Scalar;
+
+        // A table whose files all carry a different partition value: every transform is
+        // distinct, so interning must stay close to linear instead of comparing each
+        // transform with all of its predecessors.
+        const DISTINCT: usize = 2_000;
+        let mut files: Vec<ScanFileContext> = (0..DISTINCT)
+            .map(|value| {
+                let mut f = scan_file_context(&format!("s3://bucket/part={value}/a.parquet"));
+                f.transform = Some(Arc::new(Expression::literal(Scalar::Integer(value as i32))));
+                f
+            })
+            .collect();
+        // A second pass over the same values must reuse the interned trees.
+        files.extend((0..DISTINCT).map(|value| {
+            let mut f = scan_file_context(&format!("s3://bucket/part={value}/b.parquet"));
+            f.transform = Some(Arc::new(Expression::literal(Scalar::Integer(value as i32))));
+            f
+        }));
+
+        let transforms = intern_scan_transforms(&mut files);
+        assert_eq!(transforms.len(), 2 * DISTINCT);
+        for value in 0..DISTINCT {
+            let first = transforms
+                .get(&value.to_string())
+                .expect("first pass transform");
+            let second = transforms
+                .get(&(value + DISTINCT).to_string())
+                .expect("second pass transform");
+            assert!(Arc::ptr_eq(first, second));
+            assert_eq!(
+                first.as_ref(),
+                &Expression::literal(Scalar::Integer(value as i32))
+            );
+        }
+        assert!(!Arc::ptr_eq(
+            transforms.get("0").expect("value 0"),
+            transforms.get("1").expect("value 1"),
+        ));
     }
 
     #[test]
