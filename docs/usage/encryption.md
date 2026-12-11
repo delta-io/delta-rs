@@ -15,6 +15,7 @@ Encryption is configured with table properties when the table is created.
 
 Support is an opt-in cargo feature (`encryption`) of the Rust crates. Builds without it refuse
 to read or write encrypted tables, so they never return ciphertext or add plaintext files.
+The published Python wheels are not currently built with this feature.
 
 ## Table properties
 

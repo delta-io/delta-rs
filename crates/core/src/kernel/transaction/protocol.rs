@@ -331,9 +331,11 @@ impl ProtocolChecker {
             Action::Metadata(metadata) => Some(metadata),
             _ => None,
         });
-        // Create-or-replace removes every existing data file and never reads one, so the old
-        // table's encryption does not bind it. The `Create` label alone is not proof, since
-        // a hand-built commit can carry it.
+        // Create-or-replace removes every existing data file so does not require them to be
+        // readable, and they may be encrypted even if encryption is not supported. Rather
+        // than just check for a `Create` operation, also verify that all files are removed,
+        // in case a hand-built commit uses a `Create` operation but does not remove all
+        // existing files.
         let replaces_table = matches!(operation, DeltaOperation::Create { .. })
             && removes_every_file(snapshot, actions);
         if let Some(metadata) = new_metadata {

@@ -941,7 +941,9 @@ mod tests {
         );
     }
 
-    /// Whether this build writes encrypted tables: #40 adds the writer feature.
+    /// Whether this build writes encrypted tables. Always false for now: the protocol
+    /// checker does not list the encryption writer feature yet. Once write support is
+    /// added, this depends on whether the `encryption` cargo feature is enabled.
     fn writes_encrypted_tables() -> bool {
         use crate::kernel::ProtocolInner;
         use delta_kernel::table_features::TableFeature;
@@ -1017,6 +1019,9 @@ mod tests {
     /// feature this build lacks is created as before.
     #[tokio::test]
     async fn test_first_write_refuses_only_encryption() {
+        // Writer version 6 implies identity columns, which this build cannot write. The
+        // first write still succeeds: it creates the table without a protocol check,
+        // as it did before the encryption check was added.
         let table = DeltaTable::new_in_memory()
             .write(vec![get_record_batch(None, false)])
             .with_configuration([("delta.minWriterVersion", Some("6"))])
@@ -1024,6 +1029,10 @@ mod tests {
             .unwrap();
         let protocol = table.snapshot().unwrap().protocol();
         assert_eq!(protocol.min_writer_version(), 6);
+        // Confirm the premise: this build cannot write to the protocol it just created.
+        // If this fails, delta-rs now supports every writer version 6 feature and the
+        // test no longer exercises an unsupported protocol: pick another feature this
+        // build cannot write.
         assert!(PROTOCOL.can_write_to_protocol(protocol).is_err());
     }
 
