@@ -298,9 +298,9 @@ impl ProtocolChecker {
     }
 
     /// Refuse data files (including change data files) committed under an encrypted
-    /// `configuration` while this build cannot write encrypted files: they would be
-    /// plaintext. This also covers commits
-    /// labelled `Create`, which skip the write-feature check below, and hand-built ones.
+    /// `configuration` while this build cannot write encrypted files. This also covers
+    /// commits labelled `Create`, which skip the write-feature check below, and hand-built
+    /// ones.
     fn check_encrypted_adds(
         &self,
         configuration: &HashMap<String, String>,
@@ -1258,7 +1258,7 @@ mod tests {
     /// configuration however the commit is labelled, including the commit that creates
     /// the table, which has no snapshot; that commit's configuration is validated too.
     #[tokio::test]
-    async fn encrypted_tables_refuse_plaintext_adds_from_hand_built_commits() {
+    async fn encrypted_tables_refuse_adds_from_hand_built_commits() {
         use crate::kernel::MetadataExt as _;
         use crate::protocol::SaveMode;
         use crate::table::config::ENCRYPTION_COLUMN_KEYS_PROP;
