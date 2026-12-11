@@ -15,6 +15,7 @@
 //!
 //!
 
+use std::collections::HashSet;
 use std::sync::{Arc, LazyLock};
 
 use arrow::array::RecordBatch;
@@ -318,23 +319,46 @@ impl Snapshot {
         engine: Arc<dyn Engine>,
         target_version: Option<Version>,
     ) -> DeltaResult<Arc<Self>> {
+        self.update_with_catalog(engine, target_version, None).await
+    }
+
+    /// Update the snapshot like [`Snapshot::update`], additionally feeding the kernel a
+    /// catalog-provided log tail for catalog-managed tables.
+    ///
+    /// When `catalog_log_tail` is `Some`, the catalog is the source of truth: the ratified
+    /// commits are passed via `with_log_tail` and the kernel is capped at `max_version` via
+    /// `with_max_catalog_version`, so filesystem commits beyond that version are ignored.
+    pub(crate) async fn update_with_catalog(
+        self: Arc<Self>,
+        engine: Arc<dyn Engine>,
+        target_version: Option<Version>,
+        catalog_log_tail: Option<CatalogLogTail>,
+    ) -> DeltaResult<Arc<Self>> {
         let current_version = self.version();
-        if let Some(version) = target_version {
-            if version < current_version {
-                return Err(DeltaTableError::VersionDowngrade {
-                    current_version,
-                    requested_version: version,
-                });
-            }
-            if version == current_version {
-                return self
-                    .refresh_same_version_checkpoint_if_needed(engine, version)
-                    .await;
-            }
-            if version < self.version() {
-                return Err(DeltaTableError::Generic("Cannot downgrade snapshot".into()));
-            }
+        if let Some(version) = target_version
+            && version < current_version
+        {
+            return Err(DeltaTableError::VersionDowngrade {
+                current_version,
+                requested_version: version,
+            });
         }
+
+        // Preserve direct `Snapshot::update(engine, Some(current))` behavior (including on
+        // catalog-managed snapshots where callers cannot pass a catalog tail).
+        if target_version == Some(current_version) && catalog_log_tail.is_none() {
+            return self
+                .refresh_same_version_checkpoint_if_needed(engine, current_version, None)
+                .await;
+        }
+
+        let saved_tail = if target_version == Some(current_version)
+            || snapshot_has_staged_commit(self.inner.as_ref())
+        {
+            catalog_log_tail.clone()
+        } else {
+            None
+        };
 
         let current = self.inner.clone();
         let task_engine = engine.clone();
@@ -343,21 +367,67 @@ impl Snapshot {
             if let Some(version) = target_version {
                 builder = builder.at_version(version);
             }
+            if let Some(tail) = catalog_log_tail {
+                builder = builder
+                    .with_log_tail(tail.log_tail)
+                    .with_max_catalog_version(tail.max_version);
+            }
             builder.build(task_engine.as_ref())
         })
         .await
         .map_err(|e| DeltaTableError::Generic(e.to_string()))??;
 
+        // If the fetched catalog tail dropped any staged commit still referenced by the
+        // log segment (for example after publishing/backfill without a version bump or without a
+        // covering checkpoint), rebuild using that same tail so non-cached reads (tombstones,
+        // lazy snapshot scans) never touch deleted staged files.
+        if let Some(tail) = saved_tail.as_ref()
+            && has_dropped_staged_commit(snapshot.as_ref(), tail)
+        {
+            let rebuilt = Snapshot::try_new_with_engine_and_catalog(
+                engine.clone(),
+                self.normalized_table_root(),
+                target_version,
+                saved_tail,
+            )
+            .await
+            .map(Arc::new)?;
+
+            return match self.materialized_files() {
+                Some(materialized_files) => {
+                    rebuilt
+                        .materialize_files_with_engine(engine, Some(materialized_files))
+                        .await
+                }
+                None => Ok(rebuilt),
+            };
+        }
+
+        if Arc::ptr_eq(&snapshot, &self.inner) {
+            if target_version == Some(current_version) {
+                return self
+                    .refresh_same_version_checkpoint_if_needed(engine, current_version, saved_tail)
+                    .await;
+            }
+            // For catalog-managed tables with `target_version == None`,
+            // `max_version == current_version`, and no dropped staged commits, kernel returns the
+            // existing snapshot without storage I/O. Intentionally skip probing `_last_checkpoint`
+            // here so no-op refreshes remain zero-I/O; any late checkpoint is adopted on the next
+            // commit, staged-commit backfill, or an explicit `Some(current_version)` refresh.
+            return Ok(self);
+        }
+
+        // The kernel adopts late checkpoints on filesystem tables, so compare checkpoints too.
+        if snapshot.version() == current_version
+            && snapshot.log_segment().checkpoint_version == self.checkpoint_version()
+        {
+            return Ok(self);
+        }
+
         let snapshot = Arc::new(Self {
             inner: snapshot,
             materialized_files: None,
         });
-        // The kernel adopts late checkpoints, so compare checkpoints too.
-        if snapshot.version() == current_version
-            && snapshot.checkpoint_version() == self.checkpoint_version()
-        {
-            return Ok(self);
-        }
         match self.materialized_files() {
             Some(materialized_files) => {
                 snapshot
@@ -368,6 +438,14 @@ impl Snapshot {
         }
     }
 
+    fn normalized_table_root(&self) -> Url {
+        let mut table_root = self.inner.table_root().clone();
+        if !table_root.path().ends_with('/') {
+            table_root.set_path(&format!("{}/", table_root.path()));
+        }
+        table_root
+    }
+
     /// Rebuild a same-version snapshot if a checkpoint showed up after it was loaded.
     ///
     /// Version bumps still go through the normal snapshot update path.
@@ -375,15 +453,13 @@ impl Snapshot {
         self: Arc<Self>,
         engine: Arc<dyn Engine>,
         current_version: Version,
+        catalog_log_tail: Option<CatalogLogTail>,
     ) -> DeltaResult<Arc<Self>> {
         if self.checkpoint_version() == Some(current_version) {
             return Ok(self);
         }
 
-        let mut table_root = self.inner.table_root().clone();
-        if !table_root.path().ends_with('/') {
-            table_root.set_path(&format!("{}/", table_root.path()));
-        }
+        let table_root = self.normalized_table_root();
         let log_root = table_root
             .join("_delta_log/")
             .map_err(|e| DeltaTableError::Generic(e.to_string()))?;
@@ -396,10 +472,14 @@ impl Snapshot {
             version = current_version,
             "rebuilding snapshot to adopt a newly available checkpoint at the current version"
         );
-        let snapshot =
-            Snapshot::try_new_with_engine(engine.clone(), table_root, Some(current_version))
-                .await
-                .map(Arc::new)?;
+        let snapshot = Snapshot::try_new_with_engine_and_catalog(
+            engine.clone(),
+            table_root,
+            Some(current_version),
+            catalog_log_tail,
+        )
+        .await
+        .map(Arc::new)?;
 
         match self.materialized_files() {
             Some(materialized_files) => {
@@ -1342,6 +1422,38 @@ pub struct EagerSnapshot {
     snapshot: Arc<Snapshot>,
 }
 
+fn snapshot_has_staged_commit(snapshot: &KernelSnapshot) -> bool {
+    let listed = &snapshot.log_segment().listed;
+    listed
+        .ascending_commit_files
+        .iter()
+        .chain(listed.latest_commit_file.iter())
+        .any(|path| path.file_type == LogPathFileType::StagedCommit)
+}
+
+fn has_dropped_staged_commit(snapshot: &KernelSnapshot, tail: &CatalogLogTail) -> bool {
+    let listed = &snapshot.log_segment().listed;
+    let mut staged_paths = listed
+        .ascending_commit_files
+        .iter()
+        .chain(listed.latest_commit_file.iter())
+        .filter(|path| path.file_type == LogPathFileType::StagedCommit)
+        .peekable();
+    if staged_paths.peek().is_none() {
+        return false;
+    }
+
+    let tail_staged_urls: HashSet<Url> = tail
+        .log_tail
+        .iter()
+        .map(|path| ParsedLogPath::from(path.clone()))
+        .filter(|path| path.file_type == LogPathFileType::StagedCommit)
+        .map(|path| path.location.location)
+        .collect();
+
+    staged_paths.any(|path| !tail_staged_urls.contains(&path.location.location))
+}
+
 /// Read `_last_checkpoint` and return the hinted version when present.
 ///
 /// Missing, empty, or invalid hint files return `Ok(None)`. Callers can fall back to listing.
@@ -1417,20 +1529,22 @@ impl EagerSnapshot {
         log_store: &dyn LogStore,
         target_version: Option<Version>,
     ) -> DeltaResult<()> {
-        // Catalog-managed tables: the incremental (filesystem-only) update path below can't see
-        // ratified-but-unpublished commits, and the catalog — not the filesystem — decides the
-        // latest version. Rebuild from the catalog-provided log tail instead.
-        // TODO(catalog-commits): make this incremental once kernel `builder_from` is wired with a
-        // refreshed catalog log tail.
-        if log_store.catalog_log_tail().await?.is_some() {
-            *self = EagerSnapshot::try_new(log_store, target_version).await?;
-            return Ok(());
+        let current_version = self.snapshot.version();
+        if let Some(requested_version) = target_version
+            && requested_version < current_version
+        {
+            return Err(DeltaTableError::VersionDowngrade {
+                current_version,
+                requested_version,
+            });
         }
+
+        let catalog_log_tail = log_store.catalog_log_tail().await?;
 
         let previous_snapshot = self.snapshot.clone();
         let updated_snapshot = previous_snapshot
             .clone()
-            .update(log_store.engine(), target_version)
+            .update_with_catalog(log_store.engine(), target_version, catalog_log_tail)
             .await?;
         if Arc::ptr_eq(&updated_snapshot, &previous_snapshot) {
             return Ok(());
@@ -3576,5 +3690,759 @@ mod tests {
         );
 
         Ok(())
+    }
+
+    mod catalog_managed_update_tests {
+        use std::sync::Mutex;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use bytes::Bytes;
+        use delta_kernel::LogPath;
+        use object_store::memory::InMemory;
+        use pretty_assertions::assert_eq;
+        use tokio::sync::mpsc::UnboundedReceiver;
+        use uuid::Uuid;
+
+        use super::*;
+        use crate::logstore::{
+            LogStoreConfig, LogStoreRef, StorageConfig, commit_uri_from_version, default_logstore,
+        };
+        use crate::test_utils::catalog_managed::metadata_action;
+        use crate::test_utils::object_store::RecordedPathKind;
+
+        struct MockCatalogManagedLogStore {
+            inner: LogStoreRef,
+            tail: Mutex<CatalogLogTail>,
+            catalog_tail_calls: AtomicUsize,
+        }
+
+        impl std::fmt::Debug for MockCatalogManagedLogStore {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.debug_struct("MockCatalogManagedLogStore")
+                    .field("inner", &self.inner)
+                    .finish()
+            }
+        }
+
+        impl MockCatalogManagedLogStore {
+            fn new(inner: LogStoreRef, max_version: Version, log_tail: Vec<LogPath>) -> Arc<Self> {
+                Arc::new(Self {
+                    inner,
+                    tail: Mutex::new(CatalogLogTail {
+                        log_tail,
+                        max_version,
+                    }),
+                    catalog_tail_calls: AtomicUsize::new(0),
+                })
+            }
+
+            fn set_tail(&self, max_version: Version, log_tail: Vec<LogPath>) {
+                *self.tail.lock().unwrap() = CatalogLogTail {
+                    log_tail,
+                    max_version,
+                };
+            }
+
+            fn take_catalog_tail_calls(&self) -> usize {
+                self.catalog_tail_calls.swap(0, Ordering::SeqCst)
+            }
+        }
+
+        #[async_trait::async_trait]
+        impl LogStore for MockCatalogManagedLogStore {
+            fn name(&self) -> String {
+                "MockCatalogManagedLogStore".into()
+            }
+
+            async fn read_commit_entry(&self, version: Version) -> DeltaResult<Option<Bytes>> {
+                self.inner.read_commit_entry(version).await
+            }
+
+            async fn get_latest_version(&self, _start_version: Version) -> DeltaResult<Version> {
+                Ok(self.tail.lock().unwrap().max_version)
+            }
+
+            async fn catalog_log_tail(&self) -> DeltaResult<Option<CatalogLogTail>> {
+                self.catalog_tail_calls.fetch_add(1, Ordering::SeqCst);
+                Ok(Some(self.tail.lock().unwrap().clone()))
+            }
+
+            fn is_catalog_managed(&self) -> bool {
+                true
+            }
+
+            async fn publish_logs(&self, _up_to: Version) -> DeltaResult<()> {
+                Ok(())
+            }
+
+            fn object_store(&self) -> Arc<dyn ObjectStore> {
+                self.inner.object_store()
+            }
+
+            fn root_object_store(&self) -> Arc<dyn ObjectStore> {
+                self.inner.root_object_store()
+            }
+
+            fn engine(&self) -> Arc<dyn Engine> {
+                self.inner.engine()
+            }
+
+            fn config(&self) -> &LogStoreConfig {
+                self.inner.config()
+            }
+        }
+
+        fn commit_bytes(actions: &[serde_json::Value]) -> Bytes {
+            Bytes::from(
+                actions
+                    .iter()
+                    .map(serde_json::Value::to_string)
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+            )
+        }
+
+        fn add_action(path: &str) -> serde_json::Value {
+            serde_json::to_value(Action::Add(make_test_add(path, &[], 0))).unwrap()
+        }
+
+        fn remove_action(path: &str) -> serde_json::Value {
+            json!({
+                "remove": {
+                    "path": path,
+                    "deletionTimestamp": chrono::Utc::now().timestamp_millis(),
+                    "dataChange": true
+                }
+            })
+        }
+
+        fn commit_info_action(timestamp: i64) -> serde_json::Value {
+            json!({
+                "commitInfo": {
+                    "timestamp": timestamp,
+                    "inCommitTimestamp": timestamp,
+                    "operation": "WRITE"
+                }
+            })
+        }
+
+        async fn put_published_commit(
+            store: &dyn ObjectStore,
+            version: Version,
+            actions: &[serde_json::Value],
+        ) -> DeltaResult<()> {
+            store
+                .put(
+                    &commit_uri_from_version(Some(version)),
+                    commit_bytes(actions).into(),
+                )
+                .await?;
+            Ok(())
+        }
+
+        async fn put_staged_commit(
+            store: &dyn ObjectStore,
+            table_url: &Url,
+            version: Version,
+            actions: &[serde_json::Value],
+        ) -> DeltaResult<LogPath> {
+            let file_name = format!("{version:020}.{}.json", Uuid::new_v4());
+            let path = Path::from(format!("_delta_log/_staged_commits/{file_name}"));
+            let bytes = commit_bytes(actions);
+            let size = bytes.len() as u64;
+            store.put(&path, bytes.into()).await?;
+            Ok(LogPath::staged_commit(
+                table_url.clone(),
+                &file_name,
+                version as i64 * 1000,
+                size,
+            )?)
+        }
+
+        async fn setup_catalog_table_v1() -> DeltaResult<(
+            Url,
+            Arc<InMemory>,
+            Arc<MockCatalogManagedLogStore>,
+            UnboundedReceiver<RecordedObjectStoreOperation>,
+            LogPath,
+        )> {
+            let mem = Arc::new(InMemory::new());
+            let table_url = Url::parse("memory:///").unwrap();
+
+            let v0 = vec![
+                commit_info_action(1000),
+                json!({
+                    "protocol": {
+                        "minReaderVersion": 3,
+                        "minWriterVersion": 7,
+                        "readerFeatures": ["catalogManaged"],
+                        "writerFeatures": ["catalogManaged", "inCommitTimestamp"]
+                    }
+                }),
+                metadata_action(json!({"delta.enableInCommitTimestamps": "true"})),
+                add_action("part-0.parquet"),
+            ];
+            put_published_commit(mem.as_ref(), 0, &v0).await?;
+
+            let v1 = vec![commit_info_action(2000), add_action("part-1.parquet")];
+            let v1_path = put_staged_commit(mem.as_ref(), &table_url, 1, &v1).await?;
+
+            let base_log_store =
+                default_logstore(mem.clone(), mem.clone(), &table_url, &Default::default());
+            let (recording_store, ops) = recording_log_store(base_log_store);
+            let mock_store =
+                MockCatalogManagedLogStore::new(recording_store, 1, vec![v1_path.clone()]);
+
+            Ok((table_url, mem, mock_store, ops, v1_path))
+        }
+
+        fn staged_object_store_path(log_path: &LogPath) -> Path {
+            let parsed: ParsedLogPath = log_path.clone().into();
+            Path::from(parsed.location.location.path().trim_start_matches('/'))
+        }
+
+        async fn table_file_paths(table: &DeltaTable) -> DeltaResult<Vec<String>> {
+            let mut paths: Vec<String> = table
+                .get_active_add_actions_by_predicate(None)
+                .map_ok(|view| view.path_raw().to_string())
+                .try_collect()
+                .await?;
+            paths.sort();
+            Ok(paths)
+        }
+
+        async fn tombstone_paths(
+            snapshot: &Snapshot,
+            log_store: &dyn LogStore,
+        ) -> DeltaResult<Vec<String>> {
+            let mut paths: Vec<String> = snapshot
+                .tombstones(log_store)
+                .map_ok(|tombstone| tombstone.path().to_string())
+                .try_collect()
+                .await?;
+            paths.sort();
+            Ok(paths)
+        }
+
+        #[tokio::test]
+        async fn test_catalog_managed_noop_update_reuses_snapshot_with_zero_storage_io()
+        -> TestResult {
+            let (_url, _mem, mock_store, mut ops, _v1) = setup_catalog_table_v1().await?;
+            let mut table = DeltaTable::new(mock_store.clone());
+            table.load().await?;
+            assert_eq!(table.version(), Some(1));
+            assert_eq!(mock_store.take_catalog_tail_calls(), 1);
+
+            let prior_snapshot = table.snapshot()?.snapshot.snapshot.clone();
+            let prior_materialized = prior_snapshot
+                .materialized_files()
+                .cloned()
+                .expect("expected materialized files");
+            drain_recorded_ops(&mut ops).await;
+
+            table.update_incremental(None).await?;
+
+            assert_eq!(mock_store.take_catalog_tail_calls(), 1);
+            assert_eq!(table.version(), Some(1));
+            let after_snapshot = &table.snapshot()?.snapshot.snapshot;
+            assert!(Arc::ptr_eq(after_snapshot, &prior_snapshot));
+            assert!(Arc::ptr_eq(
+                after_snapshot
+                    .materialized_files()
+                    .expect("expected materialized files"),
+                &prior_materialized
+            ));
+            let update_ops = drain_recorded_ops(&mut ops).await;
+            assert!(
+                update_ops.is_empty(),
+                "expected zero storage operations on catalog no-op refresh, got {update_ops:?}"
+            );
+            Ok(())
+        }
+
+        #[tokio::test]
+        async fn test_catalog_managed_incremental_update_across_staged_commits() -> TestResult {
+            let (url, mem, mock_store, mut ops, v1_path) = setup_catalog_table_v1().await?;
+            let mut table = DeltaTable::new(mock_store.clone());
+            table.load().await?;
+            assert_eq!(
+                table_file_paths(&table).await?,
+                vec!["part-0.parquet", "part-1.parquet"]
+            );
+            assert_eq!(mock_store.take_catalog_tail_calls(), 1);
+            drain_recorded_ops(&mut ops).await;
+
+            let v2 = vec![commit_info_action(3000), add_action("part-2.parquet")];
+            let v2_path = put_staged_commit(mem.as_ref(), &url, 2, &v2).await?;
+            let v3 = vec![
+                commit_info_action(4000),
+                remove_action("part-1.parquet"),
+                add_action("part-3.parquet"),
+            ];
+            let v3_path = put_staged_commit(mem.as_ref(), &url, 3, &v3).await?;
+            mock_store.set_tail(3, vec![v1_path, v2_path, v3_path]);
+
+            table.update_incremental(None).await?;
+
+            assert_eq!(mock_store.take_catalog_tail_calls(), 1);
+            assert_eq!(table.version(), Some(3));
+            assert_eq!(
+                table_file_paths(&table).await?,
+                vec!["part-0.parquet", "part-2.parquet", "part-3.parquet"]
+            );
+
+            // Incremental update should read only the new commits (v2 and v3) during P+M and
+            // file materialization rather than replaying from v0.
+            let update_ops = drain_recorded_ops(&mut ops).await;
+            let commit_reads = update_ops
+                .iter()
+                .filter(|op| {
+                    matches!(
+                        op,
+                        RecordedObjectStoreOperation::Get(RecordedPathKind::Commit)
+                            | RecordedObjectStoreOperation::GetOpts(RecordedPathKind::Commit)
+                    )
+                })
+                .count();
+            // P+M replay reads v2 & v3 (2 reads) and incremental file replay reads v2 & v3 (2 reads);
+            // a full rebuild from v0 would also read v0 & v1 (>= 6 reads) plus _last_checkpoint.
+            assert!(
+                commit_reads <= 4,
+                "expected incremental commit reads only for v2..=v3, got {commit_reads} reads: {update_ops:?}"
+            );
+            Ok(())
+        }
+
+        #[tokio::test]
+        async fn test_catalog_managed_staged_to_published_transition() -> TestResult {
+            let (url, mem, mock_store, _ops, v1_path) = setup_catalog_table_v1().await?;
+            let mut table = DeltaTable::new(mock_store.clone());
+            table.load().await?;
+            assert_eq!(table.version(), Some(1));
+            assert_eq!(mock_store.take_catalog_tail_calls(), 1);
+
+            // v1 is backfilled to _delta_log/, its staged file is deleted, and it is dropped from
+            // the catalog tail; v2 arrives staged with a remove action.
+            let v1_actions = vec![commit_info_action(2000), add_action("part-1.parquet")];
+            put_published_commit(mem.as_ref(), 1, &v1_actions).await?;
+            mem.delete(&staged_object_store_path(&v1_path)).await?;
+            let v2_actions = vec![
+                commit_info_action(3000),
+                remove_action("part-1.parquet"),
+                add_action("part-2.parquet"),
+            ];
+            let v2_path = put_staged_commit(mem.as_ref(), &url, 2, &v2_actions).await?;
+            mock_store.set_tail(2, vec![v2_path.clone()]);
+
+            table.update_incremental(None).await?;
+            assert_eq!(mock_store.take_catalog_tail_calls(), 1);
+            assert_eq!(table.version(), Some(2));
+            assert_eq!(
+                table_file_paths(&table).await?,
+                vec!["part-0.parquet", "part-2.parquet"]
+            );
+            assert_eq!(
+                tombstone_paths(table.snapshot()?.snapshot().snapshot(), mock_store.as_ref())
+                    .await?,
+                vec!["part-1.parquet"]
+            );
+
+            // Both v2 and a new v3 are published and staged v2 is deleted; catalog tail is empty.
+            put_published_commit(mem.as_ref(), 2, &v2_actions).await?;
+            mem.delete(&staged_object_store_path(&v2_path)).await?;
+            let v3_actions = vec![
+                commit_info_action(4000),
+                remove_action("part-0.parquet"),
+                add_action("part-3.parquet"),
+            ];
+            put_published_commit(mem.as_ref(), 3, &v3_actions).await?;
+            mock_store.set_tail(3, vec![]);
+
+            table.update_incremental(None).await?;
+            assert_eq!(mock_store.take_catalog_tail_calls(), 1);
+            assert_eq!(table.version(), Some(3));
+            assert_eq!(
+                table_file_paths(&table).await?,
+                vec!["part-2.parquet", "part-3.parquet"]
+            );
+            assert_eq!(
+                tombstone_paths(table.snapshot()?.snapshot().snapshot(), mock_store.as_ref())
+                    .await?,
+                vec!["part-0.parquet", "part-1.parquet"]
+            );
+            Ok(())
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn test_catalog_managed_backfill_without_version_bump_reconciles_log_segment()
+        -> TestResult {
+            let mem = Arc::new(InMemory::new());
+            let table_url = Url::parse("memory:///").unwrap();
+
+            let v0_actions = vec![
+                commit_info_action(1000),
+                json!({
+                    "protocol": {
+                        "minReaderVersion": 3,
+                        "minWriterVersion": 7,
+                        "readerFeatures": ["catalogManaged"],
+                        "writerFeatures": ["catalogManaged", "inCommitTimestamp"]
+                    }
+                }),
+                metadata_action(json!({"delta.enableInCommitTimestamps": "true"})),
+                add_action("part-0.parquet"),
+            ];
+            put_published_commit(mem.as_ref(), 0, &v0_actions).await?;
+
+            let v1_actions = vec![
+                commit_info_action(2000),
+                remove_action("part-0.parquet"),
+                add_action("part-1.parquet"),
+            ];
+            let v1_staged = put_staged_commit(mem.as_ref(), &table_url, 1, &v1_actions).await?;
+
+            let v2_actions = vec![commit_info_action(3000), add_action("part-2.parquet")];
+            let v2_staged = put_staged_commit(mem.as_ref(), &table_url, 2, &v2_actions).await?;
+
+            let base_log_store = default_logstore(
+                mem.clone(),
+                mem.clone(),
+                &table_url,
+                &StorageConfig::default(),
+            );
+            let mock_store = MockCatalogManagedLogStore::new(
+                base_log_store,
+                2,
+                vec![v1_staged.clone(), v2_staged.clone()],
+            );
+
+            // Load two eager tables (for `None` and `Some(2)` refreshes) and one lazy snapshot
+            // while v1 and v2 are still staged.
+            let mut table_latest = DeltaTable::new(mock_store.clone());
+            table_latest.load().await?;
+            let mut table_pinned = DeltaTable::new(mock_store.clone());
+            table_pinned.load().await?;
+            let lazy_snapshot = Arc::new(Snapshot::try_new(mock_store.as_ref(), None).await?);
+            assert!(!lazy_snapshot.has_materialized_files_for_test());
+            assert_eq!(mock_store.take_catalog_tail_calls(), 3);
+
+            // Publish v1 and v2, checkpoint at v1, delete the staged v1 file, and clear the tail
+            // without bumping the table version.
+            put_published_commit(mem.as_ref(), 1, &v1_actions).await?;
+            put_published_commit(mem.as_ref(), 2, &v2_actions).await?;
+            mock_store.set_tail(2, vec![]);
+            checkpoints::create_checkpoint_for(1, mock_store.as_ref()).await?;
+            assert_eq!(mock_store.take_catalog_tail_calls(), 1);
+            mem.delete(&staged_object_store_path(&v1_staged)).await?;
+
+            // Refresh with target_version = None: single catalog call, adopts v1 checkpoint, and
+            // reading tombstones succeeds without touching the deleted staged v1 path.
+            table_latest.update_incremental(None).await?;
+            assert_eq!(mock_store.take_catalog_tail_calls(), 1);
+            assert_eq!(table_latest.version(), Some(2));
+            assert_eq!(
+                table_latest
+                    .snapshot()?
+                    .snapshot
+                    .snapshot
+                    .checkpoint_version(),
+                Some(1)
+            );
+            assert_eq!(
+                table_file_paths(&table_latest).await?,
+                vec!["part-1.parquet", "part-2.parquet"]
+            );
+            assert_eq!(
+                tombstone_paths(
+                    table_latest.snapshot()?.snapshot().snapshot(),
+                    mock_store.as_ref(),
+                )
+                .await?,
+                vec!["part-0.parquet"]
+            );
+
+            // Refresh with target_version = Some(2): same guarantees.
+            table_pinned.update_incremental(Some(2)).await?;
+            assert_eq!(mock_store.take_catalog_tail_calls(), 1);
+            assert_eq!(table_pinned.version(), Some(2));
+            assert_eq!(
+                table_pinned
+                    .snapshot()?
+                    .snapshot
+                    .snapshot
+                    .checkpoint_version(),
+                Some(1)
+            );
+            assert_eq!(
+                table_file_paths(&table_pinned).await?,
+                vec!["part-1.parquet", "part-2.parquet"]
+            );
+            assert_eq!(
+                tombstone_paths(
+                    table_pinned.snapshot()?.snapshot().snapshot(),
+                    mock_store.as_ref(),
+                )
+                .await?,
+                vec!["part-0.parquet"]
+            );
+
+            // Lazy snapshot without materialized_files also reconciles cleanly and reads both
+            // active files and tombstones from the reconciled log segment.
+            let refreshed_tail = mock_store.catalog_log_tail().await?;
+            assert_eq!(mock_store.take_catalog_tail_calls(), 1);
+            let updated_lazy = lazy_snapshot
+                .update_with_catalog(mock_store.engine(), None, refreshed_tail)
+                .await?;
+            assert!(!updated_lazy.has_materialized_files_for_test());
+            assert_eq!(updated_lazy.checkpoint_version(), Some(1));
+            assert_eq!(
+                active_add_paths(updated_lazy.as_ref(), mock_store.as_ref()).await?,
+                vec!["part-1.parquet", "part-2.parquet"]
+            );
+            assert_eq!(
+                tombstone_paths(updated_lazy.as_ref(), mock_store.as_ref()).await?,
+                vec!["part-0.parquet"]
+            );
+            Ok(())
+        }
+
+        #[tokio::test]
+        async fn test_catalog_managed_snapshot_update_same_version_without_tail_preserves_noop()
+        -> TestResult {
+            let (_url, _mem, mock_store, _ops, _v1) = setup_catalog_table_v1().await?;
+            let snapshot = Arc::new(Snapshot::try_new(mock_store.as_ref(), None).await?);
+            assert_eq!(snapshot.version(), 1);
+            assert_eq!(snapshot.checkpoint_version(), None);
+
+            let updated = snapshot
+                .clone()
+                .update(mock_store.engine(), Some(1))
+                .await?;
+            assert!(Arc::ptr_eq(&updated, &snapshot));
+            Ok(())
+        }
+
+        #[tokio::test]
+        async fn test_catalog_managed_ignores_unratified_filesystem_commit_beyond_max_version()
+        -> TestResult {
+            let (url, mem, mock_store, mut ops, v1_path) = setup_catalog_table_v1().await?;
+            let mut table = DeltaTable::new(mock_store.clone());
+            table.load().await?;
+            assert_eq!(table.version(), Some(1));
+            assert_eq!(mock_store.take_catalog_tail_calls(), 1);
+
+            // Write an unratified commit at v2 directly to storage while catalog stays at v1.
+            let unratified_v2 = vec![
+                commit_info_action(3000),
+                add_action("unratified-v2.parquet"),
+            ];
+            put_published_commit(mem.as_ref(), 2, &unratified_v2).await?;
+
+            let prior_snapshot = table.snapshot()?.snapshot.snapshot.clone();
+            drain_recorded_ops(&mut ops).await;
+
+            table.update_incremental(None).await?;
+
+            assert_eq!(mock_store.take_catalog_tail_calls(), 1);
+            assert_eq!(table.version(), Some(1));
+            assert!(Arc::ptr_eq(
+                &table.snapshot()?.snapshot.snapshot,
+                &prior_snapshot
+            ));
+            assert_eq!(
+                table_file_paths(&table).await?,
+                vec!["part-0.parquet", "part-1.parquet"]
+            );
+            assert!(drain_recorded_ops(&mut ops).await.is_empty());
+
+            // Now ratify staged v2 while an unratified v3 also exists on storage.
+            let ratified_v2 = vec![commit_info_action(3500), add_action("ratified-v2.parquet")];
+            let v2_path = put_staged_commit(mem.as_ref(), &url, 2, &ratified_v2).await?;
+            let unratified_v3 = vec![
+                commit_info_action(4000),
+                add_action("unratified-v3.parquet"),
+            ];
+            put_published_commit(mem.as_ref(), 3, &unratified_v3).await?;
+            mock_store.set_tail(2, vec![v1_path, v2_path]);
+
+            table.update_incremental(None).await?;
+
+            assert_eq!(mock_store.take_catalog_tail_calls(), 1);
+            assert_eq!(table.version(), Some(2));
+            assert_eq!(
+                table_file_paths(&table).await?,
+                vec!["part-0.parquet", "part-1.parquet", "ratified-v2.parquet"]
+            );
+            Ok(())
+        }
+
+        #[tokio::test]
+        async fn test_catalog_managed_target_version_bounds_and_time_travel() -> TestResult {
+            let (url, mem, mock_store, _ops, v1_path) = setup_catalog_table_v1().await?;
+            let v2 = vec![commit_info_action(3000), add_action("part-2.parquet")];
+            let v2_path = put_staged_commit(mem.as_ref(), &url, 2, &v2).await?;
+            mock_store.set_tail(2, vec![v1_path.clone(), v2_path.clone()]);
+
+            // Load at v0 via time travel.
+            let mut table = DeltaTable::new(mock_store.clone());
+            table.load_version(0).await?;
+            assert_eq!(table.version(), Some(0));
+            assert_eq!(table_file_paths(&table).await?, vec!["part-0.parquet"]);
+            assert_eq!(mock_store.take_catalog_tail_calls(), 1);
+
+            // Advance incrementally to v1 (current < v <= max_version).
+            table.update_incremental(Some(1)).await?;
+            assert_eq!(mock_store.take_catalog_tail_calls(), 1);
+            assert_eq!(table.version(), Some(1));
+            assert_eq!(
+                table_file_paths(&table).await?,
+                vec!["part-0.parquet", "part-1.parquet"]
+            );
+
+            // Same-version explicit update preserves Arc when no late checkpoint exists.
+            let prior_snapshot = table.snapshot()?.snapshot.snapshot.clone();
+            table.update_incremental(Some(1)).await?;
+            assert_eq!(mock_store.take_catalog_tail_calls(), 1);
+            assert!(Arc::ptr_eq(
+                &table.snapshot()?.snapshot.snapshot,
+                &prior_snapshot
+            ));
+
+            // Requesting a version above max_version must fail.
+            let err = table.update_incremental(Some(3)).await.unwrap_err();
+            assert!(
+                err.to_string().contains("exceeds max catalog version"),
+                "unexpected error: {err}"
+            );
+            assert_eq!(mock_store.take_catalog_tail_calls(), 1);
+            assert_eq!(table.version(), Some(1));
+
+            // Requesting a version below current must return VersionDowngrade without a catalog
+            // RPC, both via DeltaTable::update_incremental and directly via EagerSnapshot::update.
+            let err = table.update_incremental(Some(0)).await.unwrap_err();
+            assert!(matches!(
+                err,
+                DeltaTableError::VersionDowngrade {
+                    current_version: 1,
+                    requested_version: 0,
+                }
+            ));
+            assert_eq!(mock_store.take_catalog_tail_calls(), 0);
+
+            let mut eager = table.snapshot()?.snapshot.clone();
+            let err = eager
+                .update(mock_store.as_ref(), Some(0))
+                .await
+                .unwrap_err();
+            assert!(matches!(
+                err,
+                DeltaTableError::VersionDowngrade {
+                    current_version: 1,
+                    requested_version: 0,
+                }
+            ));
+            assert_eq!(mock_store.take_catalog_tail_calls(), 0);
+
+            // Catalog reporting max_version < current_version must fail rather than ignore ceiling.
+            mock_store.set_tail(0, vec![]);
+            assert!(table.update_incremental(None).await.is_err());
+            assert_eq!(mock_store.take_catalog_tail_calls(), 1);
+            assert!(table.update_incremental(Some(1)).await.is_err());
+            assert_eq!(mock_store.take_catalog_tail_calls(), 1);
+
+            // Restore catalog tail and verify backwards time travel via load_version.
+            mock_store.set_tail(2, vec![v1_path, v2_path]);
+            table.update_incremental(None).await?;
+            assert_eq!(table.version(), Some(2));
+            assert_eq!(mock_store.take_catalog_tail_calls(), 1);
+
+            table.load_version(0).await?;
+            assert_eq!(table.version(), Some(0));
+            assert_eq!(table_file_paths(&table).await?, vec!["part-0.parquet"]);
+            assert_eq!(mock_store.take_catalog_tail_calls(), 1);
+
+            Ok(())
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn test_catalog_managed_same_version_update_adopts_late_checkpoint() -> TestResult {
+            let mem = Arc::new(InMemory::new());
+            let table_url = Url::parse("memory:///").unwrap();
+
+            let v0 = vec![
+                commit_info_action(1000),
+                json!({
+                    "protocol": {
+                        "minReaderVersion": 3,
+                        "minWriterVersion": 7,
+                        "readerFeatures": ["catalogManaged"],
+                        "writerFeatures": ["catalogManaged", "inCommitTimestamp"]
+                    }
+                }),
+                metadata_action(json!({"delta.enableInCommitTimestamps": "true"})),
+                add_action("part-0.parquet"),
+            ];
+            put_published_commit(mem.as_ref(), 0, &v0).await?;
+            let v1 = vec![commit_info_action(2000), add_action("part-1.parquet")];
+            put_published_commit(mem.as_ref(), 1, &v1).await?;
+
+            let base_log_store =
+                default_logstore(mem.clone(), mem, &table_url, &StorageConfig::default());
+            let mock_store = MockCatalogManagedLogStore::new(base_log_store, 1, vec![]);
+
+            let mut table = DeltaTable::new(mock_store.clone());
+            table.load().await?;
+            assert_eq!(table.version(), Some(1));
+            assert_eq!(
+                table.snapshot()?.snapshot.snapshot.checkpoint_version(),
+                None
+            );
+            assert_eq!(mock_store.take_catalog_tail_calls(), 1);
+
+            checkpoints::create_checkpoint(&table).await?;
+            assert_eq!(mock_store.take_catalog_tail_calls(), 1);
+
+            table.update_incremental(Some(1)).await?;
+            assert_eq!(mock_store.take_catalog_tail_calls(), 1);
+            assert_eq!(table.version(), Some(1));
+            assert_eq!(
+                table.snapshot()?.snapshot.snapshot.checkpoint_version(),
+                Some(1)
+            );
+            assert_eq!(
+                table_file_paths(&table).await?,
+                vec!["part-0.parquet", "part-1.parquet"]
+            );
+
+            // Publish v2 with a checkpoint and add a staged v3; update_incremental advances across
+            // the new checkpoint base and replays v3 incrementally on top of it.
+            let v2 = vec![commit_info_action(3000), add_action("part-2.parquet")];
+            put_published_commit(mock_store.object_store().as_ref(), 2, &v2).await?;
+            let v3 = vec![commit_info_action(4000), add_action("part-3.parquet")];
+            let v3_path =
+                put_staged_commit(mock_store.object_store().as_ref(), &table_url, 3, &v3).await?;
+            mock_store.set_tail(2, vec![]);
+            checkpoints::create_checkpoint_for(2, mock_store.as_ref()).await?;
+            assert_eq!(mock_store.take_catalog_tail_calls(), 1);
+
+            mock_store.set_tail(3, vec![v3_path]);
+            table.update_incremental(None).await?;
+            assert_eq!(mock_store.take_catalog_tail_calls(), 1);
+            assert_eq!(table.version(), Some(3));
+            assert_eq!(
+                table.snapshot()?.snapshot.snapshot.checkpoint_version(),
+                Some(2)
+            );
+            assert_eq!(
+                table_file_paths(&table).await?,
+                vec![
+                    "part-0.parquet",
+                    "part-1.parquet",
+                    "part-2.parquet",
+                    "part-3.parquet",
+                ]
+            );
+            Ok(())
+        }
     }
 }
