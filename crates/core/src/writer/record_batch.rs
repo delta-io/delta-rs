@@ -205,11 +205,7 @@ impl RecordBatchWriter {
     ) -> Self {
         let num_indexed_cols = configuration
             .get("delta.dataSkippingNumIndexedCols")
-            .and_then(|v| {
-                v.parse::<u64>()
-                    .ok()
-                    .map(DataSkippingNumIndexedCols::NumColumns)
-            })
+            .and_then(|v| DataSkippingNumIndexedCols::try_from(v.as_str()).ok())
             .unwrap_or(DataSkippingNumIndexedCols::NumColumns(
                 DEFAULT_NUM_INDEX_COLS,
             ));
@@ -1347,6 +1343,102 @@ mod tests {
         writer.write(batch).await.unwrap();
         let adds = writer.flush().await.unwrap();
         assert_eq!(adds.len(), 4);
+    }
+
+    async fn write_wide_table_and_read_stats(
+        num_cols: usize,
+        indexed_cols_cfg: Option<&str>,
+        constructor: &str,
+    ) -> serde_json::Value {
+        use arrow_array::Int64Array;
+        use arrow_schema::{DataType as ArrowDataType, Field as ArrowField};
+        use delta_kernel::schema::{DataType as KernelDataType, PrimitiveType, StructField};
+
+        let col_names: Vec<String> = (0..num_cols).map(|i| format!("c{i:02}")).collect();
+        let kernel_fields: Vec<StructField> = col_names
+            .iter()
+            .map(|name| {
+                StructField::nullable(name.clone(), KernelDataType::Primitive(PrimitiveType::Long))
+            })
+            .collect();
+        let arrow_schema = Arc::new(ArrowSchema::new(
+            col_names
+                .iter()
+                .map(|name| ArrowField::new(name, ArrowDataType::Int64, true))
+                .collect::<Vec<_>>(),
+        ));
+        let columns: Vec<ArrayRef> = (0..num_cols)
+            .map(|i| Arc::new(Int64Array::from(vec![Some(i as i64)])) as ArrayRef)
+            .collect();
+        let batch = RecordBatch::try_new(arrow_schema.clone(), columns).unwrap();
+
+        let table_dir = tempfile::tempdir().unwrap();
+        let table_uri = url::Url::from_directory_path(table_dir.path())
+            .unwrap()
+            .to_string();
+
+        let mut builder = CreateBuilder::new()
+            .with_location(&table_uri)
+            .with_columns(kernel_fields);
+        if let Some(val) = indexed_cols_cfg {
+            builder = builder.with_configuration([(
+                "delta.dataSkippingNumIndexedCols".to_string(),
+                Some(val.to_string()),
+            )]);
+        }
+        let table = builder.await.unwrap();
+
+        let mut writer = match constructor {
+            "for_table" => RecordBatchWriter::for_table(&table).unwrap(),
+            "try_new_checked" => {
+                RecordBatchWriter::try_new_checked(&table_uri, arrow_schema, None, None)
+                    .await
+                    .unwrap()
+            }
+            "for_blind_appends" => {
+                let blind = crate::BlindDeltaTable::try_new(&table_uri).await.unwrap();
+                RecordBatchWriter::for_blind_appends(&blind).unwrap()
+            }
+            other => panic!("unexpected constructor: {other}"),
+        };
+
+        writer.write(batch).await.unwrap();
+        let adds = writer.flush().await.unwrap();
+        assert_eq!(adds.len(), 1);
+        serde_json::from_str(adds[0].stats.as_deref().unwrap()).unwrap()
+    }
+
+    #[tokio::test]
+    async fn test_record_batch_writer_num_indexed_cols_all_columns() {
+        for constructor in ["for_table", "try_new_checked", "for_blind_appends"] {
+            let stats = write_wide_table_and_read_stats(40, Some("-1"), constructor).await;
+            for stat_key in ["minValues", "maxValues", "nullCount"] {
+                let len = stats[stat_key].as_object().unwrap().len();
+                assert_eq!(
+                    len, 40,
+                    "{constructor}: expected 40 columns in {stat_key} for -1, got {len}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn test_record_batch_writer_num_indexed_cols_explicit_default_and_malformed() {
+        for (cfg, expected) in [
+            (Some("40"), 40),
+            (None, 32),
+            (Some("-2"), 32),
+            (Some("not-an-int"), 32),
+        ] {
+            let stats = write_wide_table_and_read_stats(40, cfg, "for_table").await;
+            for stat_key in ["minValues", "maxValues", "nullCount"] {
+                let len = stats[stat_key].as_object().unwrap().len();
+                assert_eq!(
+                    len, expected,
+                    "cfg={cfg:?}: expected {expected} columns in {stat_key}, got {len}"
+                );
+            }
+        }
     }
 
     // The following sets of tests are related to #1386 and mergeSchema support
