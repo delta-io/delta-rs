@@ -1,4 +1,4 @@
-mkdocs==1.5.3
+mkdocs==1.6.1
 # 0.45 results in build errors on our native symbols
 griffe==0.44
 mkdocstrings[python]==0.23.0
