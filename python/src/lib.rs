@@ -43,8 +43,7 @@ use deltalake::errors::DeltaTableError;
 use deltalake::kernel::scalars::ScalarExt;
 use deltalake::kernel::transaction::{CommitBuilder, CommitProperties, TableReference};
 use deltalake::kernel::{
-    Action, Add, EagerSnapshot, IsolationLevel, LogicalFileView, MetadataExt as _, Remove,
-    Transaction, Version,
+    Action, Add, EagerSnapshot, IsolationLevel, LogicalFileView, Remove, Transaction, Version,
 };
 use deltalake::logstore::LogStoreRef;
 use deltalake::logstore::{IORuntime, ObjectStoreRef};
@@ -1746,7 +1745,7 @@ impl RawDeltaTable {
                             Ok(snapshot.metadata().clone())
                         })?;
                         metadata = metadata
-                            .with_schema(&schema)
+                            .with_schema(Arc::new(schema.clone()))
                             .map_err(DeltaTableError::from)
                             .map_err(PythonError::from)?;
                         commit_actions.push(Action::Metadata(metadata));
@@ -2546,7 +2545,7 @@ fn scalar_to_py<'py>(value: &Scalar, py_date: &Bound<'py, PyAny>) -> PyResult<Bo
         Decimal(_) => value.serialize().into_py_any(py)?,
         Struct(data) => {
             let py_struct = PyDict::new(py);
-            for (field, value) in data.fields().iter().zip(data.values().iter()) {
+            for (field, value) in data.fields().zip(data.values().iter()) {
                 py_struct.set_item(field.name(), scalar_to_py(value, py_date)?)?;
             }
             py_struct.into_py_any(py)?
@@ -2607,7 +2606,6 @@ fn filestats_to_expression_next<'py>(
     if let Some(partitions_values) = file_info.partition_values() {
         for (column, value) in partitions_values
             .fields()
-            .iter()
             .zip(partitions_values.values().iter())
         {
             let column = column.name().to_string();
@@ -2630,7 +2628,7 @@ fn filestats_to_expression_next<'py>(
 
     // NOTE: null_counts should always return a struct scalar.
     if let Some(Scalar::Struct(data)) = file_info.null_counts() {
-        for (field, value) in data.fields().iter().zip(data.values().iter()) {
+        for (field, value) in data.fields().zip(data.values().iter()) {
             let is_opaque_container_field = schema
                 .field_with_name(field.name())
                 .map(|field| is_opaque_container_arrow_type(field.data_type()))
@@ -2652,7 +2650,7 @@ fn filestats_to_expression_next<'py>(
 
     // NOTE: min_values should always return a struct scalar.
     if let Some(Scalar::Struct(data)) = file_info.min_values() {
-        for (field, value) in data.fields().iter().zip(data.values().iter()) {
+        for (field, value) in data.fields().zip(data.values().iter()) {
             if stats_columns.contains(field.name()) {
                 match value {
                     // TODO: Handle nested field statistics.
@@ -2683,7 +2681,7 @@ fn filestats_to_expression_next<'py>(
 
     // NOTE: max_values should always return a struct scalar.
     if let Some(Scalar::Struct(data)) = file_info.max_values() {
-        for (field, value) in data.fields().iter().zip(data.values().iter()) {
+        for (field, value) in data.fields().zip(data.values().iter()) {
             if stats_columns.contains(field.name()) {
                 match value {
                     // TODO: Handle nested field statistics.
