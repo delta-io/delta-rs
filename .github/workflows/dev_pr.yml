@@ -2,7 +2,8 @@ name: dev_pr
 
 # Trigger whenever a PR is changed (title as well as new / changed commits)
 on:
-  pull_request_target:
+  # Labeler and commitlint only; checkouts are base-ref and persist-credentials is off.
+  pull_request_target: # zizmor: ignore[dangerous-triggers]
     types:
       - opened
       - edited

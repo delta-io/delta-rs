@@ -6,7 +6,8 @@ on:
   issues:
     types:
       - opened
-  pull_request_target:
+  # Labels only; reads CODEOWNERS via API, never checks out PR code.
+  pull_request_target: # zizmor: ignore[dangerous-triggers]
     types:
       - opened
 

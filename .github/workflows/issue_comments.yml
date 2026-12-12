@@ -1,10 +1,8 @@
 name: Comment Commands
 on:
-  issue_comment:
+  # Only reads comment login via env var; no checkout or PR code.
+  issue_comment: # zizmor: ignore[dangerous-triggers]
     types: created
-
-permissions:
-  issues: write
 
 jobs:
   # When a comment is created on an issue, we can automatically remove the
@@ -12,6 +10,8 @@ jobs:
   # revisited
   remove-labels:
     runs-on: ubuntu-slim
+    permissions:
+      issues: write
     if: ${{ !github.event.issue.pull_request }}
     steps:
       - name: Remove awaiting-feedback label if present
@@ -25,6 +25,8 @@ jobs:
 
   issue_assign:
     runs-on: ubuntu-slim
+    permissions:
+      issues: write
     if: (!github.event.issue.pull_request) && github.event.comment.body == 'take'
     concurrency:
       # Only run one a time per user
