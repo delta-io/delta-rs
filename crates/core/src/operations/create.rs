@@ -55,7 +55,7 @@ fn data_type_has_column_mapping_metadata(data_type: &DataType) -> bool {
             data_type_has_column_mapping_metadata(map.key_type())
                 || data_type_has_column_mapping_metadata(map.value_type())
         }
-        DataType::Struct(fields) | DataType::Variant(fields) => {
+        DataType::Struct(fields) | DataType::Variant(fields) | DataType::File(fields) => {
             fields.fields().any(field_has_column_mapping_metadata)
         }
         DataType::Primitive(_) => false,

@@ -548,11 +548,11 @@ pub trait StructDataExt {
 
 impl StructDataExt for StructData {
     fn field(&self, name: &str) -> Option<&StructField> {
-        self.fields().iter().find(|f| f.name() == name)
+        self.fields().find(|f| f.name() == name)
     }
 
     fn index_of(&self, name: &str) -> Option<usize> {
-        self.fields().iter().position(|f| f.name() == name)
+        self.fields().position(|f| f.name() == name)
     }
 
     fn value(&self, index: usize) -> Option<&Scalar> {
