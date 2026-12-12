@@ -77,6 +77,10 @@ Additionally, you can apply extra configurations through the
 and [ColumnProperties](../../api/delta_writer.md#deltalake.ColumnProperties)
 data classes.
 
+`max_row_group_size` limits a row group by row count. `max_row_group_bytes`
+limits it by approximate uncompressed size in bytes. When both are set, the
+smaller limit closes the row group.
+
 
 Here's how you can do it:
 ``` python

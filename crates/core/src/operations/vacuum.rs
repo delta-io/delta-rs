@@ -383,7 +383,15 @@ impl VacuumBuilder {
         };
 
         let keep_files = match &self.keep_versions {
-            Some(versions) => collect_keep_version_paths(self.log_store.as_ref(), versions).await?,
+            Some(versions) => {
+                // The plan's active paths already protect the files of its own version.
+                let other_versions: Vec<Version> = versions
+                    .iter()
+                    .copied()
+                    .filter(|version| *version != snapshot.version())
+                    .collect();
+                collect_keep_version_paths(self.log_store.as_ref(), &other_versions).await?
+            }
             _ => HashSet::new(),
         };
 
@@ -1293,6 +1301,43 @@ mod tests {
 
         assert_eq!(plan.files_to_delete, vec![expected_path]);
         assert_eq!(plan.file_sizes, vec![7]);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn keeping_the_current_version_changes_neither_deletions_nor_reads() -> DeltaResult<()> {
+        use crate::test_utils::object_store::{
+            drain_recorded_object_store_operations, recording_log_store,
+        };
+
+        let table = open_table(ensure_table_uri("../test/tests/data/simple_table")?).await?;
+        let (log_store, mut operations) = recording_log_store(table.log_store());
+        let mut table = DeltaTable::new(log_store);
+        table.load().await?;
+        let version = table.version().unwrap();
+        drain_recorded_object_store_operations(&mut operations).await;
+
+        let (table, mut older_only) = table
+            .vacuum()
+            .with_dry_run(true)
+            .with_keep_versions(&[2])
+            .await?;
+        let older_only_io = drain_recorded_object_store_operations(&mut operations).await;
+        let (_, mut with_current) = table
+            .vacuum()
+            .with_dry_run(true)
+            .with_keep_versions(&[2, version])
+            .await?;
+        let with_current_io = drain_recorded_object_store_operations(&mut operations).await;
+
+        older_only.files_deleted.sort();
+        with_current.files_deleted.sort();
+        assert_eq!(with_current.files_deleted, older_only.files_deleted);
+        assert_eq!(
+            with_current_io.len(),
+            older_only_io.len(),
+            "{with_current_io:?} vs {older_only_io:?}"
+        );
         Ok(())
     }
 
