@@ -1269,3 +1269,56 @@ async fn test_update_cdc_value_equal_to_existing_row() {
     "+-------+------------------+-----------------+",
     ], &batches }
 }
+
+async fn generated_column_table() -> DeltaTable {
+    let table = DeltaTable::new_in_memory()
+        .create()
+        .with_columns([
+            StructField::new("id", DeltaDataType::LONG, true),
+            StructField::new("x", DeltaDataType::LONG, true),
+            StructField::new("y", DeltaDataType::LONG, true).with_metadata([(
+                "delta.generationExpression",
+                delta_kernel::schema::MetadataValue::String("x * 2".to_string()),
+            )]),
+        ])
+        .await
+        .unwrap();
+
+    let batch = RecordBatch::try_from_iter([
+        (
+            "id",
+            Arc::new(arrow::array::Int64Array::from(vec![1, 2])) as arrow::array::ArrayRef,
+        ),
+        (
+            "x",
+            Arc::new(arrow::array::Int64Array::from(vec![5, 7])) as arrow::array::ArrayRef,
+        ),
+    ])
+    .unwrap();
+    table.write(vec![batch]).await.unwrap()
+}
+
+#[tokio::test]
+async fn test_update_recomputes_generated_column() {
+    let table = generated_column_table().await;
+
+    let (table, metrics) = table
+        .update()
+        .with_predicate(col("id").eq(lit(1)))
+        .with_update("x", lit(10))
+        .await
+        .unwrap();
+    assert_eq!(metrics.num_updated_rows, 1);
+
+    assert_batches_sorted_eq!(
+        &[
+            "+----+----+----+",
+            "| id | x  | y  |",
+            "+----+----+----+",
+            "| 1  | 10 | 20 |",
+            "| 2  | 7  | 14 |",
+            "+----+----+----+",
+        ],
+        &get_data(&table).await
+    );
+}
