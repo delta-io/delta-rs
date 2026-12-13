@@ -47,8 +47,9 @@ object_store = { version = "0.14.2" }
 parquet = { version = "60" }
 
 # datafusion 56
-datafusion = { version = "56.0" }
-datafusion-datasource = { version = "56.0" }
+# Defaults include `compression` (liblzma, bzip2). Crates opt into the features they use.
+datafusion = { version = "56.0", default-features = false }
+datafusion-datasource = { version = "56.0", default-features = false }
 datafusion-physical-expr-adapter = { version = "56.0" }
 datafusion-ffi = { version = "56.0" }
 datafusion-proto = { version = "56.0" }
