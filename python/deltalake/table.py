@@ -303,6 +303,11 @@ class Metadata:
         """Return the DeltaTable properties."""
         return self._metadata.configuration
 
+    @property
+    def format_options(self) -> dict[str, str]:
+        """Return the `format.options` map (e.g. Parquet writer options like CDC)."""
+        return self._metadata.format_options
+
     def __str__(self) -> str:
         return (
             f"Metadata(id: {self._metadata.id}, name: {self._metadata.name}, "
@@ -474,6 +479,7 @@ class DeltaTable:
         configuration: Mapping[str, str | None] | None = None,
         storage_options: dict[str, str] | None = None,
         *args: Any,
+        format_options: Mapping[str, str] | None = None,
         commit_properties: CommitProperties | None = None,
         post_commithook_properties: PostCommitHookProperties | None = None,
         raise_if_key_not_exists: bool = cast(bool, _DEFAULT_TRUE),
@@ -492,6 +498,8 @@ class DeltaTable:
             description: User-provided description for this table.
             configuration:  A map containing configuration options for the metadata action.
             storage_options: Options passed to the object store crate.
+            format_options: A map of Parquet format options stored on the metadata action,
+                e.g. `contentDefinedChunking.enabled` to write data files with content-defined chunking.
             commit_properties: properties of the transaction commit. If None, default values are used.
             post_commithook_properties: properties for the post commit hook. If None, default values are used.
             raise_if_key_not_exists: Whether to raise an error if the configuration uses keys that are not Delta keys
@@ -569,6 +577,7 @@ class DeltaTable:
             storage_options,
             commit_properties,
             post_commithook_properties,
+            format_options,
         )
 
         return cls(table_uri=table_uri, storage_options=storage_options)
@@ -2815,6 +2824,7 @@ class TableOptimizer:
         *args: Any,
         commit_properties: CommitProperties | None = None,
         post_commithook_properties: PostCommitHookProperties | None = None,
+        max_deleted_rows_ratio: float | None = None,
     ) -> dict[str, Any]:
         """
         Compacts small files to reduce read overhead.
@@ -2844,6 +2854,9 @@ class TableOptimizer:
             writer_properties: Pass writer properties to the Rust parquet writer.
             commit_properties: properties of the transaction commit. If None, default values are used.
             post_commithook_properties: properties for the post commit hook. If None, default values are used.
+            max_deleted_rows_ratio: rewrite files when more than this share of their rows is marked
+                                    deleted by a deletion vector, even if they are already large. Must be
+                                    between 0.0 and 1.0; 1.0 turns this off. Defaults to 0.05, the same as Spark.
 
         Returns:
             optimize metrics
@@ -2888,6 +2901,7 @@ class TableOptimizer:
             writer_properties,
             commit_properties,
             post_commithook_properties,
+            max_deleted_rows_ratio,
         )
         self.table.update_incremental()
         return json.loads(metrics)

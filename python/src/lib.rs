@@ -37,13 +37,13 @@ use deltalake::arrow::array::{
 };
 use deltalake::datafile::properties::{DEFAULT_PARQUET_PROPERTIES, OPTIMIZE_PARQUET_PROPERTIES};
 use deltalake::delta_datafusion::create_session_state_with_spill_config;
+use deltalake::delta_datafusion::expr::fmt_expr_to_sql;
 use deltalake::delta_datafusion::expr::parse_sql_predicate_to_kernel;
 use deltalake::errors::DeltaTableError;
 use deltalake::kernel::scalars::ScalarExt;
 use deltalake::kernel::transaction::{CommitBuilder, CommitProperties, TableReference};
 use deltalake::kernel::{
-    Action, Add, EagerSnapshot, IsolationLevel, LogicalFileView, MetadataExt as _, Remove,
-    Transaction, Version,
+    Action, Add, EagerSnapshot, IsolationLevel, LogicalFileView, Remove, Transaction, Version,
 };
 use deltalake::logstore::LogStoreRef;
 use deltalake::logstore::{IORuntime, ObjectStoreRef};
@@ -64,6 +64,7 @@ use deltalake::protocol::{DeltaOperation, SaveMode};
 use deltalake::table::config::TablePropertiesExt as _;
 use deltalake::table::state::DeltaTableState;
 use deltalake::{DeltaResult, DeltaTable, DeltaTableBuilder, init_client_version};
+use deltalake_kernel_executor::expressions::to_datafusion_predicate_expr;
 use futures::TryStreamExt;
 use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::pybacked::PyBackedStr;
@@ -206,6 +207,7 @@ struct RawDeltaTableMetaData {
     partition_columns: Vec<String>,
     created_time: Option<i64>,
     configuration: HashMap<String, String>,
+    format_options: HashMap<String, String>,
 }
 
 type StringVec = Vec<String>;
@@ -526,6 +528,7 @@ impl RawDeltaTable {
             partition_columns: metadata.partition_columns().to_vec(),
             created_time: metadata.created_time(),
             configuration: metadata.configuration().clone(),
+            format_options: metadata.format_options().clone(),
         })
     }
 
@@ -839,7 +842,8 @@ impl RawDeltaTable {
         min_commit_interval = None,
         writer_properties=None,
         commit_properties=None,
-        post_commithook_properties=None
+        post_commithook_properties=None,
+        max_deleted_rows_ratio=None
     ))]
     #[allow(clippy::too_many_arguments)]
     pub fn compact_optimize(
@@ -854,6 +858,7 @@ impl RawDeltaTable {
         writer_properties: Option<PyWriterProperties>,
         commit_properties: Option<PyCommitProperties>,
         post_commithook_properties: Option<PyPostCommitHookProperties>,
+        max_deleted_rows_ratio: Option<f64>,
     ) -> PyResult<String> {
         let (table, metrics) = py.detach(|| {
             let table = self._table.lock().map_err(to_rt_err)?.clone();
@@ -878,6 +883,9 @@ impl RawDeltaTable {
             }
             if let Some(commit_interval) = min_commit_interval {
                 cmd = cmd.with_min_commit_interval(time::Duration::from_secs(commit_interval));
+            }
+            if let Some(ratio) = max_deleted_rows_ratio {
+                cmd = cmd.with_max_deleted_rows_ratio(ratio);
             }
 
             if let Some(writer_props) = writer_properties {
@@ -1696,7 +1704,7 @@ impl RawDeltaTable {
                 ));
             }
 
-            match mode {
+            let predicate = match mode {
                 SaveMode::Overwrite => {
                     let partitions_filters = partitions_filters.unwrap_or_default();
                     let converted_filters = convert_partition_filters(&partitions_filters)
@@ -1704,16 +1712,17 @@ impl RawDeltaTable {
 
                     let state = self.cloned_state()?;
                     let log_store = self.log_store()?;
-                    let filter = if converted_filters.is_empty() {
-                        None
+                    let (filter, predicate) = if converted_filters.is_empty() {
+                        (None, None)
                     } else {
-                        Some(Arc::new(
-                            conjunction_to_kernel_predicate(
-                                &converted_filters,
-                                state.schema().as_ref(),
-                            )
-                            .map_err(PythonError::from)?,
-                        ) as PredicateRef)
+                        let table_schema = state.schema();
+                        let filter =
+                            conjunction_to_kernel_predicate(&converted_filters, &table_schema)
+                                .map_err(PythonError::from)?;
+                        let predicate =
+                            conjunction_to_sql_predicate(&converted_filters, &table_schema)
+                                .map_err(PythonError::from)?;
+                        (Some(Arc::new(filter) as PredicateRef), Some(predicate))
                     };
                     let add_actions: Vec<_> = rt()
                         .block_on(async {
@@ -1736,24 +1745,26 @@ impl RawDeltaTable {
                             Ok(snapshot.metadata().clone())
                         })?;
                         metadata = metadata
-                            .with_schema(&schema)
+                            .with_schema(Arc::new(schema.clone()))
                             .map_err(DeltaTableError::from)
                             .map_err(PythonError::from)?;
                         commit_actions.push(Action::Metadata(metadata));
                     }
+                    predicate
                 }
                 _ => {
                     // This should be unreachable from Python
                     if &schema != existing_schema.as_ref() {
                         DeltaProtocolError::new_err("Cannot change schema except in overwrite.");
                     }
+                    None
                 }
-            }
+            };
 
             let operation = DeltaOperation::Write {
                 mode,
                 partition_by: Some(partition_by),
-                predicate: None,
+                predicate,
             };
 
             let properties =
@@ -2114,6 +2125,7 @@ impl RawDeltaTable {
         name=None,
         description=None,
         configuration=None,
+        format_options=None,
         writer_properties=None,
         commit_properties=None,
         post_commithook_properties=None
@@ -2131,6 +2143,7 @@ impl RawDeltaTable {
         name: Option<String>,
         description: Option<String>,
         configuration: Option<HashMap<String, Option<String>>>,
+        format_options: Option<HashMap<String, String>>,
         writer_properties: Option<PyWriterProperties>,
         commit_properties: Option<PyCommitProperties>,
         post_commithook_properties: Option<PyPostCommitHookProperties>,
@@ -2194,6 +2207,10 @@ impl RawDeltaTable {
 
             if let Some(config) = configuration {
                 builder = builder.with_configuration(config);
+            };
+
+            if let Some(format_options) = format_options {
+                builder = builder.with_format_options(format_options);
             };
 
             if let Some(commit_properties) =
@@ -2445,6 +2462,16 @@ fn convert_partition_filters(
         .collect()
 }
 
+/// Render a conjunction (AND) of filter literals as a SQL predicate, the dialect
+/// operation predicates such as `replaceWhere` are recorded and conflict-checked in.
+fn conjunction_to_sql_predicate(
+    literals: &[FilterLiteral<'_>],
+    table_schema: &delta_kernel::schema::StructType,
+) -> DeltaResult<String> {
+    let predicate = conjunction_to_kernel_predicate(literals, table_schema)?;
+    fmt_expr_to_sql(&to_datafusion_predicate_expr(&predicate, table_schema)?)
+}
+
 fn maybe_create_commit_properties(
     maybe_commit_properties: Option<PyCommitProperties>,
     post_commithook_properties: Option<PyPostCommitHookProperties>,
@@ -2518,7 +2545,7 @@ fn scalar_to_py<'py>(value: &Scalar, py_date: &Bound<'py, PyAny>) -> PyResult<Bo
         Decimal(_) => value.serialize().into_py_any(py)?,
         Struct(data) => {
             let py_struct = PyDict::new(py);
-            for (field, value) in data.fields().iter().zip(data.values().iter()) {
+            for (field, value) in data.fields().zip(data.values().iter()) {
                 py_struct.set_item(field.name(), scalar_to_py(value, py_date)?)?;
             }
             py_struct.into_py_any(py)?
@@ -2579,7 +2606,6 @@ fn filestats_to_expression_next<'py>(
     if let Some(partitions_values) = file_info.partition_values() {
         for (column, value) in partitions_values
             .fields()
-            .iter()
             .zip(partitions_values.values().iter())
         {
             let column = column.name().to_string();
@@ -2602,7 +2628,7 @@ fn filestats_to_expression_next<'py>(
 
     // NOTE: null_counts should always return a struct scalar.
     if let Some(Scalar::Struct(data)) = file_info.null_counts() {
-        for (field, value) in data.fields().iter().zip(data.values().iter()) {
+        for (field, value) in data.fields().zip(data.values().iter()) {
             let is_opaque_container_field = schema
                 .field_with_name(field.name())
                 .map(|field| is_opaque_container_arrow_type(field.data_type()))
@@ -2624,7 +2650,7 @@ fn filestats_to_expression_next<'py>(
 
     // NOTE: min_values should always return a struct scalar.
     if let Some(Scalar::Struct(data)) = file_info.min_values() {
-        for (field, value) in data.fields().iter().zip(data.values().iter()) {
+        for (field, value) in data.fields().zip(data.values().iter()) {
             if stats_columns.contains(field.name()) {
                 match value {
                     // TODO: Handle nested field statistics.
@@ -2655,7 +2681,7 @@ fn filestats_to_expression_next<'py>(
 
     // NOTE: max_values should always return a struct scalar.
     if let Some(Scalar::Struct(data)) = file_info.max_values() {
-        for (field, value) in data.fields().iter().zip(data.values().iter()) {
+        for (field, value) in data.fields().zip(data.values().iter()) {
             if stats_columns.contains(field.name()) {
                 match value {
                     // TODO: Handle nested field statistics.
@@ -3056,6 +3082,7 @@ impl<'a, 'py> FromPyObject<'a, 'py> for PyCommitProperties {
     name=None,
     description=None,
     configuration=None,
+    format_options=None,
     storage_options=None,
     writer_properties=None,
     commit_properties=None,
@@ -3074,6 +3101,7 @@ fn write_to_deltalake(
     name: Option<String>,
     description: Option<String>,
     configuration: Option<HashMap<String, Option<String>>>,
+    format_options: Option<HashMap<String, String>>,
     storage_options: Option<HashMap<String, String>>,
     writer_properties: Option<PyWriterProperties>,
     commit_properties: Option<PyCommitProperties>,
@@ -3109,6 +3137,7 @@ fn write_to_deltalake(
         name,
         description,
         configuration,
+        format_options,
         writer_properties,
         commit_properties,
         post_commithook_properties,
@@ -3129,6 +3158,7 @@ fn write_to_deltalake(
     storage_options=None,
     commit_properties=None,
     post_commithook_properties=None,
+    format_options=None,
 ))]
 fn create_deltalake(
     py: Python,
@@ -3143,6 +3173,7 @@ fn create_deltalake(
     storage_options: Option<HashMap<String, String>>,
     commit_properties: Option<PyCommitProperties>,
     post_commithook_properties: Option<PyPostCommitHookProperties>,
+    format_options: Option<HashMap<String, String>>,
 ) -> PyResult<()> {
     let schema = schema.as_ref().inner_type.clone();
     py.detach(|| {
@@ -3173,6 +3204,10 @@ fn create_deltalake(
 
         if let Some(config) = configuration {
             builder = builder.with_configuration(config);
+        };
+
+        if let Some(format_options) = format_options {
+            builder = builder.with_format_options(format_options);
         };
 
         if let Some(commit_properties) =
@@ -3414,6 +3449,83 @@ fn _internal(m: &Bound<'_, PyModule>) -> PyResult<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_conjunction_to_sql_predicate() {
+        use delta_kernel::engine::arrow_conversion::TryIntoArrow as _;
+        use delta_kernel::schema::{DataType, PrimitiveType, StructType};
+        use deltalake::datafusion::common::ToDFSchema as _;
+        use deltalake::datafusion::prelude::SessionContext;
+        use deltalake::delta_datafusion::expr::parse_predicate_expression;
+        use deltalake::partitions::FilterOp;
+
+        let schema = StructType::try_new(vec![
+            StructField::new("Region", DataType::Primitive(PrimitiveType::String), true),
+            StructField::new("year", DataType::Primitive(PrimitiveType::Integer), true),
+            StructField::new("day", DataType::Primitive(PrimitiveType::Date), true),
+        ])
+        .unwrap();
+        let arrow_schema: arrow_schema::Schema = (&schema).try_into_arrow().unwrap();
+        let df_schema = arrow_schema.to_dfschema().unwrap();
+        let session = SessionContext::new();
+        let in_years = ("year", FilterOp::In, FilterValue::Set(vec!["2020", "2021"]));
+        let cases = [
+            (
+                vec![("Region", FilterOp::Eq, FilterValue::Scalar("it's"))],
+                "\"Region\" = 'it''s'",
+            ),
+            (
+                vec![("Region", FilterOp::Eq, FilterValue::Scalar(""))],
+                "\"Region\" IS NULL",
+            ),
+            (
+                vec![("Region", FilterOp::Ne, FilterValue::Scalar(""))],
+                "NOT \"Region\" IS NULL",
+            ),
+            (
+                vec![("year", FilterOp::Ne, FilterValue::Scalar("2021"))],
+                "NOT year = 2021",
+            ),
+            (
+                vec![("year", FilterOp::Lt, FilterValue::Scalar("2021"))],
+                "year < 2021",
+            ),
+            (
+                vec![("year", FilterOp::Le, FilterValue::Scalar("2021"))],
+                "NOT year > 2021",
+            ),
+            (
+                vec![("year", FilterOp::Gt, FilterValue::Scalar("2021"))],
+                "year > 2021",
+            ),
+            (
+                vec![("year", FilterOp::Ge, FilterValue::Scalar("2021"))],
+                "NOT year < 2021",
+            ),
+            (vec![in_years.clone()], "year = 2020 OR year = 2021"),
+            (
+                vec![(
+                    "year",
+                    FilterOp::NotIn,
+                    FilterValue::Set(vec!["2020", "2021"]),
+                )],
+                "NOT year = 2020 AND NOT year = 2021",
+            ),
+            (
+                vec![("day", FilterOp::Eq, FilterValue::Scalar("2021-02-03"))],
+                "day = '2021-02-03'::date",
+            ),
+            (
+                vec![in_years, ("Region", FilterOp::Eq, FilterValue::Scalar("a"))],
+                "(year = 2020 OR year = 2021) AND \"Region\" = 'a'",
+            ),
+        ];
+        for (literals, expected) in cases {
+            let sql = conjunction_to_sql_predicate(&literals, &schema).unwrap();
+            assert_eq!(sql, expected);
+            parse_predicate_expression(&df_schema, &sql, &session.state()).unwrap();
+        }
+    }
 
     #[test]
     fn test_build_deletion_vector_batches_chunks_rows() {

@@ -1070,7 +1070,7 @@ def test_writer_stats(existing_table: DeltaTable, sample_data_pyarrow: "pa.Table
         "float64": -0.0,
         "bool": False,
         "timestamp": "2022-01-01T00:00:00Z",
-        "timestamp_ntz": "2022-01-01 00:00:00",
+        "timestamp_ntz": "2022-01-01T00:00:00",
         "struct": {
             "x": 0,
             "y": "0",
@@ -1081,7 +1081,7 @@ def test_writer_stats(existing_table: DeltaTable, sample_data_pyarrow: "pa.Table
     expected_mins["date32"] = "2022-01-01"
     if _nanosecond_timestamps_enabled():
         expected_mins["timestamp_ns"] = "1970-01-01T00:00:00Z"
-        expected_mins["timestamp_ns_ntz"] = "1970-01-01 00:00:00"
+        expected_mins["timestamp_ns_ntz"] = "1970-01-01T00:00:00"
 
     assert stats["minValues"] == expected_mins
 
@@ -1095,7 +1095,7 @@ def test_writer_stats(existing_table: DeltaTable, sample_data_pyarrow: "pa.Table
         "float64": 4.0,
         "bool": True,
         "timestamp": "2022-01-01T04:00:00Z",
-        "timestamp_ntz": "2022-01-01 04:00:00",
+        "timestamp_ntz": "2022-01-01T04:00:00",
         "struct": {"x": 4, "y": "4"},
     }
     # PyArrow added support for decimal and date32 in 8.0.0
@@ -1105,7 +1105,7 @@ def test_writer_stats(existing_table: DeltaTable, sample_data_pyarrow: "pa.Table
         # Nanosecond timestamps are truncated to millisecond precision
         # in the add action statistics.
         expected_maxs["timestamp_ns"] = "1970-01-01T00:00:00.000Z"
-        expected_maxs["timestamp_ns_ntz"] = "1970-01-01 00:00:00.000"
+        expected_maxs["timestamp_ns_ntz"] = "1970-01-01T00:00:00.000"
 
     assert stats["maxValues"] == expected_maxs
 
@@ -3628,6 +3628,60 @@ def test_create_write_transaction_rejects_unknown_action_type(tmp_path: pathlib.
         dt.create_write_transaction(
             [{"path": "part-dict.parquet"}], mode="append", schema=dt.schema()
         )
+
+
+def _append_partition(tmp_path: pathlib.Path, id: int, part: str, year: int) -> None:
+    """Append a single row to a table partitioned by a string and an int column."""
+    data = Table.from_pydict(
+        {
+            "id": Array([id], DataType.int64()),
+            "Part": Array([part], DataType.string()),
+            "year": Array([year], DataType.int32()),
+        }
+    )
+    write_deltalake(tmp_path, data, mode="append", partition_by=["Part", "year"])
+
+
+@pytest.mark.parametrize(
+    ("concurrent_part", "concurrent_year", "conflicts"),
+    [("b", 2024, False), ("it's", 2025, False), ("it's", 2024, True)],
+)
+def test_create_write_transaction_partition_overwrite_with_concurrent_append(
+    tmp_path: pathlib.Path, concurrent_part: str, concurrent_year: int, conflicts: bool
+):
+    from arro3.io import write_parquet
+
+    _append_partition(tmp_path, 0, "it's", 2024)
+    stale = DeltaTable(tmp_path)
+    _append_partition(tmp_path, 1, concurrent_part, concurrent_year)
+
+    path = "replacement.parquet"
+    write_parquet(
+        Table.from_pydict({"id": Array([2], DataType.int64())}), tmp_path / path
+    )
+    add = AddAction(
+        path,
+        (tmp_path / path).stat().st_size,
+        {"Part": "it's", "year": "2024"},
+        _now_ms(),
+        True,
+        "{}",
+    )
+
+    with (
+        pytest.raises(CommitFailedError, match="concurrent transactions added new data")
+        if conflicts
+        else contextlib.nullcontext()
+    ):
+        stale.create_write_transaction(
+            [add],
+            mode="overwrite",
+            schema=stale.schema(),
+            partition_by=["Part", "year"],
+            partition_filters=[("Part", "=", "it's"), ("year", "=", "2024")],
+        )
+
+    assert _read_ids(DeltaTable(tmp_path)) == ([0, 1] if conflicts else [1, 2])
 
 
 def test_remove_action_constructor():

@@ -1,4 +1,5 @@
 import pathlib
+import shutil
 from datetime import timedelta
 from urllib.parse import urlparse
 
@@ -580,6 +581,22 @@ def test_compact_with_spill_parameters(
     assert last_action["operation"] == "OPTIMIZE"
     assert dt.version() == old_version + 1
     assert len(dt.file_uris()) <= old_num_files
+
+
+def test_compact_max_deleted_rows_ratio(tmp_path: pathlib.Path):
+    table_path = tmp_path / "table-with-dv-small"
+    shutil.copytree("../crates/test/tests/data/table-with-dv-small", table_path)
+    dt = DeltaTable(table_path)
+
+    with pytest.raises(Exception, match="max_deleted_rows_ratio"):
+        dt.optimize.compact(max_deleted_rows_ratio=1.5)
+
+    # The only file has a deletion vector, so the default ratio would rewrite it.
+    metrics = dt.optimize.compact(max_deleted_rows_ratio=1.0)
+    assert metrics["numFilesRemoved"] == 0
+
+    metrics = dt.optimize.compact()
+    assert metrics["numFilesRemoved"] == 1
 
 
 def test_z_order_with_spill_parameters(
