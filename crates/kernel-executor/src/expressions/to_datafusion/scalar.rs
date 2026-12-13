@@ -86,7 +86,7 @@ fn array_to_df_scalar(data: &ArrayData) -> DeltaResult<ScalarValue> {
 /// Builds a `ScalarValue::Struct` from the struct's fields and converted values.
 fn struct_to_df_scalar(data: &StructData) -> DeltaResult<ScalarValue> {
     let mut builder = ScalarStructBuilder::new();
-    for (field, value) in data.fields().iter().zip(data.values()) {
+    for (field, value) in data.fields().zip(data.values()) {
         let arrow_field: ArrowField = field.try_into_arrow()?;
         builder = builder.with_scalar(arrow_field, to_datafusion_scalar(value)?);
     }
@@ -182,7 +182,7 @@ mod scalar_tests {
     fn sample_struct_scalar() -> KernelScalar {
         KernelScalar::Struct(
             KernelStructData::try_new(
-                sample_struct_type().fields().cloned().collect(),
+                Arc::new(sample_struct_type()),
                 vec![KernelScalar::Integer(1), KernelScalar::String("x".into())],
             )
             .unwrap(),
@@ -456,10 +456,13 @@ mod scalar_tests {
     #[test]
     fn struct_scalar_converts_to_struct_with_matching_fields() {
         let data = KernelStructData::try_new(
-            vec![
-                StructField::not_null("a", KernelDataType::INTEGER),
-                StructField::nullable("b", KernelDataType::STRING),
-            ],
+            Arc::new(
+                StructType::try_new([
+                    StructField::not_null("a", KernelDataType::INTEGER),
+                    StructField::nullable("b", KernelDataType::STRING),
+                ])
+                .unwrap(),
+            ),
             vec![KernelScalar::Integer(1), KernelScalar::String("x".into())],
         )
         .unwrap();
@@ -507,7 +510,9 @@ mod scalar_tests {
         #[case] value: KernelScalar,
         #[case] expected: &[&str],
     ) {
-        let data = KernelStructData::try_new(vec![field], vec![value]).unwrap();
+        let data =
+            KernelStructData::try_new(Arc::new(StructType::try_new([field]).unwrap()), vec![value])
+                .unwrap();
         let value = to_datafusion_scalar(&KernelScalar::Struct(data)).unwrap();
         assert!(matches!(value, DFScalarValue::Struct(_)), "got {value:?}");
         assert_rendered(&value, expected);
@@ -517,10 +522,13 @@ mod scalar_tests {
     #[test]
     fn present_struct_with_null_nullable_subfield_converts() {
         let data = KernelStructData::try_new(
-            vec![
-                StructField::not_null("a", KernelDataType::INTEGER),
-                StructField::nullable("b", KernelDataType::STRING),
-            ],
+            Arc::new(
+                StructType::try_new([
+                    StructField::not_null("a", KernelDataType::INTEGER),
+                    StructField::nullable("b", KernelDataType::STRING),
+                ])
+                .unwrap(),
+            ),
             vec![
                 KernelScalar::Integer(1),
                 KernelScalar::Null(KernelDataType::STRING),

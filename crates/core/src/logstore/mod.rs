@@ -499,7 +499,7 @@ pub trait LogStore: Send + Sync + AsAny {
             match res {
                 Ok(meta) => {
                     let file_url = dummy_url.join(meta.location.as_ref()).unwrap();
-                    if let Ok(Some(parsed_path)) = ParsedLogPath::try_from(file_url)
+                    if let Some(parsed_path) = ParsedLogPath::new(file_url)
                         && parsed_path.file_type != LogPathFileType::Unknown
                     {
                         return Ok(true);
@@ -831,9 +831,9 @@ pub async fn get_latest_version(
     .await
     .map_err(|e| DeltaTableError::Generic(e.to_string()))?
     .map_err(|e| match e {
-        delta_kernel::KernelError::EmptyLog | delta_kernel::KernelError::MissingVersion(_) => {
-            DeltaTableError::InvalidVersion(current_version)
-        }
+        delta_kernel::Error::Kernel(
+            delta_kernel::KernelError::EmptyLog | delta_kernel::KernelError::MissingVersion(_),
+        ) => DeltaTableError::InvalidVersion(current_version),
         other => DeltaTableError::Generic(other.to_string()),
     })?;
 
