@@ -710,3 +710,6 @@ mod tests {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod protocol_tests;
