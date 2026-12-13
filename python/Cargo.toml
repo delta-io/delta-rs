@@ -23,6 +23,7 @@ ignored = ["deltalake-catalog-unity", "cc"]
 
 [dependencies]
 delta_kernel.workspace = true
+deltalake-kernel-executor = { path = "../crates/kernel-executor", version = "2.0" }
 url.workspace = true
 
 pyo3-arrow = { version = "0.21.0", default-features = false }
