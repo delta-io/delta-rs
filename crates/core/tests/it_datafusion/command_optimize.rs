@@ -2562,3 +2562,152 @@ async fn read_parquet_metadata(
     let builder = ParquetRecordBatchStreamBuilder::new(file_reader).await?;
     Ok(builder.metadata().as_ref().clone())
 }
+
+/// Copies a checked-in test table into a temporary directory and opens it.
+async fn open_test_table_copy(
+    test_table: TestTables,
+) -> Result<(TempDir, DeltaTable), Box<dyn Error>> {
+    let tmp_dir = tempfile::tempdir()?;
+    fs_extra::dir::copy(test_table.as_path(), tmp_dir.path(), &Default::default())?;
+    let table_dir = tmp_dir.path().join(test_table.as_name());
+    let table_url = url::Url::from_directory_path(table_dir.canonicalize()?).unwrap();
+    let table = open_table(table_url).await?;
+    Ok((tmp_dir, table))
+}
+
+/// Returns the size and whether a deletion vector is attached for each active file.
+async fn active_file_sizes_and_dvs(table: &DeltaTable) -> Result<Vec<(i64, bool)>, Box<dyn Error>> {
+    Ok(table
+        .get_active_add_actions_by_partitions(&[])
+        .map_ok(|file| (file.size(), file.deletion_vector_descriptor().is_some()))
+        .try_collect::<Vec<_>>()
+        .await?)
+}
+
+#[tokio::test]
+async fn test_optimize_compaction_rewrites_lone_file_with_many_deleted_rows()
+-> Result<(), Box<dyn Error>> {
+    let (_tmp_dir, table) = open_test_table_copy(TestTables::WithDvSmall).await?;
+    let expected_values = sorted_int_values(&table).await?;
+    assert_eq!(active_file_sizes_and_dvs(&table).await?.len(), 1);
+
+    let (optimized, metrics) = table.optimize().await?;
+
+    assert_eq!(metrics.num_files_removed, 1);
+    assert_eq!(metrics.num_files_added, 1);
+    assert_eq!(sorted_int_values(&optimized).await?, expected_values);
+    assert_eq!(active_file_sizes_and_dvs(&optimized).await?.len(), 1);
+    assert!(
+        active_file_sizes_and_dvs(&optimized)
+            .await?
+            .iter()
+            .all(|(_, has_dv)| !has_dv)
+    );
+
+    let version = optimized.version();
+    let (optimized_again, metrics) = optimized.optimize().await?;
+    assert_eq!(metrics.num_files_removed, 0);
+    assert_eq!(optimized_again.version(), version);
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_optimize_compaction_rewrites_large_file_with_many_deleted_rows()
+-> Result<(), Box<dyn Error>> {
+    let (_tmp_dir, table) = open_test_table_copy(TestTables::WithDvSmall).await?;
+    let expected_values = sorted_int_values(&table).await?;
+    let file_size = active_file_sizes_and_dvs(&table).await?[0].0 as u64;
+
+    let (optimized, metrics) = table
+        .optimize()
+        .with_target_size(NonZeroU64::new(file_size - 1).unwrap())
+        .await?;
+
+    assert_eq!(metrics.num_files_removed, 1);
+    assert_eq!(sorted_int_values(&optimized).await?, expected_values);
+    assert!(
+        active_file_sizes_and_dvs(&optimized)
+            .await?
+            .iter()
+            .all(|(_, has_dv)| !has_dv)
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_optimize_compaction_keeps_files_at_or_below_deleted_rows_ratio()
+-> Result<(), Box<dyn Error>> {
+    for ratio in [0.2, 0.5, 1.0] {
+        let (_tmp_dir, table) = open_test_table_copy(TestTables::WithDvSmall).await?;
+        let version = table.version();
+
+        let (optimized, metrics) = table.optimize().with_max_deleted_rows_ratio(ratio).await?;
+
+        assert_eq!(metrics.num_files_removed, 0, "ratio {ratio}");
+        assert_eq!(optimized.version(), version, "ratio {ratio}");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_optimize_compaction_keeps_lone_file_without_deletion_vector()
+-> Result<(), Box<dyn Error>> {
+    let tmp_dir = tempfile::tempdir()?;
+    let table_url = url::Url::from_directory_path(tmp_dir.path()).unwrap();
+    let table = DeltaTable::try_from_url(table_url)
+        .await?
+        .write(vec![single_int_batch(vec![1, 2, 3])?])
+        .await?;
+    let version = table.version();
+
+    let (optimized, metrics) = table.optimize().with_max_deleted_rows_ratio(0.0).await?;
+
+    assert_eq!(metrics.num_files_removed, 0);
+    assert_eq!(optimized.version(), version);
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_optimize_rejects_deleted_rows_ratio_outside_zero_to_one() -> Result<(), Box<dyn Error>>
+{
+    for ratio in [-0.1, 1.5, f64::NAN, f64::INFINITY] {
+        let (_tmp_dir, table) = open_test_table_copy(TestTables::WithDvSmall).await?;
+        let result = table.optimize().with_max_deleted_rows_ratio(ratio).await;
+        assert!(result.is_err(), "ratio {ratio} was accepted");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_optimize_compaction_rewrites_deletion_vector_file_without_row_count()
+-> Result<(), Box<dyn Error>> {
+    let tmp_dir = tempfile::tempdir()?;
+    fs_extra::dir::copy(
+        TestTables::WithDvSmall.as_path(),
+        tmp_dir.path(),
+        &Default::default(),
+    )?;
+    let table_dir = tmp_dir.path().join(TestTables::WithDvSmall.as_name());
+    let commit_path = table_dir.join("_delta_log/00000000000000000001.json");
+    let mut lines = Vec::new();
+    for line in std::fs::read_to_string(&commit_path)?.lines() {
+        let mut action: serde_json::Value = serde_json::from_str(line)?;
+        if let Some(add) = action.get_mut("add").and_then(|add| add.as_object_mut()) {
+            add.remove("stats");
+        }
+        lines.push(action.to_string());
+    }
+    std::fs::write(&commit_path, lines.join("\n"))?;
+    let table_url = url::Url::from_directory_path(table_dir.canonicalize()?).unwrap();
+    let table = open_table(table_url).await?;
+    let expected_values = sorted_int_values(&table).await?;
+
+    let (table, metrics) = table.optimize().with_max_deleted_rows_ratio(1.0).await?;
+    assert_eq!(metrics.num_files_removed, 0);
+
+    let (optimized, metrics) = table.optimize().await?;
+
+    assert_eq!(metrics.num_files_removed, 1);
+    assert_eq!(sorted_int_values(&optimized).await?, expected_values);
+    Ok(())
+}

@@ -18,6 +18,7 @@ use datafusion::config::ConfigOptions;
 use datafusion::error::{DataFusionError, Result};
 use datafusion::execution::{RecordBatchStream, SendableRecordBatchStream, TaskContext};
 use datafusion::functions::core::expr_ext::FieldAccessor as _;
+use datafusion::functions::expr_fn::{character_length, rtrim};
 use datafusion::functions_nested::expr_fn::{array_compact, array_length, map_values};
 use datafusion::logical_expr::physical_planning_context::PhysicalPlanningContext;
 use datafusion::logical_expr::utils::conjunction;
@@ -35,11 +36,14 @@ use datafusion::physical_plan::{
     PlanProperties, ReplaceChildrenOptions, apply_expression_roots,
 };
 use datafusion::physical_planner::{ExtensionPlanner, PhysicalPlanner};
-use datafusion::prelude::{Expr, binary_expr, ident};
+use datafusion::prelude::{Expr, binary_expr, ident, lit};
 use datafusion::scalar::ScalarValue;
 use delta_kernel::Expression;
 use delta_kernel::engine::arrow_conversion::TryIntoArrow;
 use delta_kernel::expressions::ColumnName;
+use delta_kernel::schema::{
+    DataType as KernelDataType, MetadataValue, PrimitiveType, StructField, StructType,
+};
 use delta_kernel::table_configuration::TableConfiguration;
 use delta_kernel::table_features::TableFeature;
 use futures::Stream;
@@ -347,6 +351,9 @@ pub(crate) fn validation_predicates(
             )
         })
     }));
+    validations.extend(char_varchar_checks(
+        table_configuration.logical_schema().as_ref(),
+    ));
 
     if table_configuration.is_feature_enabled(&TableFeature::Invariants) {
         let invariants = table_configuration
@@ -393,6 +400,73 @@ fn col_expr(path: &[String]) -> Option<Expr> {
     let mut iter = path.iter();
     let base = iter.next()?;
     Some(iter.fold(ident(base), |acc, n| acc.field(n)))
+}
+
+/// Field metadata key that records the original `CHAR(n)` or `VARCHAR(n)` type string.
+///
+/// Spark does not persist `char`/`varchar` as distinct types. It replaces them with
+/// `string` and stores the original type in the field metadata under this key, as the
+/// value of `DataType.catalogString` (for example `"varchar(5)"`). When this key is present
+/// on a string field, the write path reads the value to enforce the length limit.
+///
+/// The key is defined as `CHAR_VARCHAR_TYPE_STRING_METADATA_KEY` in Spark's
+/// `CharVarcharUtils`:
+/// <https://github.com/apache/spark/blob/master/sql/catalyst/src/main/scala/org/apache/spark/sql/catalyst/util/CharVarcharUtils.scala>
+pub(crate) const CHAR_VARCHAR_TYPE_KEY: &str = "__CHAR_VARCHAR_TYPE_STRING";
+
+fn parse_char_varchar_length(type_string: &str) -> Option<i64> {
+    let lower = type_string.trim().to_ascii_lowercase();
+    let inner = lower
+        .strip_prefix("varchar(")
+        .or_else(|| lower.strip_prefix("char("))?
+        .strip_suffix(')')?;
+    inner.trim().parse().ok()
+}
+
+fn add_char_varchar_validation(
+    field: &StructField,
+    path: &mut [String],
+) -> Option<ValidationCheck> {
+    let MetadataValue::String(type_string) = field.metadata().get(CHAR_VARCHAR_TYPE_KEY)? else {
+        return None;
+    };
+    let limit = parse_char_varchar_length(type_string)?;
+    let column = col_expr(path)?;
+    let fits = character_length(rtrim(vec![column.clone()])).lt_eq(lit(limit));
+    Some(ValidationCheck::new(
+        column.is_null().or(fits),
+        format!("{type_string} column `{}`", path.join(".")),
+    ))
+}
+
+fn walk(struct_type: &StructType, path: &mut Vec<String>, out: &mut Vec<ValidationCheck>) {
+    for field in struct_type.fields() {
+        path.push(field.name().clone());
+        match field.data_type() {
+            KernelDataType::Struct(inner) => walk(inner, path, out),
+            KernelDataType::Primitive(PrimitiveType::String) => {
+                if let Some(check) = add_char_varchar_validation(field, path) {
+                    out.push(check);
+                }
+            }
+            KernelDataType::Array(_) | KernelDataType::Map(_)
+                if field.metadata().contains_key(CHAR_VARCHAR_TYPE_KEY) =>
+            {
+                tracing::warn!(
+                    "Field: {} is a complex type, CHAR/VARCHAR checks are not performed",
+                    path.join(".")
+                );
+            }
+            _ => {}
+        }
+        path.pop();
+    }
+}
+
+fn char_varchar_checks(schema: &StructType) -> Vec<ValidationCheck> {
+    let mut out = vec![];
+    walk(schema, &mut Vec::new(), &mut out);
+    out
 }
 
 /// Build a `col IS NOT NULL` check for a non-nullable scalar field.

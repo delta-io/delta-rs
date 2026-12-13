@@ -206,6 +206,7 @@ struct RawDeltaTableMetaData {
     partition_columns: Vec<String>,
     created_time: Option<i64>,
     configuration: HashMap<String, String>,
+    format_options: HashMap<String, String>,
 }
 
 type StringVec = Vec<String>;
@@ -526,6 +527,7 @@ impl RawDeltaTable {
             partition_columns: metadata.partition_columns().to_vec(),
             created_time: metadata.created_time(),
             configuration: metadata.configuration().clone(),
+            format_options: metadata.format_options().clone(),
         })
     }
 
@@ -2114,6 +2116,7 @@ impl RawDeltaTable {
         name=None,
         description=None,
         configuration=None,
+        format_options=None,
         writer_properties=None,
         commit_properties=None,
         post_commithook_properties=None
@@ -2131,6 +2134,7 @@ impl RawDeltaTable {
         name: Option<String>,
         description: Option<String>,
         configuration: Option<HashMap<String, Option<String>>>,
+        format_options: Option<HashMap<String, String>>,
         writer_properties: Option<PyWriterProperties>,
         commit_properties: Option<PyCommitProperties>,
         post_commithook_properties: Option<PyPostCommitHookProperties>,
@@ -2194,6 +2198,10 @@ impl RawDeltaTable {
 
             if let Some(config) = configuration {
                 builder = builder.with_configuration(config);
+            };
+
+            if let Some(format_options) = format_options {
+                builder = builder.with_format_options(format_options);
             };
 
             if let Some(commit_properties) =
@@ -2290,6 +2298,7 @@ fn set_writer_properties(
     let data_page_row_count_limit = writer_properties.data_page_row_count_limit;
     let write_batch_size = writer_properties.write_batch_size;
     let max_row_group_size = writer_properties.max_row_group_size;
+    let max_row_group_bytes = writer_properties.max_row_group_bytes;
     let writer_version = writer_properties.writer_version;
     let compression = writer_properties.compression;
     let statistics_truncate_length = writer_properties.statistics_truncate_length;
@@ -2310,6 +2319,9 @@ fn set_writer_properties(
     }
     if let Some(row_group_size) = max_row_group_size {
         properties = properties.set_max_row_group_row_count(Some(row_group_size));
+    }
+    if let Some(row_group_bytes) = max_row_group_bytes {
+        properties = properties.set_max_row_group_bytes(Some(row_group_bytes));
     }
     if let Some(truncate_length) = statistics_truncate_length {
         properties = properties.set_statistics_truncate_length(Some(truncate_length));
@@ -2777,6 +2789,7 @@ pub struct PyWriterProperties {
     data_page_row_count_limit: Option<usize>,
     write_batch_size: Option<usize>,
     max_row_group_size: Option<usize>,
+    max_row_group_bytes: Option<usize>,
     writer_version: Option<String>,
     statistics_truncate_length: Option<usize>,
     compression: Option<String>,
@@ -3051,6 +3064,7 @@ impl<'a, 'py> FromPyObject<'a, 'py> for PyCommitProperties {
     name=None,
     description=None,
     configuration=None,
+    format_options=None,
     storage_options=None,
     writer_properties=None,
     commit_properties=None,
@@ -3069,6 +3083,7 @@ fn write_to_deltalake(
     name: Option<String>,
     description: Option<String>,
     configuration: Option<HashMap<String, Option<String>>>,
+    format_options: Option<HashMap<String, String>>,
     storage_options: Option<HashMap<String, String>>,
     writer_properties: Option<PyWriterProperties>,
     commit_properties: Option<PyCommitProperties>,
@@ -3104,6 +3119,7 @@ fn write_to_deltalake(
         name,
         description,
         configuration,
+        format_options,
         writer_properties,
         commit_properties,
         post_commithook_properties,
@@ -3124,6 +3140,7 @@ fn write_to_deltalake(
     storage_options=None,
     commit_properties=None,
     post_commithook_properties=None,
+    format_options=None,
 ))]
 fn create_deltalake(
     py: Python,
@@ -3138,6 +3155,7 @@ fn create_deltalake(
     storage_options: Option<HashMap<String, String>>,
     commit_properties: Option<PyCommitProperties>,
     post_commithook_properties: Option<PyPostCommitHookProperties>,
+    format_options: Option<HashMap<String, String>>,
 ) -> PyResult<()> {
     let schema = schema.as_ref().inner_type.clone();
     py.detach(|| {
@@ -3168,6 +3186,10 @@ fn create_deltalake(
 
         if let Some(config) = configuration {
             builder = builder.with_configuration(config);
+        };
+
+        if let Some(format_options) = format_options {
+            builder = builder.with_format_options(format_options);
         };
 
         if let Some(commit_properties) =
