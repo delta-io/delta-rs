@@ -1,0 +1,56 @@
+name: actions-lint
+
+# Lint the GitHub workflow and composite action definitions.
+#
+# Runs on plain `pull_request` (not `pull_request_target`) so fork PRs are
+# checked with a read-only token. Tool versions are pinned and match the
+# versions used to triage the current tree.
+
+on:
+  pull_request:
+    paths:
+      - ".github/**"
+  push:
+    branches: [main]
+    paths:
+      - ".github/**"
+
+permissions:
+  contents: read
+
+jobs:
+  actionlint:
+    name: actionlint
+    runs-on: ubuntu-slim
+    steps:
+      # v6.0.2
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          persist-credentials: false
+      - name: Install actionlint
+        run: |
+          python3 -m venv "$RUNNER_TEMP/lint"
+          "$RUNNER_TEMP/lint/bin/pip" install actionlint-py==1.7.12.25
+      - name: Run actionlint
+        run: |
+          "$RUNNER_TEMP/lint/bin/actionlint"
+
+  zizmor:
+    name: zizmor
+    runs-on: ubuntu-slim
+    steps:
+      # v6.0.2
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          persist-credentials: false
+      - name: Install zizmor
+        run: |
+          python3 -m venv "$RUNNER_TEMP/lint"
+          "$RUNNER_TEMP/lint/bin/pip" install zizmor==1.33.1
+      - name: Run zizmor
+        # Fail only on high-severity findings. Medium and low findings are
+        # tracked separately and do not gate merges yet.
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          "$RUNNER_TEMP/lint/bin/zizmor" --min-severity high --format plain .github/workflows
