@@ -32,7 +32,8 @@ jobs:
           python3 -m venv "$RUNNER_TEMP/lint"
           "$RUNNER_TEMP/lint/bin/pip" install actionlint-py==1.7.12.25
       - name: Run actionlint
-        run: "$RUNNER_TEMP/lint/bin/actionlint"
+        run: |
+          "$RUNNER_TEMP/lint/bin/actionlint"
 
   zizmor:
     name: zizmor
@@ -51,4 +52,5 @@ jobs:
         # tracked separately and do not gate merges yet.
         env:
           GH_TOKEN: ${{ github.token }}
-        run: $RUNNER_TEMP/lint/bin/zizmor --min-severity high --format plain .github/workflows
+        run: |
+          "$RUNNER_TEMP/lint/bin/zizmor" --min-severity high --format plain .github/workflows
