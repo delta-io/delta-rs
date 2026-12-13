@@ -364,7 +364,7 @@ impl ProtocolInner {
 
     /// Moves a legacy reader protocol to reader version 3, listing the reader features that its
     /// version implied, so that moving to table features keeps them supported
-    fn upgrade_to_reader_features(&mut self) {
+    pub(crate) fn upgrade_to_reader_features(&mut self) {
         if self.min_reader_version >= 3 {
             return;
         }
@@ -386,7 +386,7 @@ impl ProtocolInner {
 
     /// Moves a legacy writer protocol to writer version 7, listing the writer features that its
     /// versions implied, so that moving to table features keeps them supported
-    fn upgrade_to_writer_features(&mut self) {
+    pub(crate) fn upgrade_to_writer_features(&mut self) {
         if self.min_writer_version >= 7 {
             return;
         }

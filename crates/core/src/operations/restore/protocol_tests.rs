@@ -152,3 +152,184 @@ async fn restore_preserves_append_only_after_writer_v7_upgrade() -> DeltaResult<
     ));
     Ok(())
 }
+
+fn make_protocol(
+    min_reader_version: i32,
+    min_writer_version: i32,
+    reader_features: Option<&[TableFeature]>,
+    writer_features: Option<&[TableFeature]>,
+) -> Protocol {
+    Protocol::try_new(
+        min_reader_version,
+        min_writer_version,
+        reader_features.map(<[TableFeature]>::to_vec),
+        writer_features.map(<[TableFeature]>::to_vec),
+    )
+    .unwrap()
+}
+
+fn state<'a>(
+    protocol: &'a Protocol,
+    append_only: bool,
+    schema: &'a delta_kernel::schema::StructType,
+) -> super::protocol::RestoreProtocolState<'a> {
+    super::protocol::RestoreProtocolState {
+        protocol,
+        append_only,
+        schema,
+    }
+}
+
+#[test]
+fn resolve_restore_protocol_merges_and_upgrades_features() -> DeltaResult<()> {
+    use delta_kernel::schema::{ColumnMetadataKey, MetadataValue, StructType};
+
+    let plain_schema = StructType::try_new([StructField::new("id", DataType::INTEGER, false)])?;
+    let invariant_field = StructField::new("id", DataType::INTEGER, false).with_metadata([(
+        ColumnMetadataKey::Invariants.as_ref().to_string(),
+        MetadataValue::String(r#"{"expression":{"expression":"id > 0"}}"#.to_string()),
+    )]);
+    let invariant_schema = StructType::try_new([invariant_field])?;
+
+    let p_dv = make_protocol(
+        3,
+        7,
+        Some(&[TableFeature::DeletionVectors]),
+        Some(&[TableFeature::DeletionVectors]),
+    );
+    let p_cm_legacy = make_protocol(2, 5, None, None);
+    let r_cm_legacy = super::protocol::resolve_restore_protocol(
+        state(&p_dv, false, &plain_schema),
+        state(&p_cm_legacy, false, &plain_schema),
+        false,
+    )?;
+    assert_protocol(
+        &r_cm_legacy,
+        3,
+        7,
+        Some(&[TableFeature::DeletionVectors, TableFeature::ColumnMapping]),
+        Some(&[
+            TableFeature::DeletionVectors,
+            TableFeature::CheckConstraints,
+            TableFeature::ChangeDataFeed,
+            TableFeature::GeneratedColumns,
+            TableFeature::ColumnMapping,
+        ]),
+    );
+
+    let p_r2_w7_cm = make_protocol(2, 7, None, Some(&[TableFeature::ColumnMapping]));
+    let r_r2_w7_cm = super::protocol::resolve_restore_protocol(
+        state(&p_r2_w7_cm, false, &plain_schema),
+        state(&p_dv, false, &plain_schema),
+        false,
+    )?;
+    assert_protocol(
+        &r_r2_w7_cm,
+        3,
+        7,
+        Some(&[TableFeature::DeletionVectors, TableFeature::ColumnMapping]),
+        Some(&[TableFeature::DeletionVectors, TableFeature::ColumnMapping]),
+    );
+
+    let p_1_2 = make_protocol(1, 2, None, None);
+    let p_1_7_cdf = make_protocol(1, 7, None, Some(&[TableFeature::ChangeDataFeed]));
+    for downgrade in [false, true] {
+        let r_1_7 = super::protocol::resolve_restore_protocol(
+            state(&p_1_2, false, &plain_schema),
+            state(&p_1_7_cdf, false, &plain_schema),
+            downgrade,
+        )?;
+        assert_protocol(&r_1_7, 1, 7, None, Some(&[TableFeature::ChangeDataFeed]));
+    }
+
+    let p_empty_tf = make_protocol(3, 7, Some(&[]), Some(&[]));
+    let r_empty = super::protocol::resolve_restore_protocol(
+        state(&p_empty_tf, false, &plain_schema),
+        state(&p_1_2, false, &plain_schema),
+        false,
+    )?;
+    assert_protocol(&r_empty, 3, 7, Some(&[]), Some(&[]));
+
+    let r_target_invariant = super::protocol::resolve_restore_protocol(
+        state(&p_dv, false, &plain_schema),
+        state(&p_1_2, false, &invariant_schema),
+        false,
+    )?;
+    assert_protocol(
+        &r_target_invariant,
+        3,
+        7,
+        Some(&[TableFeature::DeletionVectors]),
+        Some(&[TableFeature::DeletionVectors, TableFeature::Invariants]),
+    );
+
+    let r_current_append_only = super::protocol::resolve_restore_protocol(
+        state(&p_1_2, true, &plain_schema),
+        state(&p_dv, false, &plain_schema),
+        false,
+    )?;
+    assert_protocol(
+        &r_current_append_only,
+        3,
+        7,
+        Some(&[TableFeature::DeletionVectors]),
+        Some(&[TableFeature::DeletionVectors, TableFeature::AppendOnly]),
+    );
+
+    let r_current_invariant = super::protocol::resolve_restore_protocol(
+        state(&p_1_2, false, &invariant_schema),
+        state(&p_dv, false, &plain_schema),
+        false,
+    )?;
+    assert_protocol(
+        &r_current_invariant,
+        3,
+        7,
+        Some(&[TableFeature::DeletionVectors]),
+        Some(&[TableFeature::DeletionVectors, TableFeature::Invariants]),
+    );
+
+    let p_1_7_empty = make_protocol(1, 7, None, Some(&[]));
+    let r_no_inject = super::protocol::resolve_restore_protocol(
+        state(&p_dv, false, &plain_schema),
+        state(&p_1_7_empty, true, &invariant_schema),
+        false,
+    )?;
+    assert_protocol(
+        &r_no_inject,
+        3,
+        7,
+        Some(&[TableFeature::DeletionVectors]),
+        Some(&[TableFeature::DeletionVectors]),
+    );
+
+    Ok(())
+}
+
+#[test]
+fn resolve_restore_protocol_rejects_unsupported_versions() -> DeltaResult<()> {
+    use delta_kernel::schema::StructType;
+
+    let schema = StructType::try_new([StructField::new("id", DataType::INTEGER, false)])?;
+    let p_1_2 = make_protocol(1, 2, None, None);
+    let p_1_8 = make_protocol(1, 8, None, None);
+    let p_4_2 = make_protocol(4, 2, None, None);
+
+    for future in [&p_1_8, &p_4_2] {
+        for downgrade in [false, true] {
+            for (current, target) in [(&p_1_2, future), (future, &p_1_2)] {
+                let err = super::protocol::resolve_restore_protocol(
+                    state(current, false, &schema),
+                    state(target, false, &schema),
+                    downgrade,
+                )
+                .unwrap_err();
+                assert!(
+                    err.to_string().contains("Unsupported protocol version"),
+                    "unexpected error: {err}"
+                );
+            }
+        }
+    }
+    Ok(())
+}
