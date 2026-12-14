@@ -286,11 +286,10 @@ impl CdfLoadBuilder {
             .iter()
             .find(|a| matches!(a, Action::CommitInfo(_)));
 
-        if let Some(Action::CommitInfo(CommitInfo {
-            timestamp: Some(latest_timestamp),
-            ..
-        })) = latest_version_commit
-            && starting_timestamp.timestamp_millis() > *latest_timestamp
+        if let Some(Action::CommitInfo(commit_info)) = latest_version_commit
+            && let Some(latest_timestamp) =
+                commit_info.in_commit_timestamp.or(commit_info.timestamp)
+            && starting_timestamp.timestamp_millis() > latest_timestamp
         {
             return if self.allow_out_of_range {
                 Ok((change_files, add_files, remove_files, resolved_pairs))
