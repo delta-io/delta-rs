@@ -15,16 +15,15 @@ use std::sync::Arc;
 
 use datafusion::catalog::Session;
 use datafusion::execution::TaskContext;
+use delta_kernel::engine::arrow_expression::ArrowEvaluationHandler;
 use delta_kernel::plans::PlanExecutor;
 use delta_kernel::{Engine, EvaluationHandler, JsonHandler, ParquetHandler, StorageHandler};
 use tokio::runtime::Handle;
 
 use self::handlers::{PlanBasedJsonHandler, PlanBasedParquetHandler, PlanBasedStorageHandler};
-use self::normalizing::NormalizingEvaluationHandler;
 use crate::DataFusionPlanExecutor;
 
 mod handlers;
-mod normalizing;
 
 /// A kernel [`Engine`] backed by DataFusion, with every handler routed through the executor.
 ///
@@ -32,7 +31,7 @@ mod normalizing;
 #[derive(Debug, Clone)]
 pub struct DataFusionEngine {
     executor: Arc<DataFusionPlanExecutor>,
-    evaluation: Arc<NormalizingEvaluationHandler>,
+    evaluation: Arc<ArrowEvaluationHandler>,
     storage: Arc<PlanBasedStorageHandler>,
     json: Arc<PlanBasedJsonHandler>,
     parquet: Arc<PlanBasedParquetHandler>,
@@ -59,7 +58,7 @@ impl DataFusionEngine {
     /// Creates an engine over an existing executor.
     pub fn from_executor(executor: Arc<DataFusionPlanExecutor>) -> Self {
         Self {
-            evaluation: Arc::new(NormalizingEvaluationHandler::new()),
+            evaluation: Arc::new(ArrowEvaluationHandler),
             storage: Arc::new(PlanBasedStorageHandler {
                 executor: executor.clone(),
             }),
@@ -82,7 +81,6 @@ impl DataFusionEngine {
 
 impl Engine for DataFusionEngine {
     fn evaluation_handler(&self) -> Arc<dyn EvaluationHandler> {
-        // Normalizes -0.0 to 0.0 in the data before predicate evaluation; see delta-rs#4990.
         self.evaluation.clone()
     }
 
@@ -196,7 +194,7 @@ mod tests {
                 .evaluation_handler()
                 .as_ref()
                 .any_ref()
-                .is::<normalizing::NormalizingEvaluationHandler>()
+                .is::<ArrowEvaluationHandler>()
         );
     }
 
@@ -386,5 +384,53 @@ mod tests {
             assert_eq!(per_batch, [vec![7, 8]]);
         })
         .await;
+    }
+
+    /// Regression for delta-rs#4990: a file whose float min/max stats are `-0.0` must not be
+    /// skipped for `f = 0`. The kernel's arrow evaluator normalizes zeros before comparing.
+    #[test]
+    fn skipping_predicate_keeps_negative_zero_stats() {
+        use delta_kernel::arrow::array::{ArrayRef, Float64Array, StructArray};
+        use delta_kernel::arrow::datatypes::{DataType as ArrowType, Field, Fields, Schema};
+        use delta_kernel::engine::arrow_expression::evaluate_expression::evaluate_predicate;
+        use delta_kernel::expressions::{ColumnName, Expression, Predicate, Scalar};
+
+        let f = Arc::new(Field::new("f", ArrowType::Float64, true));
+        let struct_f = ArrowType::Struct(Fields::from(vec![f.clone()]));
+        let values = |name: &str| Arc::new(Field::new(name, struct_f.clone(), true));
+        let stat = |v: f64| {
+            Arc::new(StructArray::from(vec![(
+                f.clone(),
+                Arc::new(Float64Array::from(vec![v])) as ArrayRef,
+            )])) as ArrayRef
+        };
+        let stats = StructArray::from(vec![
+            (values("maxValues"), stat(-0.0)),
+            (values("minValues"), stat(-0.0)),
+        ]);
+        let schema = Arc::new(Schema::new(vec![Field::new(
+            "stats_parsed",
+            stats.data_type().clone(),
+            true,
+        )]));
+        let batch = delta_kernel::arrow::array::RecordBatch::try_new(
+            schema,
+            vec![Arc::new(stats) as ArrayRef],
+        )
+        .unwrap();
+
+        // Data-skipping shape for `f = 0`: maxValues.f >= 0 AND minValues.f <= 0.
+        let max_col = Expression::Column(ColumnName::new(["stats_parsed", "maxValues", "f"]));
+        let min_col = Expression::Column(ColumnName::new(["stats_parsed", "minValues", "f"]));
+        let pred = Predicate::and(
+            Predicate::ge(max_col, Scalar::Double(0.0)),
+            Predicate::le(min_col, Scalar::Double(0.0)),
+        );
+
+        let kept = evaluate_predicate(&pred, &batch, false).unwrap();
+        assert!(
+            kept.value(0),
+            "file with -0.0 stats must not be skipped for f = 0"
+        );
     }
 }

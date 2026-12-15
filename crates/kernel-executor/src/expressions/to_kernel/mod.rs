@@ -272,13 +272,11 @@ pub(crate) fn datafusion_scalar_to_scalar(scalar: &ScalarValue) -> Result<Scalar
             None => Ok(Scalar::Null(DataType::LONG)),
         },
         ScalarValue::Float32(maybe_value) => match maybe_value {
-            // Normalize -0.0 to 0.0: SQL treats -0.0 == 0.0, while arrow's comparison kernels
-            // order -0.0 < 0.0 (delta-rs#4990).
-            Some(value) => Ok(Scalar::Float(if *value == 0.0 { 0.0 } else { *value })),
+            Some(value) => Ok(Scalar::Float(*value)),
             None => Ok(Scalar::Null(DataType::FLOAT)),
         },
         ScalarValue::Float64(maybe_value) => match maybe_value {
-            Some(value) => Ok(Scalar::Double(if *value == 0.0 { 0.0 } else { *value })),
+            Some(value) => Ok(Scalar::Double(*value)),
             None => Ok(Scalar::Null(DataType::DOUBLE)),
         },
         ScalarValue::TimestampMicrosecond(maybe_value, Some(_)) => match maybe_value {
