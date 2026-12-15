@@ -23,11 +23,11 @@ use crate::DeltaTable;
 use crate::datafile::writer::ArrowWriterOptions;
 use crate::datafile::{DeltaWriterProperties, WriterStatsConfig};
 use crate::errors::DeltaTableError;
+use crate::kernel::Version;
 use crate::kernel::schema::cast::{cast_record_batch, normalize_for_delta};
 use crate::kernel::schema::merge_arrow_schema;
 use crate::kernel::transaction::CommitProperties;
 use crate::kernel::{Action, Add};
-use crate::kernel::{MetadataExt as _, Version};
 use crate::parquet_utils::default_writer_properties;
 use crate::table::builder::DeltaTableBuilder;
 use crate::table::config::DEFAULT_NUM_INDEX_COLS;
@@ -430,7 +430,7 @@ impl DeltaWriter<RecordBatch> for RecordBatchWriter {
             // TODO: there is no guarantee the passed `table` is the one the writer was
             // created against.
             let current_meta = table.snapshot()?.metadata().clone();
-            let metadata = current_meta.with_schema(&schema)?;
+            let metadata = current_meta.with_schema(Arc::new(schema))?;
             adds.push(Action::Metadata(metadata));
         }
         let version = super::flush_and_commit(adds, table, self.commit_properties.clone()).await?;

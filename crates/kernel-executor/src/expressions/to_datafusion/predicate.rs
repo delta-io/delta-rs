@@ -32,6 +32,9 @@ pub fn to_datafusion_predicate_expr(
         Predicate::Unary(expr) => unary_pred_to_df(expr, input_schema),
         Predicate::Binary(expr) => binary_pred_to_df(expr, input_schema),
         Predicate::Junction(expr) => junction_to_df(expr, input_schema),
+        Predicate::MumblingBitmapContains(_) => Err(KernelError::unsupported(
+            "MumblingBitmapContains predicates are not yet supported by the DataFusion executor",
+        )),
         Predicate::Opaque(_) => Err(KernelError::unsupported(
             "cannot convert an engine-defined Opaque predicate",
         )),
@@ -46,6 +49,11 @@ fn unary_pred_to_df(unary: &UnaryPredicate, input_schema: &StructType) -> DeltaR
     let df_expr = to_datafusion_expr(expr, input_schema, None)?;
     Ok(match op {
         UnaryPredicateOp::IsNull => df_expr.is_null(),
+        UnaryPredicateOp::HasUriScheme => {
+            return Err(KernelError::unsupported(
+                "HasUriScheme predicates are not yet supported by the DataFusion executor",
+            ));
+        }
     })
 }
 
@@ -66,6 +74,11 @@ fn binary_pred_to_df(bin: &BinaryPredicate, input_schema: &StructType) -> DeltaR
             op: Operator::IsDistinctFrom,
             right: right_expr.into(),
         }),
+        BinaryPredicateOp::MapHasKey => {
+            return Err(KernelError::unsupported(
+                "MapHasKey predicates are not yet supported by the DataFusion executor",
+            ));
+        }
         BinaryPredicateOp::In => unreachable!("handled above"),
     })
 }
