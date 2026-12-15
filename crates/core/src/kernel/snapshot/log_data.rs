@@ -33,13 +33,10 @@ impl PartitionsExt for StructData {
     fn hive_partition_path(&self) -> String {
         let sep = String::from('/');
         itertools::Itertools::intersperse(
-            self.fields()
-                .iter()
-                .zip(self.values().iter())
-                .map(|(k, v)| {
-                    let encoded = v.serialize_encoded();
-                    format!("{}={encoded}", k.name())
-                }),
+            self.fields().zip(self.values().iter()).map(|(k, v)| {
+                let encoded = v.serialize_encoded();
+                format!("{}={encoded}", k.name())
+            }),
             sep,
         )
         .collect()
@@ -446,23 +443,29 @@ mod tests {
     use delta_kernel::schema::DataType;
     use delta_kernel::schema::PrimitiveType;
     use delta_kernel::schema::StructField;
+    use delta_kernel::schema::StructType;
     use pretty_assertions::assert_eq;
 
     #[test]
     fn test_partitionsext_structdata() {
         let partitions = StructData::try_new(
-            vec![
-                StructField::new("year", DataType::LONG, false),
-                StructField::new("month", DataType::LONG, false),
-                StructField::new("day", DataType::LONG, false),
-            ],
+            Arc::new(
+                StructType::try_new([
+                    StructField::new("year", DataType::LONG, false),
+                    StructField::new("month", DataType::LONG, false),
+                    StructField::new("day", DataType::LONG, false),
+                ])
+                .unwrap(),
+            ),
             vec![Scalar::Long(2025), Scalar::Long(1), Scalar::Long(1)],
         )
         .expect("Failed to make StructData");
         assert_eq!("year=2025/month=1/day=1", partitions.hive_partition_path());
 
         let partitions = StructData::try_new(
-            vec![StructField::new("year", DataType::LONG, true)],
+            Arc::new(
+                StructType::try_new([StructField::new("year", DataType::LONG, true)]).unwrap(),
+            ),
             vec![Scalar::Null(DataType::Primitive(PrimitiveType::Long))],
         )
         .expect("Failed to make StructData");

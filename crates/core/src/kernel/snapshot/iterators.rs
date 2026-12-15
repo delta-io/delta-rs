@@ -454,14 +454,11 @@ where
         Scalar::Timestamp(v) => Scalar::Timestamp(func(v, 1_000)),
         Scalar::TimestampNtz(v) => Scalar::TimestampNtz(func(v, 1_000)),
         Scalar::Struct(struct_data) => {
-            let mut fields = Vec::with_capacity(struct_data.fields().len());
             let mut scalars = Vec::with_capacity(struct_data.values().len());
-
-            for (field, value) in struct_data.fields().iter().zip(struct_data.values().iter()) {
-                fields.push(field.clone());
+            for value in struct_data.values() {
                 scalars.push(round_ms_datetimes(value.clone(), func));
             }
-            let data = StructData::try_new(fields, scalars).unwrap();
+            let data = StructData::try_new(struct_data.schema().clone(), scalars).unwrap();
             Scalar::Struct(data)
         }
         value => value,
@@ -1005,7 +1002,11 @@ mod tests {
             true,
         )];
         let values = vec![Scalar::Timestamp(1609459200000)];
-        let struct_data = StructData::try_new(fields.clone(), values).unwrap();
+        let struct_data = StructData::try_new(
+            Arc::new(StructType::try_new(fields.clone()).unwrap()),
+            values,
+        )
+        .unwrap();
         let struct_scalar = Scalar::Struct(struct_data);
 
         let rounded = round_ms_datetimes(struct_scalar, &ceil_fn);

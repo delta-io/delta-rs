@@ -4,13 +4,14 @@ use delta_kernel::schema::StructType;
 use delta_kernel::table_features::ColumnMappingMode;
 use futures::future::BoxFuture;
 use itertools::Itertools;
+use std::sync::Arc;
 
 use crate::errors::ColumnMappingOperation;
 use crate::kernel::schema::merge_delta_struct;
 use crate::kernel::transaction::CommitProperties;
 use crate::kernel::{
-    Action, EagerSnapshot, MetadataExt, ProtocolExt as _, SnapshotMetadataRef, StructField,
-    StructTypeExt, resolve_snapshot,
+    Action, EagerSnapshot, ProtocolExt as _, SnapshotMetadataRef, StructField, StructTypeExt,
+    resolve_snapshot,
 };
 use crate::logstore::LogStoreRef;
 use crate::operations::commit_actions_in_scope;
@@ -82,7 +83,7 @@ fn plan_add_column_actions(
         fields: fields.into_iter().collect_vec(),
     };
 
-    metadata = metadata.with_schema(&new_table_schema)?;
+    metadata = metadata.with_schema(Arc::new(new_table_schema))?;
 
     let mut actions = vec![metadata.into()];
 

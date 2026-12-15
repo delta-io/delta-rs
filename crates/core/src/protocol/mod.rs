@@ -507,6 +507,16 @@ impl DeltaOperation {
             Self::Merge { predicate, .. } if predicate.is_none() => true,
             // Validates every existing row against the new constraint
             Self::AddConstraint { .. } => true,
+            // Removes every file of the table it read, so a file added concurrently must conflict
+            Self::Write {
+                mode: SaveMode::Overwrite,
+                predicate: None,
+                ..
+            }
+            | Self::Create {
+                mode: SaveMode::Overwrite,
+                ..
+            } => true,
             // A DELETE or UPDATE without a predicate reads the whole table, so it must
             // conflict with any concurrent data change (matching delta-spark's behavior).
             Self::Delete { predicate, .. } | Self::Update { predicate, .. }

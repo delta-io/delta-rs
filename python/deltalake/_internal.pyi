@@ -141,6 +141,7 @@ class RawDeltaTable:
         writer_properties: WriterProperties | None,
         commit_properties: CommitProperties | None,
         post_commithook_properties: PostCommitHookProperties | None,
+        max_deleted_rows_ratio: float | None = None,
     ) -> str: ...
     def z_order_optimize(
         self,

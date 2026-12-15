@@ -854,7 +854,6 @@ async fn test_optimize_with_partitions() -> Result<(), Box<dyn Error>> {
     let partition_values = partition_adds[0].partition_values().unwrap();
     let data_idx = partition_values
         .fields()
-        .iter()
         .position(|field| field.name() == "date");
     assert_eq!(
         data_idx.map(|idx| &partition_values.values()[idx]),

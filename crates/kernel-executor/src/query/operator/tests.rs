@@ -12,6 +12,7 @@ use delta_kernel::expressions::{
     Predicate as KernelPredicate, Scalar as KernelScalar, StructData as KernelStructData,
     column_expr, column_name, lit as kernel_lit, null_lit,
 };
+use delta_kernel::plans::ir::nodes::JoinKey;
 use delta_kernel::schema::{ArrayType, DataType, MapType, SchemaRef, StructField, StructType};
 use delta_kernel::struct_patch::ProjectionStructPatchBuilder;
 use rstest::rstest;
@@ -71,7 +72,7 @@ fn nested_scalars() -> Vec<KernelScalar> {
     ];
     let struct_scalar = KernelScalar::Struct(
         KernelStructData::try_new(
-            struct_fields,
+            Arc::new(StructType::try_new(struct_fields).unwrap()),
             vec![KernelScalar::Integer(1), KernelScalar::String("x".into())],
         )
         .unwrap(),
@@ -457,11 +458,7 @@ fn project_input_schema() -> StructType {
 fn project_nested_value(value: i32) -> KernelScalar {
     let schema = project_nested_schema();
     KernelScalar::Struct(
-        KernelStructData::try_new(
-            schema.fields().cloned().collect(),
-            vec![KernelScalar::Integer(value)],
-        )
-        .unwrap(),
+        KernelStructData::try_new(Arc::new(schema), vec![KernelScalar::Integer(value)]).unwrap(),
     )
 }
 
@@ -1698,11 +1695,30 @@ async fn aggregate_non_null_by_filters_on_sentinel_and_key_but_retains_null_valu
 // === SemiJoin ===
 
 fn test_semi_join(inverted: bool) -> SemiJoin {
-    SemiJoin {
+    let schema = test_schema();
+    semi_join_on(
         inverted,
-        probe_keys: vec![column_name!("a"), column_name!("b")],
-        build_keys: vec![column_name!("a"), column_name!("b")],
-    }
+        vec![
+            (column_name!("a"), column_name!("a")),
+            (column_name!("b"), column_name!("b")),
+        ],
+        &schema,
+        &schema,
+    )
+}
+
+/// A `SemiJoin` whose keys pair each `(probe, build)` column of the two input schemas.
+fn semi_join_on(
+    inverted: bool,
+    keys: Vec<(ColumnName, ColumnName)>,
+    probe: &StructType,
+    build: &StructType,
+) -> SemiJoin {
+    let keys: Vec<JoinKey> = keys
+        .into_iter()
+        .map(|(p, b)| JoinKey::try_new(p, b, probe, build).unwrap())
+        .collect();
+    SemiJoin { inverted, keys }
 }
 
 #[rstest]
@@ -1749,27 +1765,6 @@ fn semi_join_lowers_with_declared_schema_and_null_safe_semantics(
     assert!(!join.null_aware);
     assert_eq!(join.on, [(col("a"), col("a")), (col("b"), col("b")),]);
     assert_eq!(join.schema.as_ref(), probe.schema().as_ref());
-}
-
-#[test]
-fn semi_join_rejects_different_key_counts() {
-    let probe = input_with_schema(test_schema());
-    let build = input_with_schema(test_schema());
-    let semi_join = SemiJoin {
-        inverted: false,
-        probe_keys: vec![column_name!("a")],
-        build_keys: vec![],
-    };
-    let err = lower_operator(
-        &Operator::SemiJoin(semi_join),
-        &[Arc::clone(&probe), Arc::clone(&build)],
-    )
-    .unwrap_err();
-    assert!(
-        err.to_string()
-            .contains("declares 1 probe key(s), but 0 build key(s)"),
-        "{err}"
-    );
 }
 
 /// Inputs and expected outputs (row order is unspecified):
@@ -1823,7 +1818,7 @@ async fn semi_join_executes_with_null_keys_equal(
     let build_schema = StructType::try_new([StructField::nullable("b", DataType::LONG)]).unwrap();
     let probe = Arc::new(
         lower_values_node(
-            probe_schema,
+            probe_schema.clone(),
             vec![
                 vec![KernelScalar::null(DataType::LONG), "no-key".into()],
                 vec![1i64.into(), "one".into()],
@@ -1834,16 +1829,17 @@ async fn semi_join_executes_with_null_keys_equal(
     );
     let build = Arc::new(
         lower_values_node(
-            build_schema,
+            build_schema.clone(),
             vec![vec![KernelScalar::null(DataType::LONG)], vec![2i64.into()]],
         )
         .unwrap(),
     );
-    let semi_join = SemiJoin {
+    let semi_join = semi_join_on(
         inverted,
-        probe_keys: vec![column_name!("p")],
-        build_keys: vec![column_name!("b")],
-    };
+        vec![(column_name!("p"), column_name!("b"))],
+        &probe_schema,
+        &build_schema,
+    );
 
     let lowered = lower_operator(
         &Operator::SemiJoin(semi_join),
@@ -1913,7 +1909,7 @@ async fn semi_join_executes_multiple_keys_with_nulls_equal(
     .unwrap();
     let probe = Arc::new(
         lower_values_node(
-            probe_schema,
+            probe_schema.clone(),
             vec![
                 vec![
                     KernelScalar::null(DataType::LONG),
@@ -1929,7 +1925,7 @@ async fn semi_join_executes_multiple_keys_with_nulls_equal(
     );
     let build = Arc::new(
         lower_values_node(
-            build_schema,
+            build_schema.clone(),
             vec![
                 vec![KernelScalar::null(DataType::LONG), "null".into()],
                 vec![1i64.into(), "x".into()],
@@ -1938,11 +1934,15 @@ async fn semi_join_executes_multiple_keys_with_nulls_equal(
         )
         .unwrap(),
     );
-    let semi_join = SemiJoin {
+    let semi_join = semi_join_on(
         inverted,
-        probe_keys: vec![column_name!("p"), column_name!("q")],
-        build_keys: vec![column_name!("b"), column_name!("c")],
-    };
+        vec![
+            (column_name!("p"), column_name!("b")),
+            (column_name!("q"), column_name!("c")),
+        ],
+        &probe_schema,
+        &build_schema,
+    );
 
     let lowered = lower_operator(
         &Operator::SemiJoin(semi_join),
@@ -2005,7 +2005,9 @@ async fn semi_join_executes_with_nested_key_paths(
     let nested_scalar = |leaf, value| {
         KernelScalar::Struct(
             KernelStructData::try_new(
-                vec![StructField::nullable(leaf, DataType::LONG)],
+                Arc::new(
+                    StructType::try_new([StructField::nullable(leaf, DataType::LONG)]).unwrap(),
+                ),
                 vec![KernelScalar::Long(value)],
             )
             .unwrap(),
@@ -2028,11 +2030,12 @@ async fn semi_join_executes_with_nested_key_paths(
         )
         .unwrap(),
     );
-    let semi_join = SemiJoin {
+    let semi_join = semi_join_on(
         inverted,
-        probe_keys: vec![column_name!("nested.probe")],
-        build_keys: vec![column_name!("nested.build")],
-    };
+        vec![(column_name!("nested.probe"), column_name!("nested.build"))],
+        &nested_schema("probe"),
+        &nested_schema("build"),
+    );
 
     let lowered = lower_operator(
         &Operator::SemiJoin(semi_join),
@@ -2179,7 +2182,7 @@ async fn union_all_executes_struct_columns() {
     let payload = |id, name: &str| {
         KernelScalar::Struct(
             KernelStructData::try_new(
-                payload_type.fields().cloned().collect(),
+                Arc::new(payload_type.clone()),
                 vec![KernelScalar::Long(id), KernelScalar::String(name.into())],
             )
             .unwrap(),
