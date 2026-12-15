@@ -167,12 +167,12 @@ Let’s write 100 hours worth of data to the Delta table.
     }
     ```
 
-This data was appended to the Delta table in 100 separate transactions, so the table will contain 100 transaction log entries and 100 data files.  You can see the number of files with the `files()` method.
+This data was appended to the Delta table in 100 separate transactions, so the table will contain 100 transaction log entries and 100 data files.  You can see the number of files with the `file_uris()` method.
 
 === "Python"
     ```python
     dt = DeltaTable("observation_data")
-    len(dt.files()) # 100
+    len(dt.file_uris()) # 100
     ```
 
 === "Rust"

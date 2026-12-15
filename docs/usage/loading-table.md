@@ -192,8 +192,8 @@ version number or datetime string:
 
 === "Python"
     ```python
-    >>> dt.load_version(1)
-    >>> dt.load_with_datetime("2021-11-04 00:05:23.283+00:00")
+    >>> dt.load_as_version(1)
+    >>> dt.load_as_version("2021-11-04 00:05:23.283+00:00")
     ```
 === "Rust"
     ```rust
