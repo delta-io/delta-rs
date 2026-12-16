@@ -2,6 +2,7 @@
 
 use std::borrow::Cow;
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use delta_kernel::table_configuration::TableConfiguration;
 use delta_kernel::table_features::{
@@ -83,7 +84,8 @@ impl<'a> SchemaTransform<'a> for LogicalNamesAsPhysicalNames {
         field.metadata.insert(
             ColumnMetadataKey::ColumnMappingPhysicalName
                 .as_ref()
-                .to_string(),
+                .to_string()
+                .into(),
             MetadataValue::String(field.name.clone()),
         );
         Cow::Owned(field)
@@ -126,7 +128,7 @@ fn apply_column_mapping_mode(
             let schema = assign_column_mapping_metadata(&schema, &mut max_id, false)?;
             validate_schema_column_mapping(&schema, requested_mode)?;
 
-            Ok(metadata.with_schema(&schema)?.add_config_key(
+            Ok(metadata.with_schema(Arc::new(schema))?.add_config_key(
                 "delta.columnMapping.maxColumnId".to_string(),
                 max_id.to_string(),
             )?)
@@ -315,6 +317,7 @@ pub mod tests {
 
     /// Enabling column mapping gives every field, nested fields included, a column id and keeps
     /// the field name as the physical name.
+    #[cfg(feature = "datafusion")]
     #[tokio::test]
     async fn test_enable_column_mapping_keeps_names_as_physical_names() -> crate::DeltaResult<()> {
         let address = StructType::try_new([
@@ -386,6 +389,7 @@ pub mod tests {
     }
 
     /// Enabling column mapping upgrades each kind of protocol to one that supports it.
+    #[cfg(feature = "datafusion")]
     #[rstest]
     #[case::legacy(&[], (2, 5), false, false)]
     #[case::table_features(&[("delta.enableDeletionVectors", "true")], (3, 7), true, true)]
