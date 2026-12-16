@@ -313,60 +313,70 @@ impl EncryptionConfig {
         Ok(self)
     }
 
-    /// Refuse a `delta.dataSkippingStatsColumns` that names an encrypted column: the Delta
-    /// log is plaintext, so the RFC forbids their statistics in it. The writer leaves them
-    /// out regardless; this turns the conflict into an error. Stats columns are display
-    /// names, resolved case-insensitively to physical names; unknown ones are left to the
-    /// stats validation.
-    /// Partition columns are never in a data file, hence never encrypted.
-    pub fn validate_stats_columns(
+    /// Drop the encrypted columns from `delta.dataSkippingStatsColumns` in `configuration`,
+    /// returning whether anything was dropped. The Delta log is plaintext, so the RFC
+    /// forbids their statistics in it and asks for them to be filtered out of the
+    /// property; the writer leaves them out regardless.
+    ///
+    /// An entry is dropped when it is an encrypted column or nested in one, and every
+    /// entry is under uniform encryption. A struct with only some encrypted fields is
+    /// kept: the writer skips those fields. The property is removed if nothing is left.
+    /// Stats columns are display names, resolved case-insensitively to physical names;
+    /// unknown ones and a malformed list are left to the stats validation. Partition
+    /// columns are never in a data file, hence never encrypted.
+    pub fn filter_stats_columns(
         &self,
-        configuration: &HashMap<String, String>,
+        configuration: &mut HashMap<String, String>,
         schema: &StructType,
         partition_columns: &[String],
         column_mapping_mode: ColumnMappingMode,
-    ) -> DeltaResult<()> {
+    ) -> bool {
         let stats_prop = TableProperty::DataSkippingStatsColumns.as_ref();
-        let Some(value) = configuration
+        let Some(Ok(stats_columns)) = configuration
             .get(stats_prop)
-            .map(|v| v.trim())
-            .filter(|v| !v.is_empty())
+            .map(|value| ColumnName::parse_column_name_list(value.trim()))
         else {
-            return Ok(());
+            return false;
         };
-        let stats_columns = ColumnName::parse_column_name_list(value)
-            .map_err(|e| invalid_encryption_config(format!("'{stats_prop}' is malformed: {e}")))?;
-        for display in stats_columns {
+        let is_encrypted = |display: &ColumnName| {
             if display.path().first().is_some_and(|top_level| {
                 partition_columns
                     .iter()
                     .any(|partition| partition.eq_ignore_ascii_case(top_level))
             }) {
-                continue;
+                return false;
             }
-            let Some(physical) = resolve_path(schema, display.path(), column_mapping_mode, false)
-            else {
-                continue;
-            };
-            if self.column_keys.is_empty() {
-                return Err(invalid_encryption_config(format!(
-                    "'{stats_prop}' names column '{display}', but every column of this table \
-                     is encrypted; per-file statistics must not be written to the Delta log \
-                     for encrypted columns, so unset '{stats_prop}'"
-                )));
-            }
-            if let Some((key_id, encrypted)) = self
-                .keyed_columns()
-                .find(|(_, encrypted)| paths_overlap(physical.path(), encrypted.path()))
-            {
-                return Err(invalid_encryption_config(format!(
-                    "'{stats_prop}' names column '{display}', which is encrypted with key \
-                     '{key_id}' (as '{encrypted}'); per-file statistics must not be written \
-                     to the Delta log for encrypted columns"
-                )));
-            }
+            resolve_path(schema, display.path(), column_mapping_mode, false).is_some_and(
+                |physical| {
+                    self.column_keys.is_empty()
+                        || self
+                            .keyed_columns()
+                            .any(|(_, encrypted)| physical.path().starts_with(encrypted.path()))
+                },
+            )
+        };
+        let (dropped, kept): (Vec<_>, Vec<_>) = stats_columns.into_iter().partition(is_encrypted);
+        if dropped.is_empty() {
+            return false;
         }
-        Ok(())
+        let list = |columns: &[ColumnName]| {
+            columns
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join(",")
+        };
+        tracing::warn!(
+            "dropping encrypted columns [{}] from '{stats_prop}': per-file statistics are not \
+             written to the Delta log for encrypted columns",
+            list(&dropped)
+        );
+        if kept.is_empty() {
+            configuration.remove(stats_prop);
+        } else {
+            configuration.insert(stats_prop.to_string(), list(&kept));
+        }
+        true
     }
 
     /// The first frozen property that differs between `self` and `other`, or `None` if
@@ -804,50 +814,43 @@ mod tests {
         }
     }
 
-    /// Stats columns may not name an encrypted column, nor any column under uniform
-    /// encryption.
+    /// Encrypted columns are dropped from the stats columns, and every column under
+    /// uniform encryption.
     #[test]
-    fn validate_stats_columns_rejects_encrypted_columns() {
-        // Delta column names are case-insensitive.
-        let err = config_with_column_keys("pii:ssn")
-            .validate_stats_columns(
-                &props_with(&[("delta.dataSkippingStatsColumns", "SSN")]),
-                &schema(),
-                &[],
-                ColumnMappingMode::None,
-            )
-            .unwrap_err()
-            .to_string();
-        assert!(err.contains("encrypted with key"), "{err}");
-
-        let stats = |cols: &str| props_with(&[("delta.dataSkippingStatsColumns", cols)]);
+    fn filter_stats_columns_drops_encrypted_columns() {
         let mode = ColumnMappingMode::None;
+        let filtered = |enc: &EncryptionConfig, cols: &str, schema: &StructType, parts: &[&str]| {
+            let mut configuration = props_with(&[("delta.dataSkippingStatsColumns", cols)]);
+            let parts: Vec<String> = parts.iter().map(ToString::to_string).collect();
+            let changed = enc.filter_stats_columns(&mut configuration, schema, &parts, mode);
+            let value = configuration.remove("delta.dataSkippingStatsColumns");
+            assert_eq!(changed, value.as_deref() != Some(cols), "{cols}");
+            value
+        };
+        let some = |cols: &str| Some(cols.to_string());
+
         let enc = config_with_column_keys("pii:ssn;geo:address.city");
-        enc.validate_stats_columns(&props_with(&[]), &schema(), &[], mode)
-            .unwrap();
-        enc.validate_stats_columns(
-            &stats("id, region, address.street, missing"),
-            &schema(),
-            &[],
-            mode,
-        )
-        .unwrap();
-        for cols in ["ssn", "id,ssn", "address.city", "address"] {
-            let err = enc
-                .validate_stats_columns(&stats(cols), &schema(), &[], mode)
-                .unwrap_err()
-                .to_string();
-            assert!(err.contains("encrypted with key"), "{cols}: {err}");
+        assert!(!enc.filter_stats_columns(&mut props_with(&[]), &schema(), &[], mode));
+        // Untouched, formatting included, when nothing is encrypted; a struct with only
+        // some encrypted fields is kept.
+        for cols in ["id, region, address.street, missing", "address"] {
+            assert_eq!(filtered(&enc, cols, &schema(), &[]), some(cols));
         }
-        let err = config_with_column_keys("")
-            .validate_stats_columns(&stats("id"), &schema(), &[], mode)
-            .unwrap_err()
-            .to_string();
-        assert!(err.contains("every column"), "{err}");
-        // Partition columns are never in a data file.
-        config_with_column_keys("")
-            .validate_stats_columns(&stats("region"), &schema(), &["region".to_string()], mode)
-            .unwrap();
+        // Delta column names are case-insensitive.
+        assert_eq!(filtered(&enc, "id,SSN", &schema(), &[]), some("id"));
+        assert_eq!(
+            filtered(&enc, "address.city,address.street", &schema(), &[]),
+            some("address.street")
+        );
+        assert_eq!(filtered(&enc, "ssn", &schema(), &[]), None);
+
+        // Uniform encryption drops every column but the partition columns, which are
+        // never in a data file.
+        let uniform = config_with_column_keys("");
+        assert_eq!(
+            filtered(&uniform, "id,region", &schema(), &["region"]),
+            some("region")
+        );
 
         // A quoted field whose name contains a dot is one component, not a nested path.
         let dotted = StructType::try_new([
@@ -855,19 +858,8 @@ mod tests {
             StructField::nullable("a", DataType::STRING),
         ])
         .unwrap();
-        let err = config_with_column_keys("")
-            .validate_stats_columns(&stats("`a.b`"), &dotted, &[], mode)
-            .unwrap_err()
-            .to_string();
-        assert!(err.contains("every column"), "{err}");
-        config_with_column_keys("pii:a")
-            .validate_stats_columns(&stats("`a.b`"), &dotted, &[], mode)
-            .unwrap();
-        let err = config_with_column_keys("pii:a")
-            .validate_stats_columns(&stats("a"), &dotted, &[], mode)
-            .unwrap_err()
-            .to_string();
-        assert!(err.contains("encrypted with key"), "{err}");
+        let enc = config_with_column_keys("pii:a");
+        assert_eq!(filtered(&enc, "`a.b`,a", &dotted, &[]), some("`a.b`"));
     }
 
     /// The fixture shows an encrypted table's protocol and metadata on disk, as another
@@ -1011,15 +1003,25 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(err.contains("more than once"), "{err}");
+    }
 
-        let err = create_encrypted_table(
+    /// Creating an encrypted table stores `dataSkippingStatsColumns` without the encrypted
+    /// columns.
+    #[tokio::test]
+    async fn create_stores_stats_columns_without_encrypted_columns() {
+        let table = create_encrypted_table(
             "pii-key:ssn",
             &[("delta.dataSkippingStatsColumns", "id,ssn")],
         )
         .await
-        .unwrap_err()
-        .to_string();
-        assert!(err.contains("encrypted with key"), "{err}");
+        .unwrap();
+        let configuration = table.snapshot().unwrap().metadata().configuration();
+        assert_eq!(
+            configuration
+                .get("delta.dataSkippingStatsColumns")
+                .map(String::as_str),
+            Some("id")
+        );
     }
 
     /// With column mapping, display names given at create time are stored as physical names.
