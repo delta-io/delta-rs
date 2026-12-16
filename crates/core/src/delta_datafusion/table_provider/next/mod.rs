@@ -903,6 +903,7 @@ mod tests {
     use parquet::file::reader::FileReader as _;
     use parquet::file::serialized_reader::SerializedFileReader;
     use std::{
+        collections::BTreeSet,
         fs::File,
         sync::{Arc, Mutex},
     };
@@ -1324,6 +1325,161 @@ mod tests {
         let expected = vec!["+----+", "| id |", "+----+", "| 11 |", "| 13 |", "+----+"];
         assert_batches_sorted_eq!(&expected, &batches);
 
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_insert_into_rejects_overwrite_with_file_selection() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let location = Url::from_directory_path(dir.path()).unwrap();
+        let table = CreateBuilder::new()
+            .with_location(location.as_str())
+            .with_columns([StructField::new(
+                "id",
+                DataType::Primitive(PrimitiveType::Long),
+                true,
+            )])
+            .await?
+            .write([id_batch(vec![1])?])
+            .await?;
+        let selected_file = table.get_file_uris()?.next().unwrap();
+        let table = table.write([id_batch(vec![2])?]).await?;
+        assert_eq!(table.version(), Some(2));
+        let files: BTreeSet<_> = table.get_file_uris()?.collect();
+        assert_eq!(files.len(), 2);
+
+        let session = create_session().into_inner();
+        session.register_table("full_table", table.table_provider().await?)?;
+        session.register_table(
+            "selected",
+            table
+                .table_provider()
+                .with_file_paths([selected_file])
+                .await?,
+        )?;
+        let full_query = "SELECT id FROM full_table";
+        let original_rows = ["+----+", "| id |", "+----+", "| 1  |", "| 2  |", "+----+"];
+        assert_batches_sorted_eq!(
+            &original_rows,
+            &session.sql(full_query).await?.collect().await?
+        );
+        assert_batches_sorted_eq!(
+            &["+----+", "| id |", "+----+", "| 1  |", "+----+"],
+            &session
+                .sql("SELECT id FROM selected")
+                .await?
+                .collect()
+                .await?
+        );
+
+        let store = table.log_store().object_store();
+        let objects = store
+            .list(None)
+            .map_ok(|meta| meta.location)
+            .try_collect::<BTreeSet<_>>()
+            .await?;
+        let error = session
+            .sql("INSERT OVERWRITE selected VALUES (9)")
+            .await?
+            .create_physical_plan()
+            .await
+            .expect_err("file-restricted target accepted INSERT OVERWRITE");
+        assert!(
+            matches!(
+                error.find_root(),
+                DataFusionError::Plan(message)
+                    if message.contains("INSERT OVERWRITE requires an unrestricted Delta table provider")
+            ),
+            "unexpected error: {error}"
+        );
+
+        let reopened = crate::open_table(location.clone()).await?;
+        assert_eq!(reopened.version(), table.version());
+        assert_eq!(reopened.get_file_uris()?.collect::<BTreeSet<_>>(), files);
+        assert_eq!(
+            store
+                .list(None)
+                .map_ok(|meta| meta.location)
+                .try_collect::<BTreeSet<_>>()
+                .await?,
+            objects
+        );
+        session.deregister_table("full_table")?;
+        session.register_table("full_table", reopened.table_provider().await?)?;
+        assert_batches_sorted_eq!(
+            &original_rows,
+            &session.sql(full_query).await?.collect().await?
+        );
+
+        session
+            .sql("INSERT INTO selected VALUES (3)")
+            .await?
+            .collect()
+            .await?;
+        let reopened = crate::open_table(location).await?;
+        assert_eq!(reopened.version(), Some(3));
+        session.deregister_table("full_table")?;
+        session.register_table("full_table", reopened.table_provider().await?)?;
+        assert_batches_sorted_eq!(
+            &[
+                "+----+", "| id |", "+----+", "| 1  |", "| 2  |", "| 3  |", "+----+"
+            ],
+            &session.sql(full_query).await?.collect().await?
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_insert_into_rejects_overwrite_with_configured_file_restrictions() -> TestResult {
+        let table = create_in_memory_id_table_with_rows(vec![1]).await?;
+        let provider = table.table_provider().build().await?;
+        let adds = table
+            .get_active_add_actions_by_partitions(&[])
+            .map_ok(|file| file.add_action())
+            .try_collect::<Vec<_>>()
+            .await?;
+        assert_eq!(adds.len(), 1);
+        let ignore_missing = FileSelection::from_file_paths(["missing.parquet"])
+            .with_missing_file_policy(MissingSelectedFilePolicy::Ignore);
+        let session = create_session().into_inner();
+        let state = session.state();
+        let input = build_insert_input(&state, provider.schema(), vec![9]).await?;
+
+        for (restriction, target) in [
+            (
+                "empty selection",
+                provider
+                    .clone()
+                    .with_file_paths(std::iter::empty::<String>()),
+            ),
+            ("all active files", provider.clone().with_adds(adds)),
+            (
+                "ignore missing files",
+                provider.clone().with_file_selection(ignore_missing),
+            ),
+            (
+                "file-skipping predicate",
+                provider
+                    .clone()
+                    .with_file_skipping_predicate([col("id").eq(lit(0_i64))]),
+            ),
+            (
+                "runtime file filter",
+                provider.with_runtime_file_filter(RuntimeFileFilter::default()),
+            ),
+        ] {
+            let result = target
+                .insert_into(&state, input.clone(), InsertOp::Overwrite)
+                .await;
+            assert!(
+                matches!(
+                    &result,
+                    Err(DataFusionError::Plan(message))
+                        if message.contains("INSERT OVERWRITE requires an unrestricted Delta table provider")
+                ),
+                "unexpected result for {restriction}: {result:?}"
+            );
+        }
         Ok(())
     }
 
