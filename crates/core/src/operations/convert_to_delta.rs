@@ -1409,4 +1409,18 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn test_parse_partition_value_hive_default_partition_roundtrip() {
+        let field = schema_field("p", PrimitiveType::String, true);
+        for scalar in [
+            Scalar::Null(DataType::STRING),
+            Scalar::String(NULL_PARTITION_VALUE_DATA_PATH.to_string()),
+            Scalar::String("%5F_HIVE_DEFAULT_PARTITION__".to_string()),
+        ] {
+            let encoded = scalar.serialize_encoded();
+            let parsed = parse_partition_value(&field, &encoded).unwrap();
+            assert_eq!(parsed, scalar, "encoded={encoded:?}");
+        }
+    }
 }

@@ -2515,6 +2515,119 @@ async fn test_optimize_partition_values_with_special_characters() -> Result<(), 
     Ok(())
 }
 
+#[tokio::test]
+async fn test_optimize_preserves_null_and_hive_default_partition_separately()
+-> Result<(), Box<dyn Error>> {
+    use arrow_array::Array;
+    use deltalake_core::protocol::SaveMode;
+
+    let tmp_dir = tempfile::tempdir()?;
+    let table_url = url::Url::from_directory_path(tmp_dir.path()).unwrap();
+    let schema = Arc::new(ArrowSchema::new(vec![
+        Field::new("id", ArrowDataType::Int32, false),
+        Field::new("p", ArrowDataType::Utf8, true),
+    ]));
+
+    let make_batch = |base_id: i32| -> Result<RecordBatch, Box<dyn Error>> {
+        Ok(RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(Int32Array::from(vec![base_id, base_id + 1, base_id + 2])),
+                Arc::new(StringArray::from(vec![
+                    None,
+                    Some(NULL_PARTITION_VALUE_DATA_PATH),
+                    Some("%5F_HIVE_DEFAULT_PARTITION__"),
+                ])),
+            ],
+        )?)
+    };
+
+    let read_rows = |table: DeltaTable| async move {
+        let ctx = SessionContext::new();
+        ctx.register_table("t", table.table_provider().await?)?;
+        let batches = ctx
+            .sql("SELECT id, p FROM t ORDER BY id")
+            .await?
+            .collect()
+            .await?;
+        let mut out = Vec::new();
+        for batch in batches {
+            let ids = batch
+                .column_by_name("id")
+                .unwrap()
+                .as_any()
+                .downcast_ref::<Int32Array>()
+                .unwrap();
+            let ps =
+                arrow::compute::cast(batch.column_by_name("p").unwrap(), &ArrowDataType::Utf8)?;
+            let ps = ps.as_any().downcast_ref::<StringArray>().unwrap();
+            for i in 0..batch.num_rows() {
+                out.push((
+                    ids.value(i),
+                    (!ps.is_null(i)).then(|| ps.value(i).to_string()),
+                ));
+            }
+        }
+        Ok::<_, Box<dyn Error>>(out)
+    };
+
+    let table = DeltaTable::try_from_url(table_url)
+        .await?
+        .write(vec![make_batch(1)?])
+        .with_partition_columns(["p"])
+        .await?;
+    let table = table
+        .write(vec![make_batch(10)?])
+        .with_save_mode(SaveMode::Append)
+        .await?;
+
+    // Compaction must keep NULL, literal "__HIVE_DEFAULT_PARTITION__", and
+    // "%5F_HIVE_DEFAULT_PARTITION__" in three separate files rather than merging them.
+    let (compacted, metrics) = table.optimize().await?;
+    assert_eq!(metrics.num_files_removed, 6);
+    assert_eq!(metrics.num_files_added, 3);
+    assert_eq!(metrics.partitions_optimized, 3);
+    assert_eq!(
+        read_rows(compacted.clone()).await?,
+        vec![
+            (1, None),
+            (2, Some(NULL_PARTITION_VALUE_DATA_PATH.to_string())),
+            (3, Some("%5F_HIVE_DEFAULT_PARTITION__".to_string())),
+            (10, None),
+            (11, Some(NULL_PARTITION_VALUE_DATA_PATH.to_string())),
+            (12, Some("%5F_HIVE_DEFAULT_PARTITION__".to_string())),
+        ]
+    );
+
+    // Z-order must also keep all three partitions separate.
+    let table = compacted
+        .write(vec![make_batch(20)?])
+        .with_save_mode(SaveMode::Append)
+        .await?;
+    let (zordered, zmetrics) = table
+        .optimize()
+        .with_type(OptimizeType::ZOrder(vec!["id".to_string()]))
+        .await?;
+    assert_eq!(zmetrics.partitions_optimized, 3);
+    assert_eq!(zmetrics.num_files_added, 3);
+    assert_eq!(
+        read_rows(zordered).await?,
+        vec![
+            (1, None),
+            (2, Some(NULL_PARTITION_VALUE_DATA_PATH.to_string())),
+            (3, Some("%5F_HIVE_DEFAULT_PARTITION__".to_string())),
+            (10, None),
+            (11, Some(NULL_PARTITION_VALUE_DATA_PATH.to_string())),
+            (12, Some("%5F_HIVE_DEFAULT_PARTITION__".to_string())),
+            (20, None),
+            (21, Some(NULL_PARTITION_VALUE_DATA_PATH.to_string())),
+            (22, Some("%5F_HIVE_DEFAULT_PARTITION__".to_string())),
+        ]
+    );
+
+    Ok(())
+}
+
 /// Issue <https://github.com/delta-io/delta-rs/issues/3790>: one 8192-row scan batch holds
 /// ~2.2 GB of strings, which overflowed i32 offsets when optimize cast it from Utf8View to Utf8.
 #[tokio::test]

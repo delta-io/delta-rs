@@ -513,4 +513,114 @@ mod tests {
             &writer.config.upload_budget.semaphore
         ));
     }
+
+    #[tokio::test]
+    async fn test_write_hive_default_partition_literal_does_not_collide_with_null() {
+        let schema = Arc::new(ArrowSchema::new(vec![
+            Field::new("id", DataType::Int32, false),
+            Field::new("p", DataType::Utf8, true),
+        ]));
+
+        for rows in [
+            vec![
+                (1, Some("a")),
+                (2, None),
+                (3, Some("__HIVE_DEFAULT_PARTITION__")),
+                (4, Some("%5F_HIVE_DEFAULT_PARTITION__")),
+            ],
+            vec![
+                (1, Some("a")),
+                (3, Some("__HIVE_DEFAULT_PARTITION__")),
+                (2, None),
+                (4, Some("%5F_HIVE_DEFAULT_PARTITION__")),
+            ],
+        ] {
+            let object_store: ObjectStoreRef = Arc::new(object_store::memory::InMemory::new());
+            let config = WriterConfig::new(
+                Arc::clone(&schema),
+                vec!["p".to_string()],
+                DeltaWriterProperties::default(),
+            );
+            let mut writer = DeltaWriter::new(Arc::clone(&object_store), config);
+
+            // Feed each row as its own batch so arrival order directly exercises
+            // DeltaWriter::partition_writers lookup order.
+            for (id, part) in rows {
+                let batch = RecordBatch::try_new(
+                    Arc::clone(&schema),
+                    vec![
+                        Arc::new(Int32Array::from(vec![id])),
+                        Arc::new(StringArray::from(vec![part])),
+                    ],
+                )
+                .unwrap();
+                writer.write(&batch).await.unwrap();
+            }
+
+            let adds = writer.close().await.unwrap();
+            assert_eq!(adds.len(), 4);
+
+            let by_partition: HashMap<Option<String>, String> = adds
+                .iter()
+                .map(|add| (add.partition_values["p"].clone(), add.path.clone()))
+                .collect();
+            assert_eq!(by_partition.len(), 4);
+            assert!(by_partition[&Some("a".to_string())].starts_with("p=a/"));
+            assert!(by_partition[&None].starts_with("p=__HIVE_DEFAULT_PARTITION__/"));
+            assert!(
+                by_partition[&Some("__HIVE_DEFAULT_PARTITION__".to_string())]
+                    .starts_with("p=%5F_HIVE_DEFAULT_PARTITION__/")
+            );
+            assert!(
+                by_partition[&Some("%5F_HIVE_DEFAULT_PARTITION__".to_string())]
+                    .starts_with("p=%255F_HIVE_DEFAULT_PARTITION__/")
+            );
+
+            let stored_files = list(object_store.as_ref(), None).await.unwrap();
+            assert_eq!(stored_files.len(), 4);
+        }
+
+        // Multi-column combinations where NULL and literal sentinel swap positions.
+        let multi_schema = Arc::new(ArrowSchema::new(vec![
+            Field::new("id", DataType::Int32, false),
+            Field::new("p1", DataType::Utf8, true),
+            Field::new("p2", DataType::Utf8, true),
+        ]));
+        let object_store: ObjectStoreRef = Arc::new(object_store::memory::InMemory::new());
+        let config = WriterConfig::new(
+            Arc::clone(&multi_schema),
+            vec!["p1".to_string(), "p2".to_string()],
+            DeltaWriterProperties::default(),
+        );
+        let mut writer = DeltaWriter::new(Arc::clone(&object_store), config);
+        let batch = RecordBatch::try_new(
+            multi_schema,
+            vec![
+                Arc::new(Int32Array::from(vec![1, 2])),
+                Arc::new(StringArray::from(vec![
+                    None,
+                    Some("__HIVE_DEFAULT_PARTITION__"),
+                ])),
+                Arc::new(StringArray::from(vec![
+                    Some("__HIVE_DEFAULT_PARTITION__"),
+                    None,
+                ])),
+            ],
+        )
+        .unwrap();
+        writer.write(&batch).await.unwrap();
+        let adds = writer.close().await.unwrap();
+        assert_eq!(adds.len(), 2);
+        let pairs: std::collections::HashSet<(Option<String>, Option<String>)> = adds
+            .iter()
+            .map(|add| {
+                (
+                    add.partition_values["p1"].clone(),
+                    add.partition_values["p2"].clone(),
+                )
+            })
+            .collect();
+        assert!(pairs.contains(&(None, Some("__HIVE_DEFAULT_PARTITION__".to_string()))));
+        assert!(pairs.contains(&(Some("__HIVE_DEFAULT_PARTITION__".to_string()), None)));
+    }
 }

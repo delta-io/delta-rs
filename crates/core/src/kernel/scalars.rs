@@ -48,6 +48,11 @@ const RFC3986_PART: &AsciiSet = &CONTROLS
     .add(b'}');
 
 fn encode_partition_value(value: &str) -> String {
+    if value == NULL_PARTITION_VALUE_DATA_PATH
+        && let Some(rest) = value.strip_prefix('_')
+    {
+        return format!("%5F{rest}");
+    }
     utf8_percent_encode(value, RFC3986_PART).to_string()
 }
 
@@ -573,6 +578,47 @@ mod tests {
         assert_eq!(
             null_scalar.serialize_encoded(),
             NULL_PARTITION_VALUE_DATA_PATH
+        );
+    }
+
+    #[test]
+    fn test_scalar_serialize_encoded_hive_default_partition_literal() {
+        let null_encoded = Scalar::Null(delta_kernel::schema::DataType::STRING).serialize_encoded();
+        let literal_encoded =
+            Scalar::String(NULL_PARTITION_VALUE_DATA_PATH.to_string()).serialize_encoded();
+        let escaped_encoded =
+            Scalar::String("%5F_HIVE_DEFAULT_PARTITION__".to_string()).serialize_encoded();
+
+        assert_eq!(null_encoded, NULL_PARTITION_VALUE_DATA_PATH);
+        assert_eq!(literal_encoded, "%5F_HIVE_DEFAULT_PARTITION__");
+        assert_eq!(escaped_encoded, "%255F_HIVE_DEFAULT_PARTITION__");
+        assert_ne!(literal_encoded, null_encoded);
+        assert_ne!(escaped_encoded, literal_encoded);
+
+        assert_eq!(
+            percent_encoding::percent_decode_str(&literal_encoded)
+                .decode_utf8()
+                .unwrap(),
+            NULL_PARTITION_VALUE_DATA_PATH
+        );
+        assert_eq!(
+            percent_encoding::percent_decode_str(&escaped_encoded)
+                .decode_utf8()
+                .unwrap(),
+            "%5F_HIVE_DEFAULT_PARTITION__"
+        );
+
+        assert_eq!(
+            object_store::path::Path::parse(format!("p={literal_encoded}"))
+                .unwrap()
+                .as_ref(),
+            "p=%5F_HIVE_DEFAULT_PARTITION__"
+        );
+        assert_eq!(
+            object_store::path::Path::parse(format!("p={escaped_encoded}"))
+                .unwrap()
+                .as_ref(),
+            "p=%255F_HIVE_DEFAULT_PARTITION__"
         );
     }
 
