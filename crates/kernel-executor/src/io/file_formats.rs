@@ -8,7 +8,7 @@ use datafusion::execution::{
 use delta_kernel::engine::parse_json as arrow_parse_json;
 use delta_kernel::{
     EngineData, FileDataReadResultIterator, FileMeta, FilteredEngineData, JsonHandler,
-    ParquetHandler, PredicateRef, error::KernelResult, schema::SchemaRef,
+    KernelResultIterator, ParquetHandler, PredicateRef, error::KernelResult, schema::SchemaRef,
 };
 use delta_kernel_default_engine::{
     executor::tokio::{TokioBackgroundExecutor, TokioMultiThreadExecutor},
@@ -137,7 +137,7 @@ impl ParquetHandler for DataFusionFileFormatHandler {
     fn write_parquet_file(
         &self,
         location: url::Url,
-        data: Box<dyn Iterator<Item = KernelResult<Box<dyn EngineData>>> + Send>,
+        data: Box<dyn KernelResultIterator<Box<dyn EngineData>>>,
     ) -> KernelResult<u64> {
         self.parquet_handler_for(location.as_object_store_url())?
             .write_parquet_file(location, data)
@@ -187,7 +187,7 @@ impl JsonHandler for DataFusionFileFormatHandler {
     fn write_json_file(
         &self,
         path: &url::Url,
-        data: Box<dyn Iterator<Item = KernelResult<FilteredEngineData>> + Send + '_>,
+        data: Box<dyn KernelResultIterator<FilteredEngineData> + '_>,
         overwrite: bool,
     ) -> KernelResult<u64> {
         self.json_handler_for(path.as_object_store_url())?

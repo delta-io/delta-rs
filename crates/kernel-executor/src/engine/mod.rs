@@ -211,7 +211,7 @@ mod tests {
             assert_eq!(storage.head(&url).unwrap().size, 6);
 
             let listed: Vec<_> = storage
-                .list_from(&dir_url)
+                .list_from(&dir_url, None)
                 .unwrap()
                 .map(Result::unwrap)
                 .collect();

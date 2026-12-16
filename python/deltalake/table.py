@@ -2805,6 +2805,7 @@ class TableOptimizer:
         *args: Any,
         commit_properties: CommitProperties | None = None,
         post_commithook_properties: PostCommitHookProperties | None = None,
+        max_deleted_rows_ratio: float | None = None,
     ) -> dict[str, Any]:
         """
         Compacts small files to reduce read overhead.
@@ -2834,6 +2835,9 @@ class TableOptimizer:
             writer_properties: Pass writer properties to the Rust parquet writer.
             commit_properties: properties of the transaction commit. If None, default values are used.
             post_commithook_properties: properties for the post commit hook. If None, default values are used.
+            max_deleted_rows_ratio: rewrite files when more than this share of their rows is marked
+                                    deleted by a deletion vector, even if they are already large. Must be
+                                    between 0.0 and 1.0; 1.0 turns this off. Defaults to 0.05, the same as Spark.
 
         Returns:
             optimize metrics
@@ -2878,6 +2882,7 @@ class TableOptimizer:
             writer_properties,
             commit_properties,
             post_commithook_properties,
+            max_deleted_rows_ratio,
         )
         self.table.update_incremental()
         return json.loads(metrics)
