@@ -625,6 +625,7 @@ mod tests {
 
     use super::*;
     use crate::TableProperty;
+    use crate::TableProperty as Key;
     use crate::kernel::DataType as DeltaDataType;
     use crate::kernel::{Action, Add, Metadata, PrimitiveType, ProtocolInner, Remove, StructField};
     use crate::protocol::SaveMode;
@@ -1369,178 +1370,84 @@ mod tests {
         assert!(err.contains("parquetEncryption-dev"), "{err}");
     }
 
-    /// Changing the keys of an encrypted table would leave its existing files encrypted
-    /// under the old ones, so only the KMS client configuration may change.
+    /// What a metadata commit may change about an encrypted table (`column_keys` is
+    /// `pii:value,modified`): the keys are frozen, a dropped column must leave
+    /// `column_keys`, and Restore is no exception.
+    #[rstest::rstest]
+    #[case::fail_on_changed_kms_id(&[(Key::EncryptionKmsId, "other-kms")], &[], &[], false, Some("kms_id' cannot be changed"))]
+    #[case::fail_on_changed_footer_key(&[(Key::EncryptionFooterKey, "fk2")], &[], &[], false, Some("footer_key' cannot be changed"))]
+    #[case::fail_on_changed_plaintext_footer(&[(Key::EncryptionPlaintextFooter, "true")], &[], &[], false, Some("plaintext_footer' cannot be changed"))]
+    #[case::fail_on_changed_column_keys(&[(Key::EncryptionColumnKeys, "pii:id")], &[], &[], false, Some("column_keys' cannot be changed"))]
+    #[case::allow_unchanged(&[], &[], &[], false, None)]
+    #[case::allow_changed_kms_configuration(&[(Key::EncryptionKmsConfiguration, r#"{"endpoint":"b"}"#)], &[], &[], false, None)]
+    #[case::allow_reordered_column_keys(
+        &[(Key::EncryptionColumnKeys, " pii : modified , value "), (Key::EncryptionPlaintextFooter, "false")],
+        &[], &[], false, None
+    )]
+    #[case::fail_on_dropped_column_in_column_keys(&[], &[], &["modified"], false, Some("not in the table"))]
+    #[case::allow_dropped_column_removed_from_column_keys(&[(Key::EncryptionColumnKeys, "pii:value")], &[], &["modified"], false, None)]
+    #[case::fail_on_dropped_last_keyed_column(&[], &[Key::EncryptionColumnKeys], &["value", "modified"], false, Some("uniform encryption"))]
+    #[case::fail_on_restore_to_plaintext(
+        &[],
+        &[Key::EncryptionKmsId, Key::EncryptionFooterKey, Key::EncryptionColumnKeys, Key::EncryptionKmsConfiguration],
+        &[], true, Some("Restore cannot change")
+    )]
+    #[case::fail_on_restore_to_other_keys(&[(Key::EncryptionFooterKey, "fk-old")], &[], &[], true, Some("Restore cannot change"))]
+    #[case::allow_restore_unchanged(&[], &[], &[], true, None)]
     #[tokio::test]
-    async fn encryption_keys_cannot_change_on_an_encrypted_table() {
-        use crate::kernel::MetadataExt as _;
+    async fn encryption_change_on_an_encrypted_table(
+        #[case] set: &[(Key, &str)],
+        #[case] unset: &[Key],
+        #[case] dropped_columns: &[&str],
+        #[case] restore: bool,
+        #[case] expected_error: Option<&str>,
+    ) {
+        use crate::kernel::{MetadataExt as _, StructType};
 
         let table = encrypted_table().await;
         let snapshot = table.snapshot().unwrap().snapshot();
-        let metadata = snapshot.metadata().clone();
-
-        for (key, value) in [
-            (TableProperty::EncryptionKmsId, "other-kms"),
-            (TableProperty::EncryptionFooterKey, "fk2"),
-            (TableProperty::EncryptionPlaintextFooter, "true"),
-            (TableProperty::EncryptionColumnKeys, "pii:id"),
-        ] {
-            let changed = metadata
-                .clone()
+        let schema = StructType::try_new(
+            TestSchemas::simple()
+                .fields()
+                .filter(|field| !dropped_columns.contains(&field.name().as_str()))
+                .cloned(),
+        )
+        .unwrap();
+        let mut metadata = snapshot
+            .metadata()
+            .clone()
+            .with_schema(schema.into())
+            .unwrap();
+        for key in unset {
+            metadata = metadata.remove_config_key(key.as_ref()).unwrap();
+        }
+        for (key, value) in set {
+            metadata = metadata
                 .add_config_key(key.as_ref().to_string(), value.to_string())
                 .unwrap();
-            let err = check_encryption_change(
-                snapshot.metadata().configuration(),
-                false,
-                &changed,
-                &set_properties(),
-            )
-            .unwrap_err()
-            .to_string();
-            assert!(err.contains("cannot be changed"), "{}: {err}", key.as_ref());
-            assert!(err.contains(key.as_ref()), "{err}");
         }
+        let operation = if restore {
+            DeltaOperation::Restore {
+                version: Some(0),
+                datetime: None,
+            }
+        } else {
+            set_properties()
+        };
 
-        // The same configuration, and a different KMS endpoint, are fine.
-        check_encryption_change(
+        let result = check_encryption_change(
             snapshot.metadata().configuration(),
             false,
             &metadata,
-            &set_properties(),
-        )
-        .unwrap();
-        let reconfigured = metadata
-            .add_config_key(
-                TableProperty::EncryptionKmsConfiguration
-                    .as_ref()
-                    .to_string(),
-                r#"{"endpoint":"b"}"#.to_string(),
-            )
-            .unwrap();
-        check_encryption_change(
-            snapshot.metadata().configuration(),
-            false,
-            &reconfigured,
-            &set_properties(),
-        )
-        .unwrap();
-    }
-
-    /// Dropping an encrypted column drops it from `column_keys`, as the RFC's schema-change
-    /// rule requires; a commit that keeps naming it, or drops the last one, is refused.
-    #[tokio::test]
-    async fn dropping_an_encrypted_column_shrinks_column_keys() {
-        use crate::kernel::{MetadataExt as _, StructType};
-        use crate::table::config::ENCRYPTION_COLUMN_KEYS_PROP;
-
-        let table = encrypted_table().await;
-        let snapshot = table.snapshot().unwrap().snapshot();
-        let without = |dropped: &[&str]| {
-            StructType::try_new(
-                TestSchemas::simple()
-                    .fields()
-                    .filter(|f| !dropped.contains(&f.name().as_str()))
-                    .cloned(),
-            )
-            .unwrap()
-        };
-        let dropped_modified = snapshot
-            .metadata()
-            .clone()
-            .with_schema(without(&["modified"]).into())
-            .unwrap();
-        let err = check_encryption_change(
-            snapshot.metadata().configuration(),
-            false,
-            &dropped_modified,
-            &set_properties(),
-        )
-        .unwrap_err()
-        .to_string();
-        assert!(err.contains("not in the table"), "{err}");
-
-        let pruned = dropped_modified
-            .add_config_key(
-                ENCRYPTION_COLUMN_KEYS_PROP.to_string(),
-                "pii:value".to_string(),
-            )
-            .unwrap();
-        check_encryption_change(
-            snapshot.metadata().configuration(),
-            false,
-            &pruned,
-            &set_properties(),
-        )
-        .unwrap();
-
-        let uniform = snapshot
-            .metadata()
-            .clone()
-            .with_schema(without(&["value", "modified"]).into())
-            .unwrap()
-            .remove_config_key(ENCRYPTION_COLUMN_KEYS_PROP)
-            .unwrap();
-        let err = check_encryption_change(
-            snapshot.metadata().configuration(),
-            false,
-            &uniform,
-            &set_properties(),
-        )
-        .unwrap_err()
-        .to_string();
-        assert!(err.contains("uniform encryption"), "{err}");
-    }
-
-    /// Restore past a replace would re-add plaintext files, so it is refused like any other
-    /// change.
-    #[tokio::test]
-    async fn restore_cannot_change_encryption() {
-        use crate::kernel::MetadataExt as _;
-
-        let table = encrypted_table().await;
-        let snapshot = table.snapshot().unwrap().snapshot();
-        let mut plaintext = snapshot.metadata().clone();
-        for key in [
-            TableProperty::EncryptionKmsId,
-            TableProperty::EncryptionFooterKey,
-            TableProperty::EncryptionColumnKeys,
-            TableProperty::EncryptionKmsConfiguration,
-        ] {
-            plaintext = plaintext.remove_config_key(key.as_ref()).unwrap();
+            &operation,
+        );
+        match expected_error {
+            Some(expected) => {
+                let err = result.unwrap_err().to_string();
+                assert!(err.contains(expected), "{err}");
+            }
+            None => result.unwrap(),
         }
-        let rekeyed = snapshot
-            .metadata()
-            .clone()
-            .add_config_key(
-                TableProperty::EncryptionFooterKey.as_ref().to_string(),
-                "fk-old".to_string(),
-            )
-            .unwrap();
-        let restore = DeltaOperation::Restore {
-            version: Some(0),
-            datetime: None,
-        };
-
-        for changed in [&plaintext, &rekeyed] {
-            let err = check_encryption_change(
-                snapshot.metadata().configuration(),
-                false,
-                changed,
-                &restore,
-            )
-            .unwrap_err()
-            .to_string();
-            assert!(err.contains("Restore cannot change"), "{err}");
-            assert!(err.contains("write it into a new table"), "{err}");
-        }
-        // The same configuration restores fine.
-        check_encryption_change(
-            snapshot.metadata().configuration(),
-            false,
-            snapshot.metadata(),
-            &restore,
-        )
-        .unwrap();
     }
 
     /// Create-or-replace is a commit to the existing table like any other: a build that
@@ -1573,36 +1480,5 @@ mod tests {
             ),
             "{err:?}"
         );
-    }
-
-    /// Reordering `column_keys` or spelling the `plaintext_footer` default is not a change.
-    #[tokio::test]
-    async fn reordered_encryption_properties_are_not_a_change() {
-        use crate::kernel::MetadataExt as _;
-
-        let table = encrypted_table().await;
-        let snapshot = table.snapshot().unwrap().snapshot();
-        let reordered = snapshot
-            .metadata()
-            .clone()
-            .add_config_key(
-                TableProperty::EncryptionColumnKeys.as_ref().to_string(),
-                " pii : modified , value ".to_string(),
-            )
-            .unwrap()
-            .add_config_key(
-                TableProperty::EncryptionPlaintextFooter
-                    .as_ref()
-                    .to_string(),
-                "false".to_string(),
-            )
-            .unwrap();
-        check_encryption_change(
-            snapshot.metadata().configuration(),
-            false,
-            &reordered,
-            &set_properties(),
-        )
-        .unwrap();
     }
 }
