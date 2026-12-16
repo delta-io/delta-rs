@@ -2930,7 +2930,11 @@ class TableOptimizer:
                                     the same time, so lower it as well if memory is the constraint. Fails if a
                                     single file is larger than this limit. With ``min_commit_interval`` set, earlier
                                     bins of a partition may be committed before a later bin fails, leaving the
-                                    partition partly Z-ordered until the next run.
+                                    partition partly Z-ordered until the next run. A rewritten file can be
+                                    larger than this limit, because each bin's output is written to the target
+                                    size and sorted data can compress differently. A later run with the same
+                                    limit can then fail on that file, including a retry after a bin failed with
+                                    ``min_commit_interval`` set, so recovering can require raising the limit.
 
         Returns:
             optimize metrics

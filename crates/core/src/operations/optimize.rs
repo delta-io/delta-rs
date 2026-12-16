@@ -407,6 +407,11 @@ impl<'a> OptimizeBuilder<'a> {
     /// whole partition at once. Files are grouped whole using the sizes in the Delta log, and
     /// each bin is sorted on its own, so bins can cover overlapping key ranges. Planning fails
     /// if a single file is larger than `limit`. Compaction ignores this setting.
+    ///
+    /// A rewritten file can be larger than `limit`: each bin's output is written to the target
+    /// file size, and sorted data can compress differently than its inputs. A later run with the
+    /// same limit can then fail on that file. With [`Self::with_min_commit_interval`] this
+    /// includes a retry after a bin failed, so recovering can require raising the limit.
     pub fn with_z_order_max_input_bytes_per_bin(mut self, limit: NonZeroU64) -> Self {
         self.z_order_max_input_bytes_per_bin = Some(limit);
         self
