@@ -16,12 +16,16 @@ from deltalake import (
     CommitProperties,
     DeltaTable,
     Transaction,
+    _disable_float16,
     _disable_nanosecond_timestamps,
+    _float16_enabled,
     _nanosecond_timestamps_enabled,
+    enable_float16,
     enable_nanosecond_timestamps,
     write_deltalake,
 )
 from deltalake._internal import (
+    _FLOAT16_IN_DEV,
     _NANOSECOND_TIMESTAMPS,
     CommitFailedError,
     Field,
@@ -31,6 +35,7 @@ from deltalake._internal import (
 )
 from deltalake.exceptions import (
     DeltaError,
+    DeltaProtocolError,
     SchemaMismatchError,
 )
 from deltalake.query import QueryBuilder
@@ -133,6 +138,108 @@ def test_nanosecond_timestamps_cast_to_microsecond_by_default(tmp_path: pathlib.
         assert_roundtrips(tmp_path / "ns_enabled", table)
     finally:
         _disable_nanosecond_timestamps()
+
+
+@pytest.mark.pyarrow
+def test_float16_disabled_by_default_and_enabled_at_runtime(tmp_path: pathlib.Path):
+    """
+    Unless ``enable_float16()`` is called, creating, writing, and reading
+    float16 tables is rejected.
+    """
+    import pyarrow as pa
+
+    table = pa.table(
+        {
+            "id": pa.array([0, 1, 2, 3], pa.int32()),
+            "x": pa.array([0.0, 1.5, -2.25, None], pa.float16()),
+        }
+    )
+
+    assert not _float16_enabled()
+    disabled_path = tmp_path / "f16_disabled"
+    with pytest.raises(DeltaError):
+        write_deltalake(disabled_path, table)
+
+    if not _FLOAT16_IN_DEV:
+        with pytest.raises(RuntimeError, match="float16-in-dev"):
+            enable_float16()
+        return
+
+    enabled_path = tmp_path / "f16_enabled"
+    enable_float16()
+    try:
+        assert _float16_enabled()
+        write_deltalake(enabled_path, table)
+
+        dt = DeltaTable(enabled_path)
+        protocol = dt.protocol()
+        assert protocol.min_reader_version == 3
+        assert protocol.min_writer_version == 7
+        assert protocol.reader_features == ["float16-dev"]
+        assert protocol.writer_features == ["float16-dev"]
+
+        assert dt.to_pyarrow_table(engine="pyarrow").sort_by("id") == table
+        assert dt.to_pyarrow_table(engine="datafusion").sort_by("id") == table
+
+        add_actions = pa.table(dt.get_add_actions(flatten=True)).to_pydict()
+        assert add_actions["min.x"] == [-2.25]
+        assert add_actions["max.x"] == [1.5]
+        assert add_actions["null_count.x"] == [1]
+    finally:
+        _disable_float16()
+
+    # Once disabled again, reading and writing the existing float16-dev table fail.
+    assert not _float16_enabled()
+    dt = DeltaTable(enabled_path)
+    with pytest.raises(DeltaProtocolError, match="float16-dev"):
+        dt.to_pyarrow_table(engine="pyarrow")
+    with pytest.raises(DeltaError, match="Float16Dev"):
+        dt.to_pyarrow_table(engine="datafusion")
+    with pytest.raises(DeltaError, match="Float16Dev"):
+        write_deltalake(enabled_path, table, mode="append")
+
+
+@pytest.mark.usefixtures("float16_enabled")
+@pytest.mark.pyarrow
+def test_float16_partitioned_roundtrip(tmp_path: pathlib.Path):
+    import pyarrow as pa
+
+    table = pa.table(
+        {
+            "id": pa.array([0, 1, 2], pa.int32()),
+            "p": pa.array([-2.25, 0.0, 1.5], pa.float16()),
+        }
+    )
+    write_deltalake(tmp_path, table, partition_by=["p"])
+
+    dt = DeltaTable(tmp_path)
+    assert dt.to_pyarrow_table(engine="pyarrow").sort_by("id") == table
+    assert dt.to_pyarrow_table(engine="datafusion").sort_by("id") == table
+
+
+@pytest.mark.usefixtures("float16_enabled")
+@pytest.mark.pyarrow
+@pytest.mark.parametrize(
+    "array",
+    [
+        lambda pa: pa.array([[1.5, -2.25]], pa.list_(pa.float16())),
+        lambda pa: pa.array([{"foo": 1.5}], pa.struct([("foo", pa.float16())])),
+        lambda pa: pa.array([[("k", 1.5)]], pa.map_(pa.string(), pa.float16())),
+    ],
+)
+def test_write_float16_nested(tmp_path: pathlib.Path, array):
+    import pyarrow as pa
+
+    data = pa.table({"x": array(pa)})
+    write_deltalake(tmp_path, data)
+
+    dt = DeltaTable(tmp_path)
+    protocol = dt.protocol()
+    assert protocol.min_reader_version == 3
+    assert protocol.min_writer_version == 7
+    assert protocol.reader_features == ["float16-dev"]
+    assert protocol.writer_features == ["float16-dev"]
+    assert dt.to_pyarrow_table() == data
 
 
 @pytest.mark.parametrize("mode", ["append", "overwrite"])
