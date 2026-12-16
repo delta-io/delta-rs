@@ -253,7 +253,7 @@ impl std::future::IntoFuture for ConstraintBuilder {
 mod tests {
     use std::sync::Arc;
 
-    use arrow_array::{Array, Decimal128Array, Int32Array, RecordBatch, StringArray};
+    use arrow_array::{Array, Decimal128Array, Float32Array, Int32Array, RecordBatch, StringArray};
     use arrow_schema::{DataType as ArrowDataType, Field, Schema as ArrowSchema};
     use datafusion::logical_expr::{col, lit};
     use std::collections::HashMap;
@@ -620,6 +620,44 @@ mod tests {
                 .await
                 .is_err()
         );
+        Ok(())
+    }
+
+    fn float_batch(values: Vec<f32>) -> DeltaResult<RecordBatch> {
+        let schema = Arc::new(ArrowSchema::new(vec![Field::new(
+            "value",
+            ArrowDataType::Float32,
+            true,
+        )]));
+        Ok(RecordBatch::try_new(
+            schema,
+            vec![Arc::new(Float32Array::from(values))],
+        )?)
+    }
+
+    #[tokio::test]
+    async fn test_float_constraint_compares_integer_literal_in_double() -> DeltaResult<()> {
+        // 16777217 is not a FLOAT, and 16777216 is the FLOAT it rounds to. Spark compares a
+        // FLOAT column with an integer in DOUBLE, so 16777216 is not equal to it.
+        let table = DeltaTable::new_in_memory()
+            .write(vec![float_batch(vec![1.0])?])
+            .await?
+            .add_constraint()
+            .with_constraint("not_exact", "value != 16777217")
+            .await?;
+        assert_eq!(
+            get_constraint(&table, "delta.constraints.not_exact"),
+            "value != 16777217"
+        );
+        table.write(vec![float_batch(vec![16_777_216.0])?]).await?;
+
+        let result = DeltaTable::new_in_memory()
+            .write(vec![float_batch(vec![16_777_216.0])?])
+            .await?
+            .add_constraint()
+            .with_constraint("exact", "value = 16777217")
+            .await;
+        assert!(result.is_err());
         Ok(())
     }
 

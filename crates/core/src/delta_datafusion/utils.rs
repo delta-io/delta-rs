@@ -262,15 +262,9 @@ fn coerce_comparison(
         return Ok(None);
     }
     let Some(common_type) = literals.iter().try_fold(expr_type.clone(), |acc, value| {
-        comparison_coercion(&acc, &value.data_type())
+        comparison_type(&acc, &value.data_type())
     }) else {
         return Ok(None);
-    };
-    // DataFusion compares a float column with an integer in the column's float type,
-    // which rounds the literal. Spark compares those in DOUBLE, so do the same where it is wider.
-    let common_type = match common_type {
-        DataType::Float16 | DataType::Float32 if common_type == expr_type => DataType::Float64,
-        common_type => common_type,
     };
     let Ok(widened) = literals
         .iter()
@@ -287,21 +281,50 @@ fn coerce_comparison(
     Ok(Some((expr, widened)))
 }
 
+/// The type that a column of type `expr_type` and a literal of type `literal_type` are compared
+/// in. This is DataFusion's comparison type, except that DataFusion compares a float column with
+/// an integer in the column's float type, which rounds the literal. Spark compares those in
+/// DOUBLE, so do the same where it is wider.
+fn comparison_type(expr_type: &DataType, literal_type: &DataType) -> Option<DataType> {
+    let common_type = comparison_coercion(expr_type, literal_type)?;
+    Some(match common_type {
+        DataType::Float16 | DataType::Float32 if common_type == *expr_type => DataType::Float64,
+        common_type => common_type,
+    })
+}
+
 /// Casts `value` to `target`, or returns `None` if casting the result back does not give
 /// the original value (e.g. `8.5` to an integer, `1.235` to `decimal(10, 2)`).
+///
+/// A string is compared in the comparison type instead, since it reads back in another format:
+/// `'2024-01-05 00:00:00Z'` is exact for a microsecond timestamp column, while a string with
+/// nanoseconds is not. A string that the comparison type cannot hold, such as a timestamp after
+/// 2262 in nanoseconds, is narrowed as it is.
 fn cast_literal_exactly(value: &ScalarValue, target: &DataType) -> Option<ScalarValue> {
-    if value.data_type() == *target {
+    let value_type = value.data_type();
+    if value_type == *target {
         return Some(value.clone());
     }
     let cast_value = value.cast_to(target).ok()?;
-    let round_trip = cast_value.cast_to(&value.data_type()).ok()?;
+    if matches!(
+        value_type,
+        DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View
+    ) {
+        let compared = comparison_type(target, &value_type)
+            .and_then(|t| Some((value.cast_to(&t).ok()?, cast_value.cast_to(&t).ok()?)));
+        return match compared {
+            Some((original, narrowed)) => (original == narrowed).then_some(cast_value),
+            None => Some(cast_value),
+        };
+    }
+    let round_trip = cast_value.cast_to(&value_type).ok()?;
     (round_trip == *value).then_some(cast_value)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use arrow_schema::DataType as ArrowDataType;
+    use arrow_schema::{DataType as ArrowDataType, TimeUnit};
     use datafusion::common::ToDFSchema;
     use datafusion::logical_expr::{col, lit};
     use datafusion::scalar::ScalarValue;
@@ -642,6 +665,11 @@ mod tests {
             Field::new("float32_col", ArrowDataType::Float32, true),
             Field::new("float64_col", ArrowDataType::Float64, true),
             Field::new("dec_col", ArrowDataType::Decimal128(10, 2), true),
+            Field::new(
+                "ts_col",
+                ArrowDataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into())),
+                true,
+            ),
         ])
         .to_dfschema()
         .unwrap()
@@ -660,6 +688,13 @@ mod tests {
     #[case::between(
         col("int32_col").between(lit(7_i64), lit(9.0_f64)),
         col("int32_col").between(lit(7_i32), lit(9_i32))
+    )]
+    #[case::timestamp_string(
+        col("ts_col").gt_eq(lit("2024-01-05 00:00:00Z")),
+        col("ts_col").gt_eq(lit(ScalarValue::TimestampMicrosecond(
+            Some(1_704_412_800_000_000),
+            Some("UTC".into())
+        )))
     )]
     fn test_exact_literals_are_narrowed(#[case] expr: Expr, #[case] expected: Expr) {
         let schema = lossy_test_schema();
