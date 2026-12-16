@@ -10,9 +10,8 @@ use delta_kernel::schema::SchemaRef;
 use delta_kernel::{
     EngineData, FileDataReadResultIterator, FileMeta, FileSize, FileSlice, FilteredEngineData,
     JsonHandler, KernelError as Error, KernelResult as DeltaResult,
-    KernelResultIterator as DeltaResultIterator,
-    KernelResultIteratorStatic as DeltaResultIteratorStatic, ParquetFooter, ParquetHandler,
-    PredicateRef, StorageHandler,
+    KernelResultIterator as DeltaResultIterator, ParquetFooter, ParquetHandler, PredicateRef,
+    StorageHandler,
 };
 use url::Url;
 
@@ -34,15 +33,16 @@ impl StorageHandler for PlanBasedStorageHandler {
     fn list_from(
         &self,
         path: &Url,
-    ) -> DeltaResult<Box<dyn Iterator<Item = DeltaResult<FileMeta>> + Send>> {
-        self.execute_io(IoOperation::file_listing(path.clone()))?
+        end: Option<&Url>,
+    ) -> DeltaResult<Box<dyn DeltaResultIterator<FileMeta>>> {
+        self.execute_io(IoOperation::file_listing(path.clone(), end.cloned()))?
             .into_file_meta()
     }
 
     fn read_files(
         &self,
         files: Vec<FileSlice>,
-    ) -> DeltaResult<Box<dyn Iterator<Item = DeltaResult<Bytes>> + Send>> {
+    ) -> DeltaResult<Box<dyn DeltaResultIterator<Bytes>>> {
         self.execute_io(IoOperation::read_bytes(files))?
             .into_bytes()
     }
@@ -128,7 +128,7 @@ impl JsonHandler for PlanBasedJsonHandler {
     fn write_json_file(
         &self,
         path: &Url,
-        data: DeltaResultIterator<'_, FilteredEngineData>,
+        data: Box<dyn DeltaResultIterator<FilteredEngineData> + '_>,
         overwrite: bool,
     ) -> DeltaResult<FileSize> {
         self.executor
@@ -166,7 +166,7 @@ impl ParquetHandler for PlanBasedParquetHandler {
     fn write_parquet_file(
         &self,
         location: Url,
-        data: DeltaResultIteratorStatic<Box<dyn EngineData>>,
+        data: Box<dyn DeltaResultIterator<Box<dyn EngineData>>>,
     ) -> DeltaResult<FileSize> {
         self.executor
             .file_formats()

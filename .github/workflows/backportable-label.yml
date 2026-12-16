@@ -8,7 +8,8 @@ name: backportable-label
 # the head SHA from the trusted run metadata and a single-word result artifact.
 
 on:
-  workflow_run:
+  # Trusted base-repo context; reads only a one-word result artifact, never executes it.
+  workflow_run: # zizmor: ignore[dangerous-triggers]
     workflows: [backportable]
     types: [completed]
 

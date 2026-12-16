@@ -2805,6 +2805,7 @@ class TableOptimizer:
         *args: Any,
         commit_properties: CommitProperties | None = None,
         post_commithook_properties: PostCommitHookProperties | None = None,
+        max_deleted_rows_ratio: float | None = None,
     ) -> dict[str, Any]:
         """
         Compacts small files to reduce read overhead.
@@ -2834,6 +2835,9 @@ class TableOptimizer:
             writer_properties: Pass writer properties to the Rust parquet writer.
             commit_properties: properties of the transaction commit. If None, default values are used.
             post_commithook_properties: properties for the post commit hook. If None, default values are used.
+            max_deleted_rows_ratio: rewrite files when more than this share of their rows is marked
+                                    deleted by a deletion vector, even if they are already large. Must be
+                                    between 0.0 and 1.0; 1.0 turns this off. Defaults to 0.05, the same as Spark.
 
         Returns:
             optimize metrics
@@ -2878,6 +2882,7 @@ class TableOptimizer:
             writer_properties,
             commit_properties,
             post_commithook_properties,
+            max_deleted_rows_ratio,
         )
         self.table.update_incremental()
         return json.loads(metrics)
@@ -2895,6 +2900,7 @@ class TableOptimizer:
         *args: Any,
         commit_properties: CommitProperties | None = None,
         post_commithook_properties: PostCommitHookProperties | None = None,
+        max_input_bytes_per_bin: int | None = None,
     ) -> dict[str, Any]:
         """
         Reorders the data using a Z-order curve to improve data skipping.
@@ -2914,10 +2920,21 @@ class TableOptimizer:
             max_temp_directory_size: the maximum disk space for temporary spill files. If not specified, uses DataFusion's default.
             min_commit_interval: minimum interval in seconds or as timedeltas before a new commit is
                                     created. Interval is useful for long running executions. Set to 0 or timedelta(0), if you
-                                    want a commit per partition.
+                                    want a commit per partition, or per bin when ``max_input_bytes_per_bin`` is set.
             writer_properties: Pass writer properties to the Rust parquet writer.
             commit_properties: properties of the transaction commit. If None, default values are used.
             post_commithook_properties: properties for the post commit hook. If None, default values are used.
+            max_input_bytes_per_bin: if set, Z-order each partition in bins of at most this many input bytes
+                                    instead of all at once. Each bin is sorted on its own, so bins can cover
+                                    overlapping key ranges. Up to ``max_concurrent_tasks`` bins are sorted at
+                                    the same time, so lower it as well if memory is the constraint. Fails if a
+                                    single file is larger than this limit. With ``min_commit_interval`` set, earlier
+                                    bins of a partition may be committed before a later bin fails, leaving the
+                                    partition partly Z-ordered until the next run. A rewritten file can be
+                                    larger than this limit, because each bin's output is written to the target
+                                    size and sorted data can compress differently. A later run with the same
+                                    limit can then fail on that file, including a retry after a bin failed with
+                                    ``min_commit_interval`` set, so recovering can require raising the limit.
 
         Returns:
             optimize metrics
@@ -2963,6 +2980,7 @@ class TableOptimizer:
             writer_properties,
             commit_properties,
             post_commithook_properties,
+            max_input_bytes_per_bin,
         )
         self.table.update_incremental()
         return json.loads(metrics)

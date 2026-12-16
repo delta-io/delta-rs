@@ -429,7 +429,9 @@ fn physical_data_type(
             .with_metadata(metadata_without_field_id(entries));
             DataType::Map(Arc::new(new_entries), *sorted)
         }
-        KernelDataType::Primitive(_) | KernelDataType::Variant(_) => arrow_type.clone(),
+        KernelDataType::Primitive(_) | KernelDataType::Variant(_) | KernelDataType::File(_) => {
+            arrow_type.clone()
+        }
     }
 }
 

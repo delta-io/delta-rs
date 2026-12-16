@@ -345,10 +345,8 @@ impl LogicalFileView {
     }
 
     /// Converts this file view into an Add action for log operations.
-    #[deprecated(
-        since = "0.31.0",
-        note = "Use Arrow arrays directly instead of converting to Add actions."
-    )]
+    ///
+    /// Allocates an owned copy of every file field on each call.
     pub fn add_action(&self) -> Add {
         self.to_add()
     }
@@ -454,14 +452,11 @@ where
         Scalar::Timestamp(v) => Scalar::Timestamp(func(v, 1_000)),
         Scalar::TimestampNtz(v) => Scalar::TimestampNtz(func(v, 1_000)),
         Scalar::Struct(struct_data) => {
-            let mut fields = Vec::with_capacity(struct_data.fields().len());
             let mut scalars = Vec::with_capacity(struct_data.values().len());
-
-            for (field, value) in struct_data.fields().iter().zip(struct_data.values().iter()) {
-                fields.push(field.clone());
+            for value in struct_data.values() {
                 scalars.push(round_ms_datetimes(value.clone(), func));
             }
-            let data = StructData::try_new(fields, scalars).unwrap();
+            let data = StructData::try_new(struct_data.schema().clone(), scalars).unwrap();
             Scalar::Struct(data)
         }
         value => value,
@@ -1005,7 +1000,11 @@ mod tests {
             true,
         )];
         let values = vec![Scalar::Timestamp(1609459200000)];
-        let struct_data = StructData::try_new(fields.clone(), values).unwrap();
+        let struct_data = StructData::try_new(
+            Arc::new(StructType::try_new(fields.clone()).unwrap()),
+            values,
+        )
+        .unwrap();
         let struct_scalar = Scalar::Struct(struct_data);
 
         let rounded = round_ms_datetimes(struct_scalar, &ceil_fn);
@@ -1038,7 +1037,6 @@ mod tests {
     }
 
     #[test]
-    #[allow(deprecated)]
     fn logical_file_view_add_action_preserves_full_stats_when_stats_parsed_is_partial() {
         let full_stats_json = r#"{"maxValues":{"value":9},"numRecords":11,"nullCount":{"value":0},"minValues":{"value":1}}"#;
         let view = logical_file_view_with_partial_stats(full_stats_json);

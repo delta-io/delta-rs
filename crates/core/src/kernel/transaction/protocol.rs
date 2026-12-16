@@ -471,9 +471,8 @@ pub static INSTANCE: LazyLock<ProtocolChecker> = LazyLock::new(|| {
     // `checkpointProtection` is a writer-only feature which constrains checkpoint
     // creation and metadata cleanup, neither of which this crate performs when
     // writing. delta-rs only ever appends data, so it can safely claim support
-    // (see https://github.com/delta-io/delta-rs/issues/4462). There is no named
-    // kernel variant yet, so use the Unknown representation.
-    writer_features.insert(TableFeature::Unknown("checkpointProtection".to_owned()));
+    // (see https://github.com/delta-io/delta-rs/issues/4462).
+    writer_features.insert(TableFeature::CheckpointProtection);
 
     ProtocolChecker::new(reader_features, writer_features)
 });
@@ -1464,7 +1463,7 @@ mod tests {
         let dropped_modified = snapshot
             .metadata()
             .clone()
-            .with_schema(&without(&["modified"]))
+            .with_schema(without(&["modified"]).into())
             .unwrap();
         let err = check_encryption_change(
             Some(snapshot.metadata().configuration()),
@@ -1491,7 +1490,7 @@ mod tests {
         let uniform = snapshot
             .metadata()
             .clone()
-            .with_schema(&without(&["value", "modified"]))
+            .with_schema(without(&["value", "modified"]).into())
             .unwrap()
             .remove_config_key(ENCRYPTION_COLUMN_KEYS_PROP)
             .unwrap();

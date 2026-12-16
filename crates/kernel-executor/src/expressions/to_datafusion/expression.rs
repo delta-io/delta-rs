@@ -94,10 +94,29 @@ fn unary_to_df(un: &UnaryExpression, input_schema: &StructType) -> DeltaResult<E
     let UnaryExpression { op, expr } = un;
     let expr = to_datafusion_expr(expr, input_schema, None)?;
     Ok(match op {
-        UnaryExpressionOp::ToJson => Expr::ScalarFunction(ScalarFunction {
+        UnaryExpressionOp::ToJson {
+            full_precision_timestamps: false,
+        } => Expr::ScalarFunction(ScalarFunction {
             func: to_json(),
             args: vec![expr],
         }),
+        UnaryExpressionOp::ToJson {
+            full_precision_timestamps: true,
+        } => {
+            return Err(KernelError::unsupported(
+                "ToJson with full precision timestamps is not yet supported by the DataFusion executor",
+            ));
+        }
+        UnaryExpressionOp::UriEncodeFileLocation => {
+            return Err(KernelError::unsupported(
+                "UriEncodeFileLocation is not yet supported by the DataFusion executor",
+            ));
+        }
+        UnaryExpressionOp::MapLen => {
+            return Err(KernelError::unsupported(
+                "MapLen is not yet supported by the DataFusion executor",
+            ));
+        }
     })
 }
 
@@ -662,7 +681,7 @@ mod expression_tests {
     #[test]
     fn to_json_lowers_to_udf_call() {
         let kernel = KernelExpr::Unary(UnaryExpression {
-            op: UnaryExpressionOp::ToJson,
+            op: UnaryExpressionOp::TO_JSON,
             expr: Box::new(column_expr!("a")),
         });
         assert_eq!(lower(kernel), "to_json(a)");

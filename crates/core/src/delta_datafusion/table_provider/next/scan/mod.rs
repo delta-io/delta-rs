@@ -753,7 +753,7 @@ fn update_partition_stats(
     stats: &Statistics,
     part_stats: &mut HashMap<String, ColumnStatistics>,
 ) -> Result<()> {
-    for (field, stat) in data.fields().iter().zip(data.values().iter()) {
+    for (field, stat) in data.fields().zip(data.values().iter()) {
         let (null_count, value) = if stat.is_null() {
             (stats.num_rows, Precision::Absent)
         } else {
