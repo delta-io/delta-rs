@@ -468,10 +468,9 @@ impl WriteBuilder {
                             timestamp_ntz_into_timestamp_mismatch(&schema, &snapshot.schema())
                                 .unwrap_or_else(|| err.into())
                         })?;
-                    #[cfg(feature = "nanosecond-timestamps")]
-                    PROTOCOL.check_can_write_timestamp_nanos(snapshot, &schema)?;
                     PROTOCOL.check_can_write_variant(snapshot, &schema)?;
                 }
+                check_can_write_experimental_types(snapshot, &schema, self.schema_mode)?;
                 match self.mode {
                     SaveMode::ErrorIfExists => {
                         Err(WriteError::AlreadyExists(self.log_store.root_url().clone()).into())
@@ -514,6 +513,58 @@ impl WriteBuilder {
             }
         }
     }
+}
+
+#[allow(unused_variables)]
+fn check_can_write_experimental_types(
+    snapshot: &EagerSnapshot,
+    schema: &StructType,
+    schema_mode: Option<SchemaMode>,
+) -> DeltaResult<()> {
+    // When `schema_mode` is set (Merge or Overwrite), schema evolution will
+    // upgrade the table protocol to add any required features; without it,
+    // the existing table protocol must already support them.
+    #[cfg(feature = "nanosecond-timestamps")]
+    if schema_mode.is_none() {
+        PROTOCOL.check_can_write_timestamp_nanos(snapshot, schema)?;
+    }
+    #[cfg(feature = "float16-in-dev")]
+    check_can_write_float16(snapshot, schema, schema_mode)?;
+    Ok(())
+}
+
+#[cfg(feature = "float16-in-dev")]
+fn check_can_write_float16(
+    snapshot: &EagerSnapshot,
+    schema: &StructType,
+    schema_mode: Option<SchemaMode>,
+) -> DeltaResult<()> {
+    if !crate::kernel::transaction::is_float16_enabled()
+        && crate::kernel::contains_float16(schema.fields())
+    {
+        return Err(
+            crate::kernel::transaction::TransactionError::UnsupportedTableFeatures(vec![
+                delta_kernel::table_features::TableFeature::Float16Dev,
+            ])
+            .into(),
+        );
+    }
+
+    if schema_mode.is_none() {
+        // Data for existing columns is cast to the table's type, so
+        // float16 input into an existing float/double column is fine.
+        // Only new columns could add float16 to the table.
+        let table_schema = snapshot.schema();
+        let new_fields = StructType::try_new(
+            schema
+                .fields()
+                .filter(|f| table_schema.field(f.name()).is_none())
+                .cloned(),
+        )?;
+        PROTOCOL.check_can_write_float16(snapshot, &new_fields)?;
+    }
+
+    Ok(())
 }
 
 fn timestamp_ntz_into_timestamp_mismatch(
@@ -731,6 +782,8 @@ mod tests {
     use delta_kernel::engine::arrow_conversion::TryIntoArrow;
     use delta_kernel::schema::MetadataValue;
     use futures::TryStreamExt;
+    #[cfg(feature = "float16-in-dev")]
+    use half::f16;
     use itertools::Itertools;
     use serde_json::{Value, json};
 
@@ -4019,6 +4072,175 @@ mod tests {
         assert_eq!(
             result_field.data_type(),
             &DataType::Timestamp(unit, tz.clone()),
+        );
+    }
+
+    #[cfg(feature = "float16-in-dev")]
+    #[tokio::test]
+    async fn test_write_float16() {
+        use arrow_array::Float16Array;
+        use delta_kernel::table_features::TableFeature;
+
+        let schema = Arc::new(ArrowSchema::new(vec![
+            Field::new("id", DataType::Int32, false),
+            Field::new("x", DataType::Float16, true),
+        ]));
+        let batch = RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(Int32Array::from(vec![1, 2, 3, 4])),
+                Arc::new(Float16Array::from(vec![
+                    f16::from_f32(1.0),
+                    f16::from_f32(2.5),
+                    f16::INFINITY,
+                    f16::NAN,
+                ])),
+            ],
+        )
+        .unwrap();
+
+        let table = DeltaTable::new_in_memory()
+            .write(vec![batch])
+            .await
+            .unwrap();
+
+        let protocol = table.snapshot().unwrap().protocol();
+        assert!(
+            protocol
+                .reader_features()
+                .unwrap_or_default()
+                .contains(&TableFeature::Float16Dev)
+        );
+        assert!(
+            protocol
+                .writer_features()
+                .unwrap_or_default()
+                .contains(&TableFeature::Float16Dev)
+        );
+
+        let batches = get_data(&table).await;
+        assert_eq!(batches.iter().map(|b| b.num_rows()).sum::<usize>(), 4);
+        let schema = batches[0].schema();
+        let result_field = schema.field_with_name("x").unwrap();
+        assert_eq!(result_field.data_type(), &DataType::Float16);
+    }
+
+    #[cfg(feature = "float16-in-dev")]
+    #[tokio::test]
+    async fn test_write_float16_array() {
+        use arrow::datatypes::Float16Type;
+        use arrow_array::ListArray;
+        use delta_kernel::table_features::TableFeature;
+
+        let schema = Arc::new(ArrowSchema::new(vec![
+            Field::new("id", DataType::Int32, false),
+            Field::new("xs", DataType::new_list(DataType::Float16, true), true),
+        ]));
+
+        let data = vec![
+            Some(vec![
+                Some(f16::from_f32(0.0)),
+                Some(f16::from_f32(2.5)),
+                Some(f16::from_f32(0.25)),
+            ]),
+            None,
+            Some(vec![]),
+            Some(vec![Some(f16::from_f32(0.125))]),
+        ];
+        let list_array = Arc::new(ListArray::from_iter_primitive::<Float16Type, _, _>(data));
+        let batch = RecordBatch::try_new(
+            schema,
+            vec![Arc::new(Int32Array::from(vec![1, 2, 3, 4])), list_array],
+        )
+        .unwrap();
+
+        let table = DeltaTable::new_in_memory()
+            .write(vec![batch])
+            .await
+            .unwrap();
+
+        let protocol = table.snapshot().unwrap().protocol();
+        assert!(
+            protocol
+                .reader_features()
+                .unwrap_or_default()
+                .contains(&TableFeature::Float16Dev)
+        );
+        assert!(
+            protocol
+                .writer_features()
+                .unwrap_or_default()
+                .contains(&TableFeature::Float16Dev)
+        );
+
+        let batches = get_data(&table).await;
+        assert_eq!(batches.iter().map(|b| b.num_rows()).sum::<usize>(), 4);
+        let schema = batches[0].schema();
+        let result_field = schema.field_with_name("xs").unwrap();
+        assert!(
+            matches!(result_field.data_type(), DataType::List(inner) if inner.data_type() == &DataType::Float16)
+        );
+    }
+
+    #[cfg(feature = "float16-in-dev")]
+    #[rstest::rstest]
+    #[case::no_schema_mode(None)]
+    #[case::merge_schema(Some(SchemaMode::Merge))]
+    #[tokio::test]
+    async fn test_append_float16_to_float_column(#[case] schema_mode: Option<SchemaMode>) {
+        use arrow_array::{Float16Array, Float32Array};
+        use delta_kernel::table_features::TableFeature;
+
+        let float_schema = Arc::new(ArrowSchema::new(vec![Field::new(
+            "x",
+            DataType::Float32,
+            true,
+        )]));
+        let floats = RecordBatch::try_new(
+            float_schema,
+            vec![Arc::new(Float32Array::from(vec![Some(1.0), None]))],
+        )
+        .unwrap();
+        let table = DeltaTable::new_in_memory()
+            .write(vec![floats])
+            .await
+            .unwrap();
+
+        let half_schema = Arc::new(ArrowSchema::new(vec![Field::new(
+            "x",
+            DataType::Float16,
+            true,
+        )]));
+        let halves = RecordBatch::try_new(
+            half_schema,
+            vec![Arc::new(Float16Array::from(vec![
+                f16::from_f32(2.5),
+                f16::from_f32(-0.5),
+            ]))],
+        )
+        .unwrap();
+        let mut write = table.write(vec![halves]).with_save_mode(SaveMode::Append);
+        if let Some(schema_mode) = schema_mode {
+            write = write.with_schema_mode(schema_mode);
+        }
+        let table = write.await.unwrap();
+
+        let protocol = table.snapshot().unwrap().protocol();
+        assert!(
+            !protocol
+                .writer_features()
+                .unwrap_or_default()
+                .contains(&TableFeature::Float16Dev)
+        );
+        let batches = get_data(&table).await;
+        assert_eq!(batches.iter().map(|b| b.num_rows()).sum::<usize>(), 4);
+        assert_eq!(
+            batches[0]
+                .schema()
+                .field_with_name("x")
+                .unwrap()
+                .data_type(),
+            &DataType::Float32
         );
     }
 

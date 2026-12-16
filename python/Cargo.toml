@@ -136,10 +136,11 @@ version = "2"
 features = ["opendal-sftp"]
 
 [features]
-default = ["rustls", "nanosecond-timestamps"]
+default = ["rustls", "nanosecond-timestamps", "float16-in-dev"]
 native-tls = ["deltalake/s3-native-tls", "deltalake/glue"]
 rustls = ["deltalake/s3", "deltalake/glue"]
 nanosecond-timestamps = ["deltalake/nanosecond-timestamps"]
+float16-in-dev = ["deltalake/float16-in-dev"]
 
 [lints]
 workspace = true

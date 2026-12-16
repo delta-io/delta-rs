@@ -76,6 +76,19 @@ fn plan_add_table_feature_actions(
     let reader_features = reader_features.into_iter().flatten().collect_vec();
     let writer_features = writer_features.into_iter().flatten().collect_vec();
 
+    #[cfg(feature = "float16-in-dev")]
+    if !crate::kernel::transaction::is_float16_enabled()
+        && (reader_features.contains(&TableFeature::Float16Dev)
+            || writer_features.contains(&TableFeature::Float16Dev))
+    {
+        return Err(
+            crate::kernel::transaction::TransactionError::UnsupportedTableFeatures(vec![
+                TableFeature::Float16Dev,
+            ])
+            .into(),
+        );
+    }
+
     let mut protocol = snapshot.protocol.clone();
 
     if !allow_protocol_versions_increase {

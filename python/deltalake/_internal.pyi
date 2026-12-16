@@ -29,14 +29,18 @@ if TYPE_CHECKING:
     )
 __version__: str
 _NANOSECOND_TIMESTAMPS: bool
+_FLOAT16_IN_DEV: bool
 
 def _set_cast_nanos_timestamps_to_micros(cast: bool) -> None: ...
+def _set_float16_enabled(enabled: bool) -> None: ...
 
 class TableFeatures(Enum):
     # Mapping of one column to another
     ColumnMapping = "ColumnMapping"
     # Deletion vectors for merge, update, delete
     DeletionVectors = "DeletionVectors"
+    # experimental float16 data type
+    Float16Dev = "Float16Dev"
     # timestamps without timezone support
     TimestampWithoutTimezone = "TimestampWithoutTimezone"
     # version 2 of checkpointing

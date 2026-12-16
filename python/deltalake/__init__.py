@@ -3,6 +3,9 @@ from typing import Optional
 
 from deltalake import table
 from deltalake._internal import (
+    _FLOAT16_IN_DEV as _INTERNAL_FLOAT16_IN_DEV,
+)
+from deltalake._internal import (
     _NANOSECOND_TIMESTAMPS as _INTERNAL_NANOSECOND_TIMESTAMPS,
 )
 from deltalake._internal import (
@@ -137,6 +140,62 @@ def _nanosecond_timestamps_enabled() -> bool:
     return _NANOSECOND_TIMESTAMPS
 
 
+# Support float16:
+_FLOAT16: bool = False
+
+
+def enable_float16() -> None:
+    """
+    Enable experimental support for the float16 primitive data type.
+
+    This takes effect process-wide.
+
+    Note that this feature may be changed or removed in a future release
+    without being considered a breaking change.
+    """
+    if not _INTERNAL_FLOAT16_IN_DEV:
+        raise RuntimeError(
+            "Extension wasn't compiled with float16-in-dev Cargo feature"
+        )
+
+    if _float16_enabled():
+        # Already called, no work necessary.
+        return
+
+    global _FLOAT16
+    _FLOAT16 = True
+    table.SUPPORTED_WRITER_FEATURES.add("float16-dev")
+    table.SUPPORTED_READER_FEATURES.add("float16-dev")
+
+    from deltalake._internal import _set_float16_enabled
+
+    _set_float16_enabled(True)
+
+
+def _disable_float16() -> None:
+    """
+    Disable float16 support, for unit tests.
+    """
+    if not _float16_enabled():
+        return
+
+    global _FLOAT16
+    _FLOAT16 = False
+    table.SUPPORTED_WRITER_FEATURES.remove("float16-dev")
+    table.SUPPORTED_READER_FEATURES.remove("float16-dev")
+
+    from deltalake._internal import _set_float16_enabled
+
+    _set_float16_enabled(False)
+
+
+def _float16_enabled() -> bool:
+    """
+    Return whether float16 support is enabled.
+    """
+    return _FLOAT16
+
+
 __all__ = [
     "BloomFilterProperties",
     "ColumnProperties",
@@ -155,6 +214,7 @@ __all__ = [
     "WriterProperties",
     "__version__",
     "convert_to_deltalake",
+    "enable_float16",
     "enable_nanosecond_timestamps",
     "init_tracing",
     "rust_core_version",
