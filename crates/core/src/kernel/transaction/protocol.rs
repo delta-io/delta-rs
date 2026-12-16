@@ -516,21 +516,16 @@ fn check_encryption_feature_kept(
     Ok(())
 }
 
-/// Check the encryption configuration a commit installs on an existing table.
+/// Check the encryption configuration a commit's metadata installs.
 ///
-/// Encryption is set when a table is created, including create-or-replace, which removes
-/// every data file in the same commit, and is frozen after that: turning it on or off and
-/// changing `kms_id`, `footer_key`, `plaintext_footer` or `column_keys` are refused until
-/// an operation exists that rewrites every data file under the new configuration in one
-/// commit. Until then a later rewrite would re-emit old rows under a possibly weaker
-/// configuration, and old plaintext files and log statistics would stay behind. The RFC
-/// allows these changes, so this is implementation behaviour, to be relaxed later.
+/// Encryption is set when a table is created and is frozen after that (see
+/// [`EncryptionConfig::changed_frozen_property`]) until an operation exists that rewrites
+/// every data file under the new configuration in one commit. Until then a later rewrite
+/// would re-emit old rows under a possibly weaker configuration, and old plaintext files
+/// and log statistics would stay behind. The RFC allows these changes, so this is
+/// implementation behaviour, to be relaxed later.
 ///
 /// Restore is not exempt: restoring past a replace would re-add plaintext files.
-/// `kms_configuration` is not frozen, and `column_keys` may lose the columns a schema
-/// change removes, as the RFC requires. Configurations are compared as parsed values, a
-/// new configuration must be valid, and a `delta.encryption.*` key the commit introduces
-/// must be one this version knows.
 ///
 /// `creates_table` is set for the commit that creates the table (version 0, whatever its
 /// operation: a first write creates the table too) and for create-or-replace. Nothing of
@@ -543,7 +538,6 @@ fn check_encryption_change(
 ) -> Result<(), TransactionError> {
     let invalid =
         |err: crate::DeltaTableError| TransactionError::InvalidEncryptionConfig(err.to_string());
-    let refuse = |msg: String| Err(TransactionError::InvalidEncryptionConfig(msg));
 
     let new_configuration = metadata.configuration();
 
@@ -567,20 +561,6 @@ fn check_encryption_change(
         .column_mapping_mode
         .unwrap_or(ColumnMappingMode::None);
 
-    let old = if creates_table {
-        None
-    } else {
-        EncryptionConfig::try_from_configuration(old_configuration)
-            .map_err(|err| {
-                TransactionError::InvalidEncryptionConfig(format!(
-                    "the table's existing encryption configuration is invalid; recreate the \
-                     table to replace it: {err}"
-                ))
-            })?
-            .map(|old| old.without_columns_missing_from(&schema, column_mapping_mode))
-            .transpose()
-            .map_err(invalid)?
-    };
     let new = EncryptionConfig::try_from_configuration(new_configuration).map_err(invalid)?;
     if let Some(new) = &new {
         new.validate_columns(&schema, metadata.partition_columns(), column_mapping_mode)
@@ -593,7 +573,36 @@ fn check_encryption_change(
         )
         .map_err(invalid)?;
     }
+    if creates_table {
+        return Ok(());
+    }
 
+    let old = EncryptionConfig::try_from_configuration(old_configuration)
+        .map_err(|err| {
+            TransactionError::InvalidEncryptionConfig(format!(
+                "the table's existing encryption configuration is invalid; recreate the \
+                 table to replace it: {err}"
+            ))
+        })?
+        .map(|old: EncryptionConfig| old.without_columns_missing_from(&schema, column_mapping_mode))
+        .transpose()
+        .map_err(invalid)?;
+    let reason = match (&old, &new) {
+        (Some(_), None) => "Encryption cannot be removed from a table; its data files would \
+                            stay encrypted while new ones are written in plaintext."
+            .to_string(),
+        (None, Some(_)) => "Encryption can only be configured when a table is created; the \
+                            data files already in this table would stay unencrypted."
+            .to_string(),
+        (Some(old), Some(new)) => match old.changed_frozen_property(new) {
+            Some(changed) => format!(
+                "'{changed}' cannot be changed on an encrypted table; its data files would \
+                 stay encrypted under the old configuration."
+            ),
+            None => return Ok(()),
+        },
+        (None, None) => return Ok(()),
+    };
     let remedy = match operation {
         DeltaOperation::Restore { .. } => {
             "Restore cannot change a table's encryption configuration, because the restored \
@@ -605,30 +614,9 @@ fn check_encryption_change(
               this table with create-or-replace, which rewrites every data file"
         }
     };
-    match (&old, &new) {
-        (Some(_), None) => {
-            return refuse(format!(
-                "Encryption cannot be removed from a table; its data files would stay \
-                 encrypted while new ones are written in plaintext. {remedy}"
-            ));
-        }
-        (None, Some(_)) if !creates_table => {
-            return refuse(format!(
-                "Encryption can only be configured when a table is created; the data files \
-                 already in this table would stay unencrypted. {remedy}"
-            ));
-        }
-        (Some(old), Some(new)) => {
-            if let Some(changed) = old.changed_frozen_property(new) {
-                return refuse(format!(
-                    "'{changed}' cannot be changed on an encrypted table; its data files \
-                     would stay encrypted under the old configuration. {remedy}"
-                ));
-            }
-        }
-        _ => {}
-    }
-    Ok(())
+    Err(TransactionError::InvalidEncryptionConfig(format!(
+        "{reason} {remedy}"
+    )))
 }
 
 #[cfg(test)]
