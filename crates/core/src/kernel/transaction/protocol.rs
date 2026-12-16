@@ -11,7 +11,7 @@ use crate::kernel::{
     Action, EagerSnapshot, Metadata, Protocol, ProtocolExt as _, Schema, contains_timestampntz,
     contains_variant,
 };
-use crate::protocol::DeltaOperation;
+use crate::protocol::{DeltaOperation, SaveMode};
 use crate::table::config::{EncryptionConfig, TablePropertiesExt as _};
 
 use tracing::log::*;
@@ -263,9 +263,17 @@ impl ProtocolChecker {
         Ok(())
     }
 
+    /// Check if delta-rs can write data files under `protocol`, for callers without a
+    /// snapshot or that upload before any commit check.
+    pub fn can_write_to_new_protocol(&self, protocol: &Protocol) -> Result<(), TransactionError> {
+        // NOTE: writers must always support all required reader features
+        self.can_read_from_protocol(protocol)?;
+        self.can_write_to_protocol(protocol)
+    }
+
     /// Refuse `protocol` if it lists `parquetEncryption-dev` while this build cannot write
-    /// encrypted files. For writers that upload before any commit check; every other
-    /// feature is left to the commit.
+    /// encrypted files. For blind appends, which upload with the delta-rs writer and commit
+    /// through kernel: every other feature is left to that commit.
     pub fn check_can_write_encrypted(&self, protocol: &Protocol) -> Result<(), TransactionError> {
         let feature = TableFeature::ParquetEncryptionDev;
         let lists = |features: Option<HashSet<TableFeature>>| {
@@ -279,46 +287,38 @@ impl ProtocolChecker {
         Ok(())
     }
 
-    /// The encryption checks of [`can_commit`](Self::can_commit) for a commit that creates
-    /// the table (version 0), which has no snapshot to check against.
+    /// The checks of [`can_commit`](Self::can_commit) for a commit that creates the table
+    /// (version 0), which has no snapshot to check against.
     pub fn can_create(
         &self,
         actions: &[Action],
         operation: &DeltaOperation,
     ) -> Result<(), TransactionError> {
-        let Some(metadata) = actions.iter().find_map(|action| match action {
-            Action::Metadata(metadata) => Some(metadata),
-            _ => None,
-        }) else {
-            return Ok(());
-        };
-        check_encryption_change(None, metadata, operation)?;
-        self.check_encrypted_adds(metadata.configuration(), actions)?;
-        check_encryption_feature_kept(metadata.configuration(), actions)
-    }
-
-    /// Refuse data files (including change data files) committed under an encrypted
-    /// `configuration` while this build cannot write encrypted files. This also covers
-    /// commits labelled `Create`, which skip the write-feature check below, and hand-built
-    /// ones.
-    fn check_encrypted_adds(
-        &self,
-        configuration: &HashMap<String, String>,
-        actions: &[Action],
-    ) -> Result<(), TransactionError> {
-        if !self
-            .writer_features
-            .contains(&TableFeature::ParquetEncryptionDev)
-            && EncryptionConfig::is_configured(configuration)
-            && actions
-                .iter()
-                .any(|action| matches!(action, Action::Add(_) | Action::Cdc(_)))
-        {
-            return Err(TransactionError::UnsupportedTableFeatures(vec![
-                TableFeature::ParquetEncryptionDev,
-            ]));
+        let commit = CommitActions::new(actions);
+        if let Some(metadata) = commit.metadata {
+            check_encryption_feature_kept(metadata.configuration(), commit.protocol)?;
+            // No snapshot means version 0: this commit creates the table whatever its
+            // operation.
+            check_encryption_change(&HashMap::new(), true, metadata, operation)?;
+        }
+        if let Some(protocol) = commit.protocol {
+            self.can_add_data_files(protocol, &commit)?;
         }
         Ok(())
+    }
+
+    /// Refuse data files (including change data files) committed under a `protocol` this
+    /// build cannot write. A commit without data files passes, so a table with an
+    /// unsupported feature can still be created or replaced as metadata only.
+    fn can_add_data_files(
+        &self,
+        protocol: &Protocol,
+        commit: &CommitActions<'_>,
+    ) -> Result<(), TransactionError> {
+        if !commit.adds_data_files {
+            return Ok(());
+        }
+        self.can_write_to_new_protocol(protocol)
     }
 
     pub fn can_commit(
@@ -327,50 +327,36 @@ impl ProtocolChecker {
         actions: &[Action],
         operation: &DeltaOperation,
     ) -> Result<(), TransactionError> {
-        let new_metadata = actions.iter().find_map(|action| match action {
-            Action::Metadata(metadata) => Some(metadata),
-            _ => None,
-        });
-        // Create-or-replace removes every existing data file so does not require them to be
-        // readable, and they may be encrypted even if encryption is not supported. Rather
-        // than just check for a `Create` operation, also verify that all files are removed,
-        // in case a hand-built commit uses a `Create` operation but does not remove all
-        // existing files.
-        let replaces_table = matches!(operation, DeltaOperation::Create { .. })
-            && removes_every_file(snapshot, actions);
-        if let Some(metadata) = new_metadata {
+        let commit = CommitActions::new(actions);
+        let configuration = commit
+            .metadata
+            .map_or(snapshot.metadata().configuration(), |m| m.configuration());
+        let protocol = commit.protocol.unwrap_or(snapshot.protocol());
+        if commit.metadata.is_some() || commit.protocol.is_some() {
+            check_encryption_feature_kept(configuration, Some(protocol))?;
+        }
+        if let Some(metadata) = commit.metadata {
+            // Create-or-replace removes every existing data file, so nothing of the old
+            // encryption configuration carries over.
+            let replaces_table = matches!(
+                operation,
+                DeltaOperation::Create {
+                    mode: SaveMode::Overwrite,
+                    ..
+                }
+            );
             check_encryption_change(
-                (!replaces_table).then(|| snapshot.metadata().configuration()),
+                snapshot.metadata().configuration(),
+                replaces_table,
                 metadata,
                 operation,
             )?;
         }
-        let configuration =
-            new_metadata.map_or(snapshot.metadata().configuration(), |m| m.configuration());
-        self.check_encrypted_adds(configuration, actions)?;
-        check_encryption_feature_kept(configuration, actions)?;
-        if replaces_table {
-            // The old table's other protocol versions and features still must be ones
-            // delta-rs supports.
-            let ignoring_encryption = |result: Result<(), TransactionError>| match result {
-                Err(TransactionError::UnsupportedTableFeatures(features)) => {
-                    let features: Vec<_> = features
-                        .into_iter()
-                        .filter(|feature| *feature != TableFeature::ParquetEncryptionDev)
-                        .collect();
-                    if features.is_empty() {
-                        Ok(())
-                    } else {
-                        Err(TransactionError::UnsupportedTableFeatures(features))
-                    }
-                }
-                other => other,
-            };
-            ignoring_encryption(self.can_read_from_protocol(snapshot.protocol()))?;
-            ignoring_encryption(self.can_write_to_protocol(snapshot.protocol()))?;
-        } else {
-            self.can_write_to(snapshot)?;
-        }
+
+        // The check below only covers the snapshot's protocol: data files must also be
+        // writable under the protocol this commit installs.
+        self.can_add_data_files(protocol, &commit)?;
+        self.can_write_to(snapshot)?;
 
         // https://github.com/delta-io/delta/blob/master/PROTOCOL.md#append-only-tables
         let append_only_enabled = if snapshot.protocol().min_writer_version() < 2 {
@@ -477,51 +463,55 @@ pub static INSTANCE: LazyLock<ProtocolChecker> = LazyLock::new(|| {
     ProtocolChecker::new(reader_features, writer_features)
 });
 
-/// Whether `actions` remove every active file of `snapshot`, as create-or-replace does.
-/// `false` when the snapshot's files are not loaded, since that cannot be verified.
-fn removes_every_file(snapshot: &dyn TableReference, actions: &[Action]) -> bool {
-    let Ok(files) = snapshot
-        .eager_snapshot()
-        .snapshot()
-        .try_materialized_log_data()
-    else {
-        return false;
-    };
-    let removed: HashSet<&str> = actions
-        .iter()
-        .filter_map(|action| match action {
-            Action::Remove(remove) => Some(remove.path.as_str()),
-            _ => None,
-        })
-        .collect();
-    files
-        .iter()
-        .all(|file| removed.contains(file.path().as_ref()))
+/// What a commit's actions install, gathered in one pass.
+#[derive(Default)]
+struct CommitActions<'a> {
+    protocol: Option<&'a Protocol>,
+    metadata: Option<&'a Metadata>,
+    /// Whether the commit carries `add` or `cdc` actions.
+    adds_data_files: bool,
 }
 
-/// Refuse a Protocol action that drops `parquetEncryption-dev` while the table keeps
-/// `delta.encryption.*` properties: engines without encryption support would then read
-/// or write it as an ordinary table.
+impl<'a> CommitActions<'a> {
+    fn new(actions: &'a [Action]) -> Self {
+        let mut commit = Self::default();
+        for action in actions {
+            match action {
+                Action::Protocol(protocol) => {
+                    commit.protocol.get_or_insert(protocol);
+                }
+                Action::Metadata(metadata) => {
+                    commit.metadata.get_or_insert(metadata);
+                }
+                Action::Add(_) | Action::Cdc(_) => commit.adds_data_files = true,
+                _ => {}
+            }
+        }
+        commit
+    }
+}
+
+/// Refuse a commit that leaves the table with `delta.encryption.*` properties under a
+/// protocol without `parquetEncryption-dev`: engines without encryption support would then
+/// read or write it as an ordinary table. `protocol` is the one in force after the commit,
+/// `None` when a commit that creates the table carries none.
 fn check_encryption_feature_kept(
     configuration: &HashMap<String, String>,
-    actions: &[Action],
+    protocol: Option<&Protocol>,
 ) -> Result<(), TransactionError> {
-    if !EncryptionConfig::is_configured(configuration) {
-        return Ok(());
-    }
     let lists = |features: Option<HashSet<TableFeature>>| {
         features.is_some_and(|f| f.contains(&TableFeature::ParquetEncryptionDev))
     };
-    for action in actions {
-        if let Action::Protocol(protocol) = action
-            && !(lists(protocol.reader_features_set()) && lists(protocol.writer_features_set()))
-        {
-            return Err(TransactionError::InvalidEncryptionConfig(
-                "a table with 'delta.encryption.*' properties must list the \
-                 'parquetEncryption-dev' reader and writer feature"
-                    .to_string(),
-            ));
-        }
+    if EncryptionConfig::is_configured(configuration)
+        && !protocol.is_some_and(|protocol| {
+            lists(protocol.reader_features_set()) && lists(protocol.writer_features_set())
+        })
+    {
+        return Err(TransactionError::InvalidEncryptionConfig(
+            "a table with 'delta.encryption.*' properties must list the \
+             'parquetEncryption-dev' reader and writer feature"
+                .to_string(),
+        ));
     }
     Ok(())
 }
@@ -542,20 +532,21 @@ fn check_encryption_feature_kept(
 /// new configuration must be valid, and a `delta.encryption.*` key the commit introduces
 /// must be one this version knows.
 ///
-/// `old_configuration` is `None` for a commit that creates the table or replaces it,
-/// removing every data file.
+/// `creates_table` is set for the commit that creates the table (version 0, whatever its
+/// operation: a first write creates the table too) and for create-or-replace. Nothing of
+/// `old_configuration` carries over then.
 fn check_encryption_change(
-    old_configuration: Option<&HashMap<String, String>>,
+    old_configuration: &HashMap<String, String>,
+    creates_table: bool,
     metadata: &Metadata,
     operation: &DeltaOperation,
 ) -> Result<(), TransactionError> {
     let invalid =
         |err: crate::DeltaTableError| TransactionError::InvalidEncryptionConfig(err.to_string());
     let refuse = |msg: String| Err(TransactionError::InvalidEncryptionConfig(msg));
+
     let new_configuration = metadata.configuration();
-    let none = HashMap::new();
-    let creates_table = old_configuration.is_none();
-    let old_configuration = old_configuration.unwrap_or(&none);
+
     if !EncryptionConfig::is_configured(old_configuration)
         && !EncryptionConfig::is_configured(new_configuration)
     {
@@ -1250,7 +1241,7 @@ mod tests {
             "configuration": {},
         }))
         .unwrap();
-        check_encryption_change(Some(&HashMap::new()), &metadata, &set_properties()).unwrap();
+        check_encryption_change(&HashMap::new(), false, &metadata, &set_properties()).unwrap();
     }
 
     /// A build that cannot write encrypted files refuses data files under an encrypted
@@ -1292,8 +1283,12 @@ mod tests {
                 "{err}"
             );
         }
+        let protocol = Action::Protocol(snapshot.protocol().clone());
         let err = checker
-            .can_create(&[Action::Metadata(metadata.clone()), add], &create)
+            .can_create(
+                &[protocol.clone(), Action::Metadata(metadata.clone()), add],
+                &create,
+            )
             .unwrap_err();
         assert!(
             matches!(err, TransactionError::UnsupportedTableFeatures(_)),
@@ -1301,7 +1296,7 @@ mod tests {
         );
         // A Create with encryption configured is allowed if no files are added
         checker
-            .can_create(&[Action::Metadata(metadata.clone())], &create)
+            .can_create(&[protocol, Action::Metadata(metadata.clone())], &create)
             .unwrap();
 
         let overlapping = metadata
@@ -1332,21 +1327,19 @@ mod tests {
         assert!(err.contains("parquetEncryption-dev"), "{err}");
     }
 
-    /// A `Create` label on a commit that keeps a data file is not a replace, so it cannot
-    /// install encryption on, or change it for, the files that stay.
+    /// A hand-built commit that sets `delta.encryption.*` properties without a Protocol
+    /// action is refused unless the table's protocol already lists the feature: an engine
+    /// without encryption support would otherwise treat the table as an ordinary one.
+    #[rstest::rstest]
+    #[case::replace_of_a_plaintext_table(true)]
+    #[case::create(false)]
     #[tokio::test]
-    async fn create_label_without_removing_every_file_does_not_replace() {
+    async fn encryption_properties_need_the_feature_in_the_protocol(#[case] table_exists: bool) {
         use crate::kernel::MetadataExt as _;
-        use crate::protocol::SaveMode;
 
         let table = crate::DeltaTable::new_in_memory()
             .create()
             .with_columns(TestSchemas::simple().fields().cloned())
-            .with_actions([Action::Add(crate::test_utils::make_test_add(
-                "plain.parquet",
-                &[],
-                0,
-            ))])
             .await
             .unwrap();
         let snapshot = table.snapshot().unwrap().snapshot();
@@ -1369,23 +1362,23 @@ mod tests {
             protocol: snapshot.protocol().clone(),
             metadata: encrypted.clone(),
         };
-        let err = INSTANCE
-            .can_commit(snapshot, &[Action::Metadata(encrypted.clone())], &create)
-            .unwrap_err()
-            .to_string();
-        assert!(
-            err.contains("only be configured when a table is created"),
-            "{err}"
-        );
+        let actions = [
+            Action::Metadata(encrypted),
+            Action::Add(Add {
+                path: "plain.parquet".to_string(),
+                ..Default::default()
+            }),
+        ];
 
-        let remove = Action::Remove(Remove {
-            path: "plain.parquet".to_string(),
-            data_change: true,
-            ..Default::default()
-        });
-        INSTANCE
-            .can_commit(snapshot, &[Action::Metadata(encrypted), remove], &create)
-            .unwrap();
+        let result = if table_exists {
+            INSTANCE.can_commit(snapshot, &actions, &create)
+        } else {
+            INSTANCE.can_create(&actions, &create)
+        };
+        let err = result
+            .expect_err("encryption properties were committed without the table feature")
+            .to_string();
+        assert!(err.contains("parquetEncryption-dev"), "{err}");
     }
 
     /// Changing the keys of an encrypted table would leave its existing files encrypted
@@ -1409,7 +1402,8 @@ mod tests {
                 .add_config_key(key.as_ref().to_string(), value.to_string())
                 .unwrap();
             let err = check_encryption_change(
-                Some(snapshot.metadata().configuration()),
+                snapshot.metadata().configuration(),
+                false,
                 &changed,
                 &set_properties(),
             )
@@ -1421,7 +1415,8 @@ mod tests {
 
         // The same configuration, and a different KMS endpoint, are fine.
         check_encryption_change(
-            Some(snapshot.metadata().configuration()),
+            snapshot.metadata().configuration(),
+            false,
             &metadata,
             &set_properties(),
         )
@@ -1435,7 +1430,8 @@ mod tests {
             )
             .unwrap();
         check_encryption_change(
-            Some(snapshot.metadata().configuration()),
+            snapshot.metadata().configuration(),
+            false,
             &reconfigured,
             &set_properties(),
         )
@@ -1466,7 +1462,8 @@ mod tests {
             .with_schema(without(&["modified"]).into())
             .unwrap();
         let err = check_encryption_change(
-            Some(snapshot.metadata().configuration()),
+            snapshot.metadata().configuration(),
+            false,
             &dropped_modified,
             &set_properties(),
         )
@@ -1481,7 +1478,8 @@ mod tests {
             )
             .unwrap();
         check_encryption_change(
-            Some(snapshot.metadata().configuration()),
+            snapshot.metadata().configuration(),
+            false,
             &pruned,
             &set_properties(),
         )
@@ -1495,7 +1493,8 @@ mod tests {
             .remove_config_key(ENCRYPTION_COLUMN_KEYS_PROP)
             .unwrap();
         let err = check_encryption_change(
-            Some(snapshot.metadata().configuration()),
+            snapshot.metadata().configuration(),
+            false,
             &uniform,
             &set_properties(),
         )
@@ -1536,7 +1535,8 @@ mod tests {
 
         for changed in [&plaintext, &rekeyed] {
             let err = check_encryption_change(
-                Some(snapshot.metadata().configuration()),
+                snapshot.metadata().configuration(),
+                false,
                 changed,
                 &restore,
             )
@@ -1547,50 +1547,43 @@ mod tests {
         }
         // The same configuration restores fine.
         check_encryption_change(
-            Some(snapshot.metadata().configuration()),
+            snapshot.metadata().configuration(),
+            false,
             snapshot.metadata(),
             &restore,
         )
         .unwrap();
     }
 
-    /// Create-or-replace removes every data file without reading one, so a build that can
-    /// neither read nor write encrypted tables can still replace one, with new keys or
-    /// with none. Needs `datafusion`: an encrypted table is on writer version 7, which
-    /// lists `invariants`, and a build without it cannot commit to such a table.
-    #[cfg(feature = "datafusion")]
+    /// Create-or-replace is a commit to the existing table like any other: a build that
+    /// cannot write encrypted tables cannot replace one.
     #[tokio::test]
-    async fn create_or_replace_can_replace_an_encrypted_table() {
+    async fn create_or_replace_needs_support_for_the_replaced_table() {
         use crate::operations::create::CreateBuilder;
         use crate::protocol::SaveMode;
-        use crate::table::config::ENCRYPTION_FOOTER_KEY_PROP;
 
         let table = encrypted_table().await;
-        let replace = || {
-            CreateBuilder::new()
-                .with_log_store(table.log_store())
-                .with_columns(TestSchemas::simple().fields().cloned())
-                .with_save_mode(SaveMode::Overwrite)
-        };
-
-        let rekeyed = replace()
-            .with_configuration_property(TableProperty::EncryptionKmsId, Some("test-kms"))
-            .with_configuration_property(TableProperty::EncryptionFooterKey, Some("fk2"))
+        // Moot once this build writes encrypted tables.
+        if INSTANCE
+            .can_write_to(table.snapshot().unwrap().snapshot())
+            .is_ok()
+        {
+            return;
+        }
+        let err = CreateBuilder::new()
+            .with_log_store(table.log_store())
+            .with_columns(TestSchemas::simple().fields().cloned())
+            .with_save_mode(SaveMode::Overwrite)
             .await
-            .unwrap();
-        let configuration = rekeyed.snapshot().unwrap().metadata().configuration();
-        assert_eq!(
-            configuration
-                .get(ENCRYPTION_FOOTER_KEY_PROP)
-                .map(String::as_str),
-            Some("fk2")
-        );
-
-        let plaintext = replace().await.unwrap();
-        let configuration = plaintext.snapshot().unwrap().metadata().configuration();
+            .unwrap_err();
         assert!(
-            !EncryptionConfig::is_configured(configuration),
-            "{configuration:?}"
+            matches!(
+                err,
+                crate::DeltaTableError::Transaction {
+                    source: TransactionError::UnsupportedTableFeatures(_)
+                }
+            ),
+            "{err:?}"
         );
     }
 
@@ -1617,7 +1610,8 @@ mod tests {
             )
             .unwrap();
         check_encryption_change(
-            Some(snapshot.metadata().configuration()),
+            snapshot.metadata().configuration(),
+            false,
             &reordered,
             &set_properties(),
         )

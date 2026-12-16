@@ -56,7 +56,8 @@ Encryption is set when a table is created and is frozen after that. Every commit
 | Change                                                           | Allowed?                                    |
 |------------------------------------------------------------------|---------------------------------------------|
 | Set encryption when creating a table                             | Yes                                         |
-| Set or change encryption with create-or-replace                  | Yes, every data file is replaced            |
+| Set encryption on a plaintext table with create-or-replace       | Yes, every data file is replaced            |
+| Replace a table that is already encrypted                        | Only with encryption support, see below     |
 | Change `delta.encryption.kms_configuration`                      | Yes                                         |
 | Drop an encrypted column, which drops it from `column_keys`      | Yes, unless it is the last one              |
 | Turn encryption on or off for an existing table                  | No                                          |
@@ -72,10 +73,13 @@ a new configuration in one commit. Without it, a later rewrite (optimize, update
 would re-emit old rows under the new configuration, and old plaintext files and statistics
 would stay behind. Mixed files are valid Parquet and the RFC allows the changes, so this is
 delta-rs behaviour that can be relaxed once that operation exists. To change a table's
-encryption today, copy its data into a new table, or recreate it with create-or-replace.
+encryption today, copy its data into a new table.
 
-A replace removes every data file in one commit, but the removed files stay in storage until
-`vacuum` runs, and the old log entries with their statistics until log cleanup.
+Create-or-replace can set encryption on a plaintext table. Replacing a table that is already
+encrypted, to change its keys or to remove encryption, is a commit to that table like any
+other, so it needs a build of delta-rs with encryption support. A replace removes every data
+file in one commit, but the removed files stay in storage until `vacuum` runs, and the old log
+entries with their statistics until log cleanup.
 
 Adding columns to a table with `column_keys` leaves the new columns unencrypted, as the RFC
 specifies. Under uniform encryption new columns are encrypted with the footer key. Dropping an
@@ -103,6 +107,8 @@ A table with the feature is encrypted whether or not its properties are valid, s
 misconfigured table is refused rather than read as ciphertext or written as plaintext. A stray
 key without a footer key, which another engine may leave on a plaintext table, therefore locks
 it out of delta-rs; the configuration is then invalid, so no commit can remove the key, and
-the way out is create-or-replace. A commit may only introduce the `delta.encryption.*` keys listed above,
-which catches typos; a key a later RFC revision adds is tolerated once it is in the table, so
-that the feature flag, not the property names, decides whether delta-rs can open a table.
+the way out is create-or-replace. If the table's protocol also lists the feature, the replace
+needs a build of delta-rs with encryption support, like any commit to an encrypted table. A
+commit may only introduce the `delta.encryption.*` keys listed above, which catches typos; a
+key a later RFC revision adds is tolerated once it is in the table, so that the feature flag,
+not the property names, decides whether delta-rs can open a table.
