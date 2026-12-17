@@ -837,6 +837,13 @@ impl InternedTransforms {
         let Ok(key) = serde_json::to_string(transform.as_ref()) else {
             return transform;
         };
+        // serde_json writes `inf`, `-inf` and `NaN` as `null`, so a key holding a
+        // non-finite float literal no longer identifies its value: `Double(inf)` and
+        // `Double(NaN)` would both become `{"Double":null}`. Such a transform keeps its own
+        // tree; this only costs a missed share, never a wrong one.
+        if key_has_non_finite_float(&key) {
+            return transform;
+        }
         let candidates = self.by_hash.entry(transform_key_hash(&key)).or_default();
         for candidate in candidates.iter() {
             if serde_json::to_string(candidate.as_ref()).is_ok_and(|seen| seen == key) {
@@ -846,6 +853,14 @@ impl InternedTransforms {
         candidates.push(Arc::clone(&transform));
         transform
     }
+}
+
+/// Whether a transform's serialized form lost a non-finite float literal.
+///
+/// A finite `Float`/`Double` scalar always serializes as a number, so a `null` in their
+/// place can only come from `inf`, `-inf` or `NaN`.
+fn key_has_non_finite_float(key: &str) -> bool {
+    key.contains(r#""Double":null"#) || key.contains(r#""Float":null"#)
 }
 
 fn transform_key_hash(key: &str) -> u64 {
@@ -1755,6 +1770,64 @@ mod tests {
             serde_json::to_string(positive.as_ref()).expect("serializable transform"),
             serde_json::to_string(negative.as_ref()).expect("serializable transform"),
         );
+    }
+
+    #[test]
+    fn test_intern_scan_transforms_keeps_non_finite_float_transforms_apart() {
+        use delta_kernel::expressions::Scalar;
+
+        let literals = [
+            Scalar::Double(f64::INFINITY),
+            Scalar::Double(f64::NEG_INFINITY),
+            Scalar::Double(f64::NAN),
+            Scalar::Float(f32::INFINITY),
+            Scalar::Float(f32::NAN),
+        ];
+        // serde_json encodes every one of these as `null`, so their serialized forms collide.
+        assert!(
+            literals
+                .iter()
+                .map(|value| serde_json::to_string(&Expression::literal(value.clone())).unwrap())
+                .all(|key| key_has_non_finite_float(&key))
+        );
+
+        let mut files: Vec<ScanFileContext> = literals
+            .iter()
+            .chain(literals.iter())
+            .enumerate()
+            .map(|(index, value)| {
+                let mut f = scan_file_context(&format!("s3://bucket/part={index}/f.parquet"));
+                f.transform = Some(Arc::new(Expression::literal(value.clone())));
+                f
+            })
+            .collect();
+
+        let transforms = intern_scan_transforms(&mut files);
+        assert_eq!(transforms.len(), 2 * literals.len());
+        for (index, value) in literals.iter().chain(literals.iter()).enumerate() {
+            let transform = transforms.get(&index.to_string()).expect("file transform");
+            let Expression::Literal(materialized) = transform.as_ref() else {
+                panic!("expected a literal transform, got {transform:?}");
+            };
+            // Compare bit patterns: `NaN != NaN`, and `inf`/`-inf` must not swap.
+            match (materialized, value) {
+                (Scalar::Double(got), Scalar::Double(want)) => {
+                    assert_eq!(got.to_bits(), want.to_bits())
+                }
+                (Scalar::Float(got), Scalar::Float(want)) => {
+                    assert_eq!(got.to_bits(), want.to_bits())
+                }
+                other => panic!("unexpected literal pair {other:?}"),
+            }
+            for (other_index, other) in transforms.iter() {
+                if *other_index != index.to_string() {
+                    assert!(
+                        !Arc::ptr_eq(transform, other),
+                        "non-finite float transforms must not be shared"
+                    );
+                }
+            }
+        }
     }
 
     #[test]
