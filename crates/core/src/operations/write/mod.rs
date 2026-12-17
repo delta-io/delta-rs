@@ -4247,6 +4247,93 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "float16-in-dev")]
+    #[rstest::rstest]
+    #[case::merge_schema(SaveMode::Append, SchemaMode::Merge, 4)]
+    #[case::overwrite_schema(SaveMode::Overwrite, SchemaMode::Overwrite, 2)]
+    #[tokio::test]
+    #[serial_test::parallel(float16_flag)]
+    async fn test_write_float16_schema_evolution(
+        #[case] save_mode: SaveMode,
+        #[case] schema_mode: SchemaMode,
+        #[case] expected_rows: usize,
+    ) {
+        use arrow_array::Float16Array;
+        use delta_kernel::table_features::TableFeature;
+
+        let initial_schema = Arc::new(ArrowSchema::new(vec![Field::new(
+            "id",
+            DataType::Int32,
+            false,
+        )]));
+        let initial =
+            RecordBatch::try_new(initial_schema, vec![Arc::new(Int32Array::from(vec![1, 2]))])
+                .unwrap();
+        let table = DeltaTable::new_in_memory()
+            .write(vec![initial])
+            .await
+            .unwrap();
+        assert!(
+            !table
+                .snapshot()
+                .unwrap()
+                .protocol()
+                .writer_features()
+                .unwrap_or_default()
+                .contains(&TableFeature::Float16Dev)
+        );
+
+        let evolved_schema = Arc::new(ArrowSchema::new(vec![
+            Field::new("id", DataType::Int32, false),
+            Field::new("x", DataType::Float16, true),
+        ]));
+        let evolved = RecordBatch::try_new(
+            evolved_schema,
+            vec![
+                Arc::new(Int32Array::from(vec![3, 4])),
+                Arc::new(Float16Array::from(vec![
+                    Some(f16::from_f32(1.5)),
+                    Some(f16::from_f32(-2.25)),
+                ])),
+            ],
+        )
+        .unwrap();
+
+        let table = table
+            .write(vec![evolved])
+            .with_save_mode(save_mode)
+            .with_schema_mode(schema_mode)
+            .await
+            .unwrap();
+
+        let protocol = table.snapshot().unwrap().protocol();
+        assert!(
+            protocol
+                .reader_features()
+                .unwrap_or_default()
+                .contains(&TableFeature::Float16Dev)
+        );
+        assert!(
+            protocol
+                .writer_features()
+                .unwrap_or_default()
+                .contains(&TableFeature::Float16Dev)
+        );
+        let batches = get_data(&table).await;
+        assert_eq!(
+            batches.iter().map(|b| b.num_rows()).sum::<usize>(),
+            expected_rows
+        );
+        assert_eq!(
+            batches[0]
+                .schema()
+                .field_with_name("x")
+                .unwrap()
+                .data_type(),
+            &DataType::Float16
+        );
+    }
+
     #[tokio::test]
     async fn test_write_large_utf8_normalizes_to_utf8() {
         use arrow_array::LargeStringArray;

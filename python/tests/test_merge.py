@@ -3781,14 +3781,17 @@ def test_merge_schema_evolution_with_nanosecond_timestamps(
     tmp_path: pathlib.Path,
     enable_nanos: bool,
 ):
-    """A schema-evolving merge that adds a new nanosecond timestamp
-    column must truncate it to microseconds when the experimental nanosecond
-    timestamp feature is disabled (the default).
+    """A schema-evolving merge that adds a new nanosecond timestamp column
+    truncates it to microseconds by default, or preserves nanoseconds and
+    upgrades table features when nanosecond timestamps are enabled.
     """
     import pyarrow as pa
 
     from deltalake import _disable_nanosecond_timestamps, enable_nanosecond_timestamps
     from deltalake._internal import _NANOSECOND_TIMESTAMPS
+
+    if enable_nanos and not _NANOSECOND_TIMESTAMPS:
+        pytest.skip("Rust library not built with nanosecond-timestamps enabled")
 
     write_deltalake(
         tmp_path,
@@ -3797,7 +3800,6 @@ def test_merge_schema_evolution_with_nanosecond_timestamps(
     )
 
     dt = DeltaTable(tmp_path)
-
     source_table = pa.table(
         {
             "id": pa.array(["3"], pa.string()),
@@ -3805,7 +3807,9 @@ def test_merge_schema_evolution_with_nanosecond_timestamps(
         }
     )
 
-    def do_merge():
+    if enable_nanos:
+        enable_nanosecond_timestamps()
+    try:
         dt.merge(
             source=source_table,
             predicate="t.id = s.id",
@@ -3814,29 +3818,19 @@ def test_merge_schema_evolution_with_nanosecond_timestamps(
             merge_schema=True,
         ).when_not_matched_insert_all().execute()
 
-    if enable_nanos:
-        if not _NANOSECOND_TIMESTAMPS:
-            pytest.skip("Rust library not built with nanosecond-timestamps enabled")
-        # This currently errors because a merge doesn't automatically add
-        # the nanosecond timestamps feature to the table.
-        enable_nanosecond_timestamps()
-        try:
-            with pytest.raises(
-                DeltaError,
-                match="does not have the required 'timestampNanos' and 'timestampNtz' features",
-            ):
-                do_merge()
-        finally:
-            _disable_nanosecond_timestamps()
-
-    else:
-        do_merge()
-
         dt = DeltaTable(tmp_path)
+        expected_features = (
+            {"timestampNanos", "timestampNtz"} if enable_nanos else set()
+        )
+        protocol = dt.protocol()
+        assert set(protocol.reader_features or []) == expected_features
+        assert set(protocol.writer_features or []) == expected_features
 
-        # The committed table schema must record microsecond precision.
+        expected_unit = "ns" if enable_nanos else "us"
+        expected_value = 123_456_789 if enable_nanos else 123_456
+
         assert dt.schema().to_arrow().field("ts").type == DataType.timestamp(
-            "us", tz="UTC"
+            expected_unit, tz="UTC"
         )
 
         result = (
@@ -3845,9 +3839,13 @@ def test_merge_schema_evolution_with_nanosecond_timestamps(
             .execute("select * from tbl order by id asc")
             .read_all()
         )
-
-        expected_array = pa.array([None, None, 123_456], pa.timestamp("us", tz="UTC"))
+        expected_array = pa.array(
+            [None, None, expected_value], pa.timestamp(expected_unit, tz="UTC")
+        )
         assert pa.chunked_array(result.column("ts")).combine_chunks() == expected_array
+    finally:
+        if enable_nanos:
+            _disable_nanosecond_timestamps()
 
 
 @pytest.mark.parametrize("streaming", (True, False))
