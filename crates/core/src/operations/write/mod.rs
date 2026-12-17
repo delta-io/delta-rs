@@ -4071,6 +4071,7 @@ mod tests {
 
     #[cfg(feature = "float16-in-dev")]
     #[tokio::test]
+    #[serial_test::parallel(float16_flag)]
     async fn test_write_float16() {
         use arrow_array::Float16Array;
         use delta_kernel::table_features::TableFeature;
@@ -4121,6 +4122,7 @@ mod tests {
 
     #[cfg(feature = "float16-in-dev")]
     #[tokio::test]
+    #[serial_test::parallel(float16_flag)]
     async fn test_write_float16_array() {
         use arrow::datatypes::Float16Type;
         use arrow_array::ListArray;
@@ -4181,6 +4183,7 @@ mod tests {
     #[case::no_schema_mode(None)]
     #[case::merge_schema(Some(SchemaMode::Merge))]
     #[tokio::test]
+    #[serial_test::parallel(float16_flag)]
     async fn test_append_float16_to_float_column(#[case] schema_mode: Option<SchemaMode>) {
         use arrow_array::{Float16Array, Float32Array};
         use delta_kernel::table_features::TableFeature;

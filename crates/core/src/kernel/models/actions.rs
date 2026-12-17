@@ -1590,7 +1590,7 @@ mod tests {
     }
 
     #[cfg(feature = "float16-in-dev")]
-    #[serial_test::serial]
+    #[serial_test::serial(float16_flag)]
     #[test]
     fn test_apply_column_metadata_float16_runtime_toggle() {
         struct ResetGuard;
