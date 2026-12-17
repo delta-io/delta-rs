@@ -348,6 +348,25 @@ mod tests {
             .expect("Failed to run filesystem check");
 
         assert_eq!(metrics.files_removed, vec![source_add.path]);
+        let version = table.snapshot()?.version();
+        let commit = log_store
+            .read_commit_entry(version)
+            .await?
+            .expect("expected the FSCK commit");
+        let remove = crate::logstore::get_actions(version, &commit)?
+            .into_iter()
+            .find_map(|action| match action {
+                Action::Remove(remove) => Some(remove),
+                _ => None,
+            })
+            .expect("expected a remove action");
+        assert_eq!(remove.tags, source_add.tags);
+        assert_eq!(remove.base_row_id, source_add.base_row_id);
+        assert_eq!(
+            remove.default_row_commit_version,
+            source_add.default_row_commit_version
+        );
+
         let active_files: Vec<_> = table
             .snapshot()?
             .snapshot()
