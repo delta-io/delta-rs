@@ -28,7 +28,7 @@ use url::{ParseError, Url};
 use crate::DeltaTable;
 use crate::errors::{DeltaResult, DeltaTableError};
 use crate::kernel::transaction::{CommitBuilder, CommitProperties};
-use crate::kernel::{Action, Add, Remove};
+use crate::kernel::{Action, LogicalFileView, Remove};
 use crate::kernel::{ActiveAddOptions, AddStatsPolicy, EagerSnapshot, Snapshot, resolve_snapshot};
 use crate::logstore::LogStoreRef;
 use crate::logstore::with_operation;
@@ -63,7 +63,7 @@ pub struct FileSystemCheckMetrics {
 
 struct FileSystemCheckPlan {
     /// Files that no longer exists in undlying ObjectStore but have active add actions
-    pub files_to_remove: Vec<Add>,
+    pub files_to_remove: HashMap<String, LogicalFileView>,
 }
 
 // Custom serialization function that serializes metric details as a string
@@ -119,26 +119,23 @@ impl FileSystemCheckBuilder {
     }
 
     async fn create_fsck_plan(&self, snapshot: &Snapshot) -> DeltaResult<FileSystemCheckPlan> {
-        let mut files_relative: HashMap<String, Add> = HashMap::new();
+        let mut files_relative = HashMap::new();
         let log_store = self.log_store.clone();
-        let mut file_stream = snapshot
-            .active_adds(
-                log_store.as_ref(),
-                ActiveAddOptions {
-                    predicate: None,
-                    stats: AddStatsPolicy::None,
-                },
-            )
-            .map_ok(|f| f.to_add());
-        while let Some(active) = file_stream.next().await {
-            let active = active?;
-            if is_absolute_path(&active.path)? {
+        let mut file_stream = snapshot.active_adds(
+            log_store.as_ref(),
+            ActiveAddOptions {
+                predicate: None,
+                stats: AddStatsPolicy::None,
+            },
+        );
+        while let Some(active) = file_stream.try_next().await? {
+            let path = active.path();
+            if is_absolute_path(&path)? {
                 return Err(DeltaTableError::Generic(
                     "Filesystem check does not support absolute paths".to_string(),
                 ));
-            } else {
-                files_relative.insert(active.path.clone(), active);
             }
+            files_relative.insert(path.into_owned(), active);
         }
 
         let object_store = log_store.object_store();
@@ -161,12 +158,9 @@ impl FileSystemCheckBuilder {
             "filesystem check listing completed"
         );
 
-        let files_to_remove: Vec<Add> = files_relative
-            .into_values()
-            .map(|file| file.to_owned())
-            .collect();
-
-        Ok(FileSystemCheckPlan { files_to_remove })
+        Ok(FileSystemCheckPlan {
+            files_to_remove: files_relative,
+        })
     }
 }
 
@@ -180,10 +174,11 @@ impl FileSystemCheckPlan {
         let mut actions = Vec::with_capacity(self.files_to_remove.len());
         let mut removed_file_paths = Vec::with_capacity(self.files_to_remove.len());
 
-        for file in self.files_to_remove {
+        for (path, file) in self.files_to_remove {
+            let file = file.to_add();
             let deletion_time = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
             let deletion_time = deletion_time.as_millis() as i64;
-            removed_file_paths.push(file.path.clone());
+            removed_file_paths.push(path);
             actions.push(Action::Remove(Remove {
                 path: file.path,
                 deletion_timestamp: Some(deletion_time),
@@ -238,7 +233,7 @@ impl std::future::IntoFuture for FileSystemCheckBuilder {
                 return Ok((
                     DeltaTable::new_with_state(this.log_store, DeltaTableState::new(snapshot)),
                     FileSystemCheckMetrics {
-                        files_removed: plan.files_to_remove.into_iter().map(|f| f.path).collect(),
+                        files_removed: plan.files_to_remove.into_keys().collect(),
                         dry_run: true,
                     },
                 ));
@@ -277,7 +272,7 @@ mod tests {
     use super::*;
     use crate::TableProperty;
     use crate::kernel::{
-        DataType, DeletionVectorDescriptor, PrimitiveType, Snapshot, StorageType, StructField,
+        Add, DataType, DeletionVectorDescriptor, PrimitiveType, Snapshot, StorageType, StructField,
     };
 
     async fn metadata_rich_missing_file_table() -> DeltaResult<(DeltaTable, Add)> {
