@@ -5057,6 +5057,109 @@ mod tests {
         assert_batches_sorted_eq!(&expected, &actual);
     }
 
+    #[cfg(feature = "float16-in-dev")]
+    #[tokio::test]
+    #[serial_test::parallel(float16_flag)]
+    async fn test_merge_schema_evolution_float16() {
+        use arrow::array::Float16Array;
+        use delta_kernel::table_features::TableFeature;
+        use half::f16;
+
+        let (table, _) = setup().await;
+        assert!(
+            !table
+                .snapshot()
+                .unwrap()
+                .protocol()
+                .writer_features()
+                .unwrap_or_default()
+                .contains(&TableFeature::Float16Dev)
+        );
+
+        let schema = Arc::new(ArrowSchema::new(vec![
+            Field::new("id", ArrowDataType::Utf8, true),
+            Field::new("value", ArrowDataType::Int32, true),
+            Field::new("modified", ArrowDataType::Utf8, true),
+            Field::new("score", ArrowDataType::Float16, true),
+        ]));
+        let ctx = SessionContext::new();
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(arrow::array::StringArray::from(vec!["B", "X"])),
+                Arc::new(arrow::array::Int32Array::from(vec![50, 30])),
+                Arc::new(arrow::array::StringArray::from(vec![
+                    "2021-02-02",
+                    "2023-07-04",
+                ])),
+                Arc::new(Float16Array::from(vec![
+                    Some(f16::from_f32(1.5)),
+                    Some(f16::from_f32(-2.25)),
+                ])),
+            ],
+        )
+        .unwrap();
+        let source = ctx.read_batch(batch).unwrap();
+
+        let (table, _) = table
+            .merge(source, col("target.id").eq(col("source.id")))
+            .with_source_alias("source")
+            .with_target_alias("target")
+            .with_merge_schema(true)
+            .when_matched_update(|update| {
+                update
+                    .update("value", col("source.value"))
+                    .update("score", col("source.score"))
+            })
+            .unwrap()
+            .when_not_matched_insert(|insert| {
+                insert
+                    .set("id", col("source.id"))
+                    .set("value", col("source.value"))
+                    .set("modified", col("source.modified"))
+                    .set("score", col("source.score"))
+            })
+            .unwrap()
+            .await
+            .unwrap();
+
+        let protocol = table.snapshot().unwrap().protocol();
+        assert!(
+            protocol
+                .reader_features()
+                .unwrap_or_default()
+                .contains(&TableFeature::Float16Dev)
+        );
+        assert!(
+            protocol
+                .writer_features()
+                .unwrap_or_default()
+                .contains(&TableFeature::Float16Dev)
+        );
+
+        let actual = get_data(&table).await;
+        assert_eq!(
+            actual[0]
+                .schema()
+                .field_with_name("score")
+                .unwrap()
+                .data_type(),
+            &ArrowDataType::Float16
+        );
+        let expected = vec![
+            "+----+-------+------------+-------+",
+            "| id | value | modified   | score |",
+            "+----+-------+------------+-------+",
+            "| A  | 1     | 2021-02-01 |       |",
+            "| B  | 50    | 2021-02-01 | 1.5   |",
+            "| C  | 10    | 2021-02-02 |       |",
+            "| D  | 100   | 2021-02-02 |       |",
+            "| X  | 30    | 2023-07-04 | -2.25 |",
+            "+----+-------+------------+-------+",
+        ];
+        assert_batches_sorted_eq!(&expected, &actual);
+    }
+
     #[tokio::test]
     async fn test_merge_schema_evolution_simple_insert() {
         let (table, _) = setup().await;
