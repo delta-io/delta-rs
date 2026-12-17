@@ -504,8 +504,8 @@ mod tests {
     fn test_float16_coercion() {
         let schema = setup_test_schema();
 
-        // Float64 literal with Float16 column should coerce
-        let expr = col("float16_col").eq(lit(3.15_f64));
+        // Float64 literal with Float16 column should coerce when the value fits exactly
+        let expr = col("float16_col").eq(lit(3.25_f64));
         let result = coerce_predicate_literals(expr, &schema).unwrap();
 
         match result {
