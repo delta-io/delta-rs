@@ -11,6 +11,7 @@ from deltalake import (
     TableFeatures,
     write_deltalake,
 )
+from deltalake._internal import _FLOAT16_IN_DEV
 from deltalake.exceptions import DeltaError
 from deltalake.schema import Field as DeltaField
 from deltalake.schema import PrimitiveType, StructType
@@ -435,17 +436,22 @@ def test_add_timestamp_nanos_ntz_column(tmp_path: pathlib.Path, sample_table: Ta
 def test_add_float16_column_rejected_when_disabled(
     tmp_path: pathlib.Path, sample_table: Table
 ):
+    if not _FLOAT16_IN_DEV:
+        with pytest.raises(ValueError, match="invalid type string: float16"):
+            PrimitiveType("float16")
+        assert not hasattr(TableFeatures, "Float16Dev")
+        return
+
     write_deltalake(tmp_path, sample_table, mode="append")
     dt = DeltaTable(tmp_path)
 
     with pytest.raises(DeltaError):
         dt.alter.add_columns(DeltaField("f16_col", PrimitiveType("float16")))
 
-    if hasattr(TableFeatures, "Float16Dev"):
-        with pytest.raises(DeltaError):
-            dt.alter.add_feature(
-                TableFeatures.Float16Dev, allow_protocol_versions_increase=True
-            )
+    with pytest.raises(DeltaError):
+        dt.alter.add_feature(
+            TableFeatures.Float16Dev, allow_protocol_versions_increase=True
+        )
 
 
 @pytest.mark.usefixtures("float16_enabled")
