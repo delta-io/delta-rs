@@ -1002,8 +1002,8 @@ mod tests {
     }
 
     #[cfg(feature = "float16-in-dev")]
-    #[serial_test::serial]
     #[tokio::test]
+    #[serial_test::serial(float16_flag)]
     async fn test_float16_runtime_toggle_protocol_checker() {
         struct ResetGuard;
         impl Drop for ResetGuard {
