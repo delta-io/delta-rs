@@ -345,10 +345,8 @@ impl LogicalFileView {
     }
 
     /// Converts this file view into an Add action for log operations.
-    #[deprecated(
-        since = "0.31.0",
-        note = "Use Arrow arrays directly instead of converting to Add actions."
-    )]
+    ///
+    /// Allocates an owned copy of every file field on each call.
     pub fn add_action(&self) -> Add {
         self.to_add()
     }
@@ -1039,7 +1037,6 @@ mod tests {
     }
 
     #[test]
-    #[allow(deprecated)]
     fn logical_file_view_add_action_preserves_full_stats_when_stats_parsed_is_partial() {
         let full_stats_json = r#"{"maxValues":{"value":9},"numRecords":11,"nullCount":{"value":0},"minValues":{"value":1}}"#;
         let view = logical_file_view_with_partial_stats(full_stats_json);
