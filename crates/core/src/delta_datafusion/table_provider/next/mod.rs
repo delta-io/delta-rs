@@ -1345,8 +1345,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_insert_into_rejects_overwrite_with_file_selection() -> TestResult {
-        let dir = tempfile::tempdir()?;
+    async fn test_insert_into_rejects_overwrite_with_file_selection() {
+        let dir = tempfile::tempdir().unwrap();
         let location = Url::from_directory_path(dir.path()).unwrap();
         let table = CreateBuilder::new()
             .with_location(location.as_str())
@@ -1355,37 +1355,54 @@ mod tests {
                 DataType::Primitive(PrimitiveType::Long),
                 true,
             )])
-            .await?
-            .write([id_batch(vec![1])?])
-            .await?;
-        let selected_file = table.get_file_uris()?.next().unwrap();
-        let table = table.write([id_batch(vec![2])?]).await?;
+            .await
+            .unwrap()
+            .write([id_batch(vec![1]).unwrap()])
+            .await
+            .unwrap();
+        let selected_file = table
+            .get_files_by_partitions(&[])
+            .await
+            .unwrap()
+            .pop()
+            .unwrap()
+            .to_string();
+        let table = table.write([id_batch(vec![2]).unwrap()]).await.unwrap();
         assert_eq!(table.version(), Some(2));
-        let files: BTreeSet<_> = table.get_file_uris()?.collect();
+        let files: BTreeSet<_> = table.get_file_uris().unwrap().collect();
         assert_eq!(files.len(), 2);
 
         let session = create_session().into_inner();
-        session.register_table("full_table", table.table_provider().await?)?;
-        session.register_table(
-            "selected",
-            table
-                .table_provider()
-                .with_file_paths([selected_file])
-                .await?,
-        )?;
-        let full_query = "SELECT id FROM full_table";
+        let read_all = async |table: &crate::DeltaTable| {
+            let provider = table.table_provider().await.unwrap();
+            session
+                .read_table(provider)
+                .unwrap()
+                .collect()
+                .await
+                .unwrap()
+        };
+        session
+            .register_table(
+                "selected",
+                table
+                    .table_provider()
+                    .with_file_paths([selected_file])
+                    .await
+                    .unwrap(),
+            )
+            .unwrap();
         let original_rows = ["+----+", "| id |", "+----+", "| 1  |", "| 2  |", "+----+"];
-        assert_batches_sorted_eq!(
-            &original_rows,
-            &session.sql(full_query).await?.collect().await?
-        );
+        assert_batches_sorted_eq!(&original_rows, &read_all(&table).await);
         assert_batches_sorted_eq!(
             &["+----+", "| id |", "+----+", "| 1  |", "+----+"],
             &session
                 .sql("SELECT id FROM selected")
-                .await?
+                .await
+                .unwrap()
                 .collect()
-                .await?
+                .await
+                .unwrap()
         );
 
         let store = table.log_store().object_store();
@@ -1393,10 +1410,12 @@ mod tests {
             .list(None)
             .map_ok(|meta| meta.location)
             .try_collect::<BTreeSet<_>>()
-            .await?;
+            .await
+            .unwrap();
         let error = session
             .sql("INSERT OVERWRITE selected VALUES (9)")
-            .await?
+            .await
+            .unwrap()
             .create_physical_plan()
             .await
             .expect_err("file-restricted target accepted INSERT OVERWRITE");
@@ -1409,40 +1428,38 @@ mod tests {
             "unexpected error: {error}"
         );
 
-        let reopened = crate::open_table(location.clone()).await?;
+        let reopened = crate::open_table(location.clone()).await.unwrap();
         assert_eq!(reopened.version(), table.version());
-        assert_eq!(reopened.get_file_uris()?.collect::<BTreeSet<_>>(), files);
+        assert_eq!(
+            reopened.get_file_uris().unwrap().collect::<BTreeSet<_>>(),
+            files
+        );
         assert_eq!(
             store
                 .list(None)
                 .map_ok(|meta| meta.location)
                 .try_collect::<BTreeSet<_>>()
-                .await?,
+                .await
+                .unwrap(),
             objects
         );
-        session.deregister_table("full_table")?;
-        session.register_table("full_table", reopened.table_provider().await?)?;
-        assert_batches_sorted_eq!(
-            &original_rows,
-            &session.sql(full_query).await?.collect().await?
-        );
+        assert_batches_sorted_eq!(&original_rows, &read_all(&reopened).await);
 
         session
             .sql("INSERT INTO selected VALUES (3)")
-            .await?
+            .await
+            .unwrap()
             .collect()
-            .await?;
-        let reopened = crate::open_table(location).await?;
+            .await
+            .unwrap();
+        let reopened = crate::open_table(location).await.unwrap();
         assert_eq!(reopened.version(), Some(3));
-        session.deregister_table("full_table")?;
-        session.register_table("full_table", reopened.table_provider().await?)?;
         assert_batches_sorted_eq!(
             &[
                 "+----+", "| id |", "+----+", "| 1  |", "| 2  |", "| 3  |", "+----+"
             ],
-            &session.sql(full_query).await?.collect().await?
+            &read_all(&reopened).await
         );
-        Ok(())
     }
 
     #[tokio::test]
