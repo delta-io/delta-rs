@@ -710,6 +710,10 @@ async fn get_data_scan_plan(
     let table_config = scan_plan.table_configuration();
     let predicate = if table_config.is_feature_enabled(&TableFeature::RowTracking) {
         None
+    } else if has_deletion_vectors && scan_plan.contract.retained_row_index_field().is_some() {
+        // Retained ordinals number the live rows of a file in arrival order, so rows a pushed
+        // predicate drops would renumber them. The filter stays above the scan.
+        None
     } else {
         scan_plan.parquet_predicate.as_ref()
     };
