@@ -251,6 +251,7 @@ pub struct TableProviderBuilder {
     /// Predicates used only for file skipping in kernel log replay
     file_skipping_predicates: Option<Vec<Expr>>,
     file_selection: Option<next::FileSelection>,
+    adds: Option<Vec<Add>>,
     runtime_file_filter: Option<next::RuntimeFileFilter>,
 }
 
@@ -265,6 +266,7 @@ impl fmt::Debug for TableProviderBuilder {
             .field("table_version", &self.table_version)
             .field("file_skipping_predicates", &self.file_skipping_predicates)
             .field("file_selection", &self.file_selection)
+            .field("adds", &self.adds.as_ref().map(Vec::len))
             .field("runtime_file_filter", &self.runtime_file_filter)
             .finish()
     }
@@ -287,6 +289,7 @@ impl TableProviderBuilder {
             table_version: None,
             file_skipping_predicates: None,
             file_selection: None,
+            adds: None,
             runtime_file_filter: None,
         }
     }
@@ -365,8 +368,10 @@ impl TableProviderBuilder {
     }
 
     /// Restrict reads to Add action paths. File metadata comes from the selected snapshot.
-    pub fn with_adds(self, adds: impl IntoIterator<Item = Add>) -> Self {
-        self.with_file_selection(next::FileSelection::from_adds(adds))
+    pub fn with_adds(mut self, adds: impl IntoIterator<Item = Add>) -> Self {
+        self.file_selection = None;
+        self.adds = Some(adds.into_iter().collect());
+        self
     }
 
     /// Restrict reads to file paths.
@@ -379,6 +384,7 @@ impl TableProviderBuilder {
     /// Path validation runs during scan or deletion vector planning. Malformed paths, paths
     /// outside the table root, and missing selected files are reported there.
     pub fn with_file_selection(mut self, selection: next::FileSelection) -> Self {
+        self.adds = None;
         self.file_selection = Some(selection);
         self
     }
@@ -394,6 +400,7 @@ impl TableProviderBuilder {
             table_version,
             file_skipping_predicates,
             file_selection,
+            adds,
             runtime_file_filter,
         } = self;
 
@@ -457,6 +464,9 @@ impl TableProviderBuilder {
 
         if let Some(selection) = file_selection {
             provider = provider.with_file_selection(selection);
+        }
+        if let Some(adds) = adds {
+            provider = provider.with_adds(adds);
         }
 
         if let Some(filter) = runtime_file_filter {
