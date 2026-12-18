@@ -845,7 +845,7 @@ impl<'a> IntoFuture for PreparedCommit<'a> {
         let this = self;
 
         Box::pin(async move {
-            let commit_or_bytes = this.commit_or_bytes;
+            let mut commit_or_bytes = this.commit_or_bytes;
             let committer = this.committer;
             let log_store = this.log_store;
             let mut data = this.data;
@@ -1016,20 +1016,18 @@ impl<'a> IntoFuture for PreparedCommit<'a> {
                             .await?;
                         let changed = data.update_commit_info(current_retries, prev_ict);
 
-                        let payload = match &commit_or_bytes {
-                            CommitOrBytes::LogBytes(_) => {
-                                CommitOrBytes::LogBytes(data.get_bytes()?)
-                            }
-                            CommitOrBytes::TmpCommit(path) => {
-                                if changed {
+                        if changed {
+                            match &mut commit_or_bytes {
+                                CommitOrBytes::LogBytes(bytes) => *bytes = data.get_bytes()?,
+                                CommitOrBytes::TmpCommit(path) => {
                                     log_store
                                         .object_store()
                                         .put(path, data.get_bytes()?.into())
                                         .await?;
                                 }
-                                commit_or_bytes.clone()
                             }
-                        };
+                        }
+                        let payload = commit_or_bytes.clone();
 
                         let sent_bytes = match &payload {
                             CommitOrBytes::LogBytes(bytes) => Some(bytes.clone()),
