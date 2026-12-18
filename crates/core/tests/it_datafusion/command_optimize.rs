@@ -2954,6 +2954,71 @@ async fn test_optimize_compaction_rewrites_deletion_vector_file_without_row_coun
     Ok(())
 }
 
+/// Z-order tags written by delta-rs for a run on `value` at `target_size`.
+fn zorder_tags_json(target_size: u64) -> serde_json::Value {
+    json!({
+        "ZCUBE_ZORDER_BY": "[\"value\"]",
+        "ZCUBE_ZORDER_CURVE": "zorder",
+        "OPTIMIZE_TARGET_SIZE": target_size.to_string(),
+    })
+}
+
+/// A z-ordered file that later gets a deletion vector keeps its tags (Spark's DELETE copies
+/// them onto the new add, as the fixture's own commit shows). A second z-order must still
+/// rewrite it so the deleted rows are purged from disk.
+#[tokio::test]
+async fn test_zorder_rewrites_tagged_file_with_deletion_vector() -> Result<(), Box<dyn Error>> {
+    let target_size = 1_048_576;
+    let tmp_dir = tempfile::tempdir()?;
+    fs_extra::dir::copy(
+        TestTables::WithDvSmall.as_path(),
+        tmp_dir.path(),
+        &Default::default(),
+    )?;
+    let table_dir = tmp_dir.path().join(TestTables::WithDvSmall.as_name());
+    let commit_path = table_dir.join("_delta_log/00000000000000000001.json");
+    let mut lines = Vec::new();
+    for line in std::fs::read_to_string(&commit_path)?.lines() {
+        let mut action: serde_json::Value = serde_json::from_str(line)?;
+        for kind in ["add", "remove"] {
+            if let Some(file) = action.get_mut(kind).and_then(|file| file.as_object_mut()) {
+                file.insert("tags".to_string(), zorder_tags_json(target_size));
+            }
+        }
+        lines.push(action.to_string());
+    }
+    std::fs::write(&commit_path, lines.join("\n"))?;
+    let table_url = url::Url::from_directory_path(table_dir.canonicalize()?).unwrap();
+    let table = open_table(table_url).await?;
+    let expected_values = sorted_int_values(&table).await?;
+    assert_eq!(expected_values, vec![1, 2, 3, 4, 5, 6, 7, 8]);
+    assert_eq!(active_file_sizes_and_dvs(&table).await?.len(), 1);
+    assert!(active_file_sizes_and_dvs(&table).await?[0].1);
+
+    let (optimized, metrics) = table
+        .optimize()
+        .with_type(OptimizeType::ZOrder(vec!["value".to_string()]))
+        .with_target_size(NonZeroU64::new(target_size).unwrap())
+        .await?;
+
+    assert_eq!(metrics.num_files_removed, 1);
+    assert_eq!(metrics.num_files_added, 1);
+    assert_eq!(sorted_int_values(&optimized).await?, expected_values);
+    assert!(
+        active_file_sizes_and_dvs(&optimized)
+            .await?
+            .iter()
+            .all(|(_, has_dv)| !has_dv)
+    );
+    let files = optimized
+        .get_active_add_actions_by_partitions(&[])
+        .try_collect::<Vec<_>>()
+        .await?;
+    assert_eq!(files.len(), 1);
+    assert_eq!(files[0].num_records(), Some(expected_values.len()));
+    Ok(())
+}
+
 /// Z-order tags must survive a checkpoint so the skip still fires when the snapshot is
 /// rebuilt from checkpoint parquet instead of JSON commits.
 #[tokio::test]

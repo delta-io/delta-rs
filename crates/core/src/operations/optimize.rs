@@ -1472,8 +1472,13 @@ fn zorder_file_tags(
     ]))
 }
 
-/// A file is already z-ordered when its tags name this curve, these columns, and this target size.
+/// A file is already z-ordered when its tags name this curve, these columns, and this target size,
+/// and it has no deletion vector. A DELETE keeps the tags on the re-added file, so a file with a
+/// deletion vector is rewritten to purge the deleted rows.
 fn add_already_zordered(add: &Add, columns: &[String], target_size: u64) -> bool {
+    if add.deletion_vector.is_some() {
+        return false;
+    }
     let Some(tags) = add.tags.as_ref() else {
         return false;
     };
@@ -1700,6 +1705,20 @@ mod zorder_tag_tests {
         let mut untagged = tagged("[\"id\",\"value\"]", "zorder", "1048576");
         untagged.tags = None;
         assert!(!add_already_zordered(&untagged, &columns, 1_048_576));
+    }
+
+    #[test]
+    fn zorder_tagged_file_with_deletion_vector_is_not_skipped() {
+        let columns = vec!["id".to_string(), "value".to_string()];
+        let mut with_dv = tagged("[\"id\",\"value\"]", "zorder", "1048576");
+        with_dv.deletion_vector = Some(crate::kernel::DeletionVectorDescriptor {
+            storage_type: crate::kernel::StorageType::UuidRelativePath,
+            path_or_inline_dv: "vBn[lx{q8@P<9BNH/isA".to_string(),
+            offset: Some(1),
+            size_in_bytes: 36,
+            cardinality: 2,
+        });
+        assert!(!add_already_zordered(&with_dv, &columns, 1_048_576));
     }
 }
 
