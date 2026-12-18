@@ -20,7 +20,7 @@
 //! let (table, metrics) = OptimizeBuilder::new(table.object_store(), table.state).await?;
 //! ````
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::num::NonZeroU64;
 use std::sync::Arc;
@@ -31,7 +31,6 @@ use arrow::datatypes::SchemaRef;
 use datafusion::catalog::Session;
 use datafusion::execution::context::{SessionContext, SessionState};
 use delta_kernel::expressions::Scalar;
-use delta_kernel::table_features::ColumnMappingMode;
 use futures::future::BoxFuture;
 use futures::stream::BoxStream;
 use futures::{Future, StreamExt, TryStreamExt};
@@ -46,13 +45,14 @@ use tracing::*;
 use crate::datafile::DeltaWriterProperties;
 use crate::datafile::properties::OPTIMIZE_PARQUET_PROPERTIES;
 use crate::datafile::writer::{
-    ArrowWriterOptions, PartitionWriter, PartitionWriterConfig, UploadBudget,
+    ArrowWriterOptions, PartitionWriter, PartitionWriterConfig, UploadBudget, random_prefix,
 };
+use crate::delta_datafusion::ColumnMappingState;
 use crate::delta_datafusion::{
     DeltaScanConfig, DeltaScanNext, SessionFallbackPolicy, SessionResolveContext,
     create_session_state_with_spill_config, resolve_session_state, update_datafusion_session,
 };
-use crate::errors::{ColumnMappingOperation, DeltaResult, DeltaTableError};
+use crate::errors::{DeltaResult, DeltaTableError};
 use crate::kernel::transaction::{CommitBuilder, CommitProperties, DEFAULT_RETRIES, PROTOCOL};
 use crate::kernel::{Action, Add, DataType, PartitionsExt, Remove, StructType, Version};
 use crate::kernel::{EagerSnapshot, LogicalFileView, resolve_snapshot};
@@ -300,6 +300,10 @@ pub struct OptimizeBuilder<'a> {
     session: Option<Arc<dyn Session>>,
     session_fallback_policy: SessionFallbackPolicy,
     min_commit_interval: Option<Duration>,
+    /// Compaction rewrites a file when more than this share of its rows is deleted
+    max_deleted_rows_ratio: f64,
+    /// Upper bound on the input bytes Z-ordered together in one bin
+    z_order_max_input_bytes_per_bin: Option<NonZeroU64>,
 }
 
 impl<'a> OptimizeBuilder<'a> {
@@ -319,6 +323,8 @@ impl<'a> OptimizeBuilder<'a> {
             min_commit_interval: None,
             session: None,
             session_fallback_policy: SessionFallbackPolicy::default(),
+            max_deleted_rows_ratio: DEFAULT_MAX_DELETED_ROWS_RATIO,
+            z_order_max_input_bytes_per_bin: None,
         }
     }
 
@@ -389,6 +395,28 @@ impl<'a> OptimizeBuilder<'a> {
         self
     }
 
+    /// Rewrite files during compaction when more than `ratio` of their rows are marked deleted
+    /// by a deletion vector, even if they are already large or have no other file to merge with.
+    /// Defaults to `0.05`, the same as Spark. Must be between `0.0` and `1.0`; `1.0` turns this off.
+    pub fn with_max_deleted_rows_ratio(mut self, ratio: f64) -> Self {
+        self.max_deleted_rows_ratio = ratio;
+        self
+    }
+
+    /// Z-order each partition in bins of at most `limit` input bytes instead of sorting the
+    /// whole partition at once. Files are grouped whole using the sizes in the Delta log, and
+    /// each bin is sorted on its own, so bins can cover overlapping key ranges. Planning fails
+    /// if a single file is larger than `limit`. Compaction ignores this setting.
+    ///
+    /// A rewritten file can be larger than `limit`: each bin's output is written to the target
+    /// file size, and sorted data can compress differently than its inputs. A later run with the
+    /// same limit can then fail on that file. With [`Self::with_min_commit_interval`] this
+    /// includes a retry after a bin failed, so recovering can require raising the limit.
+    pub fn with_z_order_max_input_bytes_per_bin(mut self, limit: NonZeroU64) -> Self {
+        self.z_order_max_input_bytes_per_bin = Some(limit);
+        self
+    }
+
     /// Min commit interval
     pub fn with_min_commit_interval(mut self, min_commit_interval: Duration) -> Self {
         self.min_commit_interval = Some(min_commit_interval);
@@ -426,18 +454,19 @@ impl<'a> std::future::IntoFuture for OptimizeBuilder<'a> {
         let this = self;
 
         Box::pin(async move {
+            if !(0.0..=1.0).contains(&this.max_deleted_rows_ratio) {
+                return Err(DeltaTableError::Generic(format!(
+                    "optimize max_deleted_rows_ratio must be between 0 and 1, got {}",
+                    this.max_deleted_rows_ratio
+                )));
+            }
+
             let snapshot = resolve_snapshot(&this.log_store, this.snapshot.clone(), None).await?;
 
             if this.log_store.is_catalog_managed() {
                 return Err(catalog_managed_maintenance_error("OPTIMIZE"));
             }
 
-            if snapshot.table_configuration().column_mapping_mode() != ColumnMappingMode::None {
-                return Err(DeltaTableError::unsupported_column_mapping(
-                    ColumnMappingOperation::Write,
-                    "OPTIMIZE",
-                ));
-            }
             PROTOCOL.can_write_to(&snapshot)?;
 
             let writer_properties = this.writer_properties;
@@ -454,12 +483,14 @@ impl<'a> std::future::IntoFuture for OptimizeBuilder<'a> {
             // Register the parent store before the write scope opens: the caller's session
             // outlives the scope, and a scoped store refuses every call once the scope is closed.
             update_datafusion_session(&session, &this.log_store)?;
-            let plan = create_merge_plan(
+            let plan = create_merge_plan_with_deleted_rows_ratio(
                 &this.log_store,
                 this.optimize_type,
                 &snapshot,
                 this.filters,
                 this.target_size.to_owned(),
+                this.max_deleted_rows_ratio,
+                this.z_order_max_input_bytes_per_bin,
                 writer_properties,
                 session,
             )
@@ -497,6 +528,10 @@ struct OptimizeInput {
 }
 
 const MAX_OPTIMIZE_TARGET_SIZE: u64 = i64::MAX as u64;
+
+/// Compaction rewrites files with more than this share of rows deleted, matching Spark's
+/// `spark.databricks.delta.optimize.maxDeletedRowsRatio`.
+pub const DEFAULT_MAX_DELETED_ROWS_RATIO: f64 = 0.05;
 
 fn optimize_target_size_to_i64(target_size: NonZeroU64) -> Result<i64, DeltaTableError> {
     i64::try_from(target_size.get()).map_err(|_| {
@@ -549,10 +584,10 @@ enum OptimizeOperations {
     /// Bins keep partition file order, stop at ordinal gaps, and stop at
     /// skipped large files. Bins of size 1 are dropped.
     Compact(HashMap<String, (IndexMap<String, Scalar>, Vec<MergeBin>)>),
-    /// Plan to Z-order each partition
+    /// Plan to Z-order each partition, as one bin unless an input size limit splits it
     ZOrder(
         Vec<String>,
-        HashMap<String, (IndexMap<String, Scalar>, MergeBin)>,
+        HashMap<String, (IndexMap<String, Scalar>, Vec<MergeBin>)>,
     ),
     // TODO: Sort
 }
@@ -613,8 +648,10 @@ impl PlannerStats {
 /// Parameters passed to individual merge tasks
 #[derive(Debug)]
 pub struct MergeTaskParameters {
-    /// Schema of written files
+    /// Schema of the batches the rewrite scan produces, with logical column names
     file_schema: SchemaRef,
+    /// Maps the batches to the physical names and field ids of a column mapped table
+    column_mapping: Option<ColumnMappingState>,
     /// How the written files are encoded; the target file size is set per task
     writer_properties: DeltaWriterProperties,
     /// Input parameters for the optimize operation
@@ -720,15 +757,29 @@ impl MergePlan {
         } else {
             Some(task_parameters.input_parameters.target_size)
         };
+        let written_schema = match &task_parameters.column_mapping {
+            Some(state) => state.physical_schema(&task_parameters.file_schema),
+            None => task_parameters.file_schema.clone(),
+        };
+        // Files of a column mapped table go under a random prefix, as its writers do, which keeps
+        // the physical column names of the partitions out of the paths
+        let prefix = match &task_parameters.column_mapping {
+            Some(state) => Some(object_store::path::Path::parse(format!(
+                "{}/{}",
+                random_prefix(state.random_prefix_length()),
+                partition_values.hive_partition_path()
+            ))?),
+            None => None,
+        };
         let writer_config = PartitionWriterConfig::try_new(
-            task_parameters.file_schema.clone(),
+            written_schema,
             partition_values.clone(),
             task_parameters
                 .writer_properties
                 .clone()
                 .with_target_file_size(target_file_size),
             None,
-            None,
+            prefix,
         )?
         .with_upload_budget(task_parameters.upload_budget.clone());
         let mut writer = PartitionWriter::try_with_config(object_store, writer_config)?;
@@ -744,6 +795,9 @@ impl MergePlan {
                 false,
                 true,
             )?;
+            if let Some(state) = &task_parameters.column_mapping {
+                batch = state.transform_batch(&batch)?;
+            }
             partial_metrics.num_batches += 1;
             writer.write(&batch).await?;
         }
@@ -852,7 +906,7 @@ impl MergePlan {
                 .collect(),
             OptimizeOperations::ZOrder(_, bins) => bins
                 .values()
-                .flat_map(|(_, bin)| bin.iter())
+                .flat_map(|(_, bins)| bins.iter().flat_map(MergeBin::iter))
                 .cloned()
                 .collect(),
         };
@@ -930,7 +984,10 @@ impl MergePlan {
                 // to either compute the new value or obtain the old one then write these batches
                 let log_store = log_store.clone();
                 futures::stream::iter(bins)
-                    .map(move |(_, (partition, files))| {
+                    .flat_map(|(_, (partition, bins))| {
+                        futures::stream::iter(bins).map(move |bin| (partition.clone(), bin))
+                    })
+                    .map(move |(partition, files)| {
                         let batch_stream = Self::read_zorder(
                             files.clone(),
                             exec_context.clone(),
@@ -1048,6 +1105,33 @@ pub async fn create_merge_plan(
     writer_properties: DeltaWriterProperties,
     session: SessionState,
 ) -> Result<MergePlan, DeltaTableError> {
+    create_merge_plan_with_deleted_rows_ratio(
+        log_store,
+        optimize_type,
+        snapshot,
+        filters,
+        target_size,
+        DEFAULT_MAX_DELETED_ROWS_RATIO,
+        None,
+        writer_properties,
+        session,
+    )
+    .await
+}
+
+/// Build a merge plan that also rewrites files whose deleted-row share exceeds the given ratio.
+#[allow(clippy::too_many_arguments)]
+async fn create_merge_plan_with_deleted_rows_ratio(
+    log_store: &dyn LogStore,
+    optimize_type: OptimizeType,
+    snapshot: &EagerSnapshot,
+    filters: &[FilterLiteral<'_>],
+    target_size: Option<NonZeroU64>,
+    max_deleted_rows_ratio: f64,
+    z_order_max_input_bytes_per_bin: Option<NonZeroU64>,
+    writer_properties: DeltaWriterProperties,
+    session: SessionState,
+) -> Result<MergePlan, DeltaTableError> {
     let target_size = target_size.unwrap_or_else(|| snapshot.table_properties().target_file_size());
     let _ = optimize_target_size_to_i64(target_size)?;
     // Compacted files are written rarely and read often, so unset parquet
@@ -1059,7 +1143,14 @@ pub async fn create_merge_plan(
     let (operations, metrics, planner_stats) = match optimize_type {
         OptimizeType::Compact => {
             info!("building compaction plan");
-            build_compaction_plan(log_store, snapshot, filters, target_size).await?
+            build_compaction_plan(
+                log_store,
+                snapshot,
+                filters,
+                target_size,
+                max_deleted_rows_ratio,
+            )
+            .await?
         }
         OptimizeType::ZOrder(zorder_columns) => {
             info!("building z-order plan");
@@ -1069,6 +1160,7 @@ pub async fn create_merge_plan(
                 snapshot,
                 partitions_keys,
                 filters,
+                z_order_max_input_bytes_per_bin,
             )
             .await?
         }
@@ -1101,7 +1193,10 @@ pub async fn create_merge_plan(
         planner_stats,
         task_parameters: Arc::new(MergeTaskParameters {
             file_schema,
-            writer_properties: writer_properties.apply_table_stats(snapshot.table_configuration()),
+            column_mapping: ColumnMappingState::from_table_config(snapshot.table_configuration()),
+            writer_properties: writer_properties
+                .apply_table_stats(snapshot.table_configuration())
+                .apply_table_format(snapshot.table_configuration())?,
             input_parameters,
             upload_budget,
         }),
@@ -1232,17 +1327,38 @@ fn plan_compaction_bins_in_stable_order(
     (bins, planner_stats)
 }
 
+/// Returns `true` when the file's deletion vector marks more than `max_ratio` of its rows deleted,
+/// or when the file has a deletion vector but no row count in its stats.
+fn exceeds_deleted_rows_ratio(file: &LogicalFileView, max_ratio: f64) -> bool {
+    if max_ratio >= 1.0 {
+        return false;
+    }
+    let Some(deletion_vector) = file.deletion_vector_descriptor() else {
+        return false;
+    };
+    let Some(num_records) = file.num_records() else {
+        return true;
+    };
+    if num_records == 0 {
+        return false;
+    }
+    let deleted_rows = deletion_vector.cardinality.max(0) as f64;
+    deleted_rows / num_records as f64 > max_ratio
+}
+
 async fn build_compaction_plan(
     log_store: &dyn LogStore,
     snapshot: &EagerSnapshot,
     filters: &[FilterLiteral<'_>],
     target_size: NonZeroU64,
+    max_deleted_rows_ratio: f64,
 ) -> Result<(OptimizeOperations, Metrics, PlannerStats), DeltaTableError> {
     type PartitionFileEntry = (IndexMap<String, Scalar>, usize, Vec<OrderedFileCandidate>);
 
     let mut metrics = Metrics::default();
     let mut planner_stats = PlannerStats::preserve_locality();
     let mut partition_files: HashMap<String, PartitionFileEntry> = HashMap::new();
+    let mut files_with_many_deleted_rows: HashSet<String> = HashSet::new();
     let partition_columns = snapshot.metadata().partition_columns();
     let table_schema = snapshot.schema();
 
@@ -1262,8 +1378,11 @@ async fn build_compaction_plan(
         let file = file?;
         metrics.total_considered_files += 1;
         let object_meta = ObjectMeta::try_from(&file)?;
-        let partition_values =
-            file.full_partition_values(partition_columns, table_schema.as_ref())?;
+        let partition_values = file.full_partition_values(
+            partition_columns,
+            table_schema.as_ref(),
+            snapshot.table_configuration().column_mapping_mode(),
+        )?;
         let partition_path = partition_values.hive_partition_path();
         let entry = partition_files
             .entry(partition_path)
@@ -1271,7 +1390,12 @@ async fn build_compaction_plan(
         let stable_ordinal = entry.1;
         entry.1 += 1;
 
-        if object_meta.size > target_size.get() {
+        let has_many_deleted_rows = exceeds_deleted_rows_ratio(&file, max_deleted_rows_ratio);
+        if has_many_deleted_rows {
+            files_with_many_deleted_rows.insert(file.path().into_owned());
+        }
+
+        if object_meta.size > target_size.get() && !has_many_deleted_rows {
             metrics.total_files_skipped += 1;
             continue;
         }
@@ -1292,10 +1416,14 @@ async fn build_compaction_plan(
         operations.insert(part, (partition, merge_bins));
     }
 
-    // Prune merge bins with only 1 file, since they have no effect
+    // Prune merge bins with only 1 file, since they have no effect,
+    // unless rewriting that file purges its deleted rows
     for (_, (_, bins)) in operations.iter_mut() {
         bins.retain(|bin| {
-            if bin.len() == 1 {
+            let purges_deleted_rows = bin
+                .iter()
+                .any(|add| files_with_many_deleted_rows.contains(&add.path));
+            if bin.len() == 1 && !purges_deleted_rows {
                 metrics.total_files_skipped += 1;
                 false
             } else {
@@ -1352,6 +1480,7 @@ async fn build_zorder_plan(
     snapshot: &EagerSnapshot,
     partition_keys: &[String],
     filters: &[FilterLiteral<'_>],
+    max_input_bytes_per_bin: Option<NonZeroU64>,
 ) -> Result<(OptimizeOperations, Metrics, PlannerStats), DeltaTableError> {
     if zorder_columns.is_empty() {
         return Err(DeltaTableError::Generic(
@@ -1371,7 +1500,7 @@ async fn build_zorder_plan(
         validate_zorder_column(snapshot.schema().as_ref(), col)?;
     }
 
-    // For now, just be naive and optimize all files in each selected partition.
+    // Optimize all files in each selected partition, split into bins if an input limit is set.
     let mut metrics = Metrics::default();
 
     let mut partition_files: HashMap<String, (IndexMap<String, Scalar>, MergeBin)> = HashMap::new();
@@ -1389,7 +1518,11 @@ async fn build_zorder_plan(
     let mut file_stream = snapshot.file_views(log_store, predicate);
     while let Some(file) = file_stream.next().await {
         let file = file?;
-        let partition_values = file.full_partition_values(partition_keys, table_schema.as_ref())?;
+        let partition_values = file.full_partition_values(
+            partition_keys,
+            table_schema.as_ref(),
+            snapshot.table_configuration().column_mapping_mode(),
+        )?;
         metrics.total_considered_files += 1;
         partition_files
             .entry(partition_values.hive_partition_path())
@@ -1403,17 +1536,57 @@ async fn build_zorder_plan(
     }
     metrics.partitions_optimized = partition_files.len() as u64;
 
-    let max_bin_span_files = partition_files
+    let mut operations = HashMap::with_capacity(partition_files.len());
+    // Sorted so the oversized file error does not depend on HashMap order
+    for (part, (partition, files)) in partition_files
+        .into_iter()
+        .sorted_unstable_by(|(a, _), (b, _)| a.cmp(b))
+    {
+        let bins = plan_zorder_bins(files, max_input_bytes_per_bin)?;
+        operations.insert(part, (partition, bins));
+    }
+
+    let max_bin_span_files = operations
         .values()
-        .map(|(_, bin)| bin.len())
+        .flat_map(|(_, bins)| bins.iter().map(MergeBin::len))
         .max()
         .unwrap_or(0);
-    let operation = OptimizeOperations::ZOrder(zorder_columns, partition_files);
+    let operation = OptimizeOperations::ZOrder(zorder_columns, operations);
     Ok((
         operation,
         metrics,
         PlannerStats::z_order(max_bin_span_files),
     ))
+}
+
+/// Splits one partition's files into Z-order bins, keeping file order and starting a new bin
+/// before the next file would push the current one past `max_input_bytes`.
+fn plan_zorder_bins(
+    files: MergeBin,
+    max_input_bytes: Option<NonZeroU64>,
+) -> Result<Vec<MergeBin>, DeltaTableError> {
+    let Some(limit) = max_input_bytes.map(NonZeroU64::get) else {
+        return Ok(vec![files]);
+    };
+    let mut bins = Vec::new();
+    let mut current = MergeBin::new();
+    for add in files {
+        let size = add.size.max(0) as u64;
+        if size > limit {
+            return Err(DeltaTableError::Generic(format!(
+                "Z-order input file {} is {size} bytes, larger than the limit of {limit} bytes per bin",
+                add.path
+            )));
+        }
+        if !current.is_empty() && current.total_file_size().saturating_add(size) > limit {
+            bins.push(std::mem::replace(&mut current, MergeBin::new()));
+        }
+        current.add(add);
+    }
+    if !current.is_empty() {
+        bins.push(current);
+    }
+    Ok(bins)
 }
 
 #[cfg(test)]
@@ -1513,6 +1686,37 @@ mod compact_planner_tests {
         assert_eq!(stats.planner_strategy, PlannerStrategy::PreserveLocality);
         assert!(stats.preserved_stable_order);
         assert_eq!(stats.max_bin_span_files, 3);
+    }
+
+    fn zorder_input(sizes: &[u64]) -> MergeBin {
+        let mut bin = MergeBin::new();
+        for (ordinal, size) in sizes.iter().enumerate() {
+            bin.add(candidate(ordinal, *size).add);
+        }
+        bin
+    }
+
+    #[test]
+    fn test_zorder_bins_without_limit_keep_whole_partition() {
+        let bins = plan_zorder_bins(zorder_input(&[6, 3, 6, 3]), None).unwrap();
+
+        let planned_ordinals = bins.iter().map(ordinals).collect::<Vec<_>>();
+        assert_eq!(planned_ordinals, vec![vec![0, 1, 2, 3]]);
+    }
+
+    #[test]
+    fn test_zorder_bins_split_at_input_limit() {
+        let bins = plan_zorder_bins(zorder_input(&[6, 3, 6, 4, 10]), NonZeroU64::new(10)).unwrap();
+
+        let planned_ordinals = bins.iter().map(ordinals).collect::<Vec<_>>();
+        assert_eq!(planned_ordinals, vec![vec![0, 1], vec![2, 3], vec![4]]);
+    }
+
+    #[test]
+    fn test_zorder_bins_reject_file_larger_than_limit() {
+        let err = plan_zorder_bins(zorder_input(&[3, 11]), NonZeroU64::new(10)).unwrap_err();
+
+        assert!(err.to_string().contains("part-1.parquet is 11 bytes"));
     }
 
     #[test]

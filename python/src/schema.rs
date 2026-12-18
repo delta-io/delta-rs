@@ -50,6 +50,11 @@ fn schema_type_to_python(schema_type: DataType, py: Python<'_>) -> PyResult<Boun
             Ok(struct_type.into_py_any(py)?.into_bound(py))
         }
         DataType::Variant(_) => Ok(VariantType::new().into_py_any(py)?.into_bound(py)),
+        // A `File` column is physically a plain struct, so it is exposed as one.
+        DataType::File(struct_type) => {
+            let struct_type: StructType = (*struct_type).into();
+            Ok(struct_type.into_py_any(py)?.into_bound(py))
+        }
     }
 }
 
@@ -574,6 +579,7 @@ impl Field {
                         MetadataValue::Number,
                     ),
                     serde_json::Value::String(s) => MetadataValue::String(s.to_string()),
+                    serde_json::Value::Bool(b) => MetadataValue::Boolean(*b),
                     other => MetadataValue::String(other.to_string()),
                 },
             )

@@ -39,7 +39,7 @@ use crate::delta_datafusion::expr::{
 use crate::kernel::transaction::{CommitBuilder, CommitProperties, PROTOCOL};
 use crate::kernel::{
     Action, EagerSnapshot, MetadataExt as _, ProtocolExt as _, SnapshotMetadataRef, StructTypeExt,
-    resolve_snapshot, spawn_blocking_with_span,
+    resolve_snapshot,
 };
 use crate::logstore::{LogStoreRef, with_operation};
 use crate::protocol::DeltaOperation;
@@ -512,7 +512,7 @@ fn plan_drop_columns_actions(
         columns: removed.iter().map(display_name).collect(),
     };
 
-    let mut metadata = metadata.with_schema(&updated_table_schema)?;
+    let mut metadata = metadata.with_schema(Arc::new(updated_table_schema))?;
     for name in dropped_constraints {
         metadata = metadata.remove_config_key(&format!("delta.constraints.{name}"))?;
     }
@@ -567,23 +567,11 @@ impl std::future::IntoFuture for DropColumnsBuilder {
                 return Err(DeltaTableError::column_mapping_required("DROP COLUMNS"));
             }
 
-            // The kernel returns no clustering columns unless the table has the clustering
-            // feature. Writes to such tables are not supported yet, so `can_write_to` rejects
-            // them above and this finds none. It guards the drop once liquid clustering is
-            // supported.
-            let clustering_columns = {
-                let kernel_snapshot = snapshot.snapshot().inner.clone();
-                let engine = this.log_store.engine();
-                spawn_blocking_with_span(move || {
-                    kernel_snapshot.get_clustering_column_infos(engine.as_ref())
-                })
-                .await
-                .map_err(|e| DeltaTableError::GenericError { source: e.into() })??
-                .into_iter()
-                .flatten()
-                .map(|info| info.logical_column)
-                .collect_vec()
-            };
+            // Writes to clustered tables are not supported yet, so `can_write_to` rejects them
+            // above. The kernel does not expose the clustering columns of a snapshot, so none
+            // are passed here. Read them from the `delta.clustering` domain once liquid
+            // clustering is supported.
+            let clustering_columns: [ColumnName; 0] = [];
 
             let session = this
                 .session

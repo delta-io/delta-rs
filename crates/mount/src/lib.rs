@@ -67,7 +67,8 @@ impl ObjectStoreFactory for MountFactory {
                 let store = if allow_unsafe_rename {
                     Arc::new(file::MountFileStorageBackend::try_new()?) as ObjectStoreRef
                 } else {
-                    Arc::new(LocalFileSystem::new()) as ObjectStoreRef
+                    // Sync before returning so acknowledged commits survive a power loss (#4934).
+                    Arc::new(LocalFileSystem::new().with_fsync(true)) as ObjectStoreRef
                 };
                 Ok((store, prefix))
             }
@@ -106,5 +107,26 @@ pub fn register_handlers(_additional_prefixes: Option<Url>) {
         let url = Url::parse(&format!("{scheme}://")).unwrap();
         object_store_factories().insert(url.clone(), factory.clone());
         logstore_factories().insert(url.clone(), factory.clone());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // The Python package registers this factory for file://, so it decides whether local
+    // commits survive a power loss (#4934). `LocalFileSystem` prints its fsync setting.
+    #[test]
+    fn file_url_store_syncs_writes() {
+        let dir = tempfile::tempdir().unwrap();
+        let url = Url::from_directory_path(dir.path()).unwrap();
+        let (store, _) = MountFactory {}
+            .parse_url_opts(&url, &StorageConfig::default())
+            .unwrap();
+        let debug = format!("{store:?}");
+        assert!(
+            debug.contains("fsync: true"),
+            "local store does not sync writes: {debug}"
+        );
     }
 }

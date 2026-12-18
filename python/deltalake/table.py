@@ -120,7 +120,7 @@ def _encode_filter_conjunction(
     encoded: PartitionFilterType = []
     for field, op, value in conjunction:
         str_value: str | list[str]
-        if isinstance(value, (list, tuple)):
+        if isinstance(value, (list, tuple, set)):
             str_value = [encode_partition_value(val) for val in value]
         else:
             str_value = encode_partition_value(value)
@@ -287,6 +287,11 @@ class Metadata:
     def configuration(self) -> dict[str, str]:
         """Return the DeltaTable properties."""
         return self._metadata.configuration
+
+    @property
+    def format_options(self) -> dict[str, str]:
+        """Return the `format.options` map (e.g. Parquet writer options like CDC)."""
+        return self._metadata.format_options
 
     def __str__(self) -> str:
         return (
@@ -459,6 +464,7 @@ class DeltaTable:
         configuration: Mapping[str, str | None] | None = None,
         storage_options: dict[str, str] | None = None,
         *args: Any,
+        format_options: Mapping[str, str] | None = None,
         commit_properties: CommitProperties | None = None,
         post_commithook_properties: PostCommitHookProperties | None = None,
         raise_if_key_not_exists: bool = cast(bool, _DEFAULT_TRUE),
@@ -477,6 +483,8 @@ class DeltaTable:
             description: User-provided description for this table.
             configuration:  A map containing configuration options for the metadata action.
             storage_options: Options passed to the object store crate.
+            format_options: A map of Parquet format options stored on the metadata action,
+                e.g. `contentDefinedChunking.enabled` to write data files with content-defined chunking.
             commit_properties: properties of the transaction commit. If None, default values are used.
             post_commithook_properties: properties for the post commit hook. If None, default values are used.
             raise_if_key_not_exists: Whether to raise an error if the configuration uses keys that are not Delta keys
@@ -554,6 +562,7 @@ class DeltaTable:
             storage_options,
             commit_properties,
             post_commithook_properties,
+            format_options,
         )
 
         return cls(table_uri=table_uri, storage_options=storage_options)
@@ -2859,6 +2868,7 @@ class TableOptimizer:
         *args: Any,
         commit_properties: CommitProperties | None = None,
         post_commithook_properties: PostCommitHookProperties | None = None,
+        max_deleted_rows_ratio: float | None = None,
     ) -> dict[str, Any]:
         """
         Compacts small files to reduce read overhead.
@@ -2888,6 +2898,9 @@ class TableOptimizer:
             writer_properties: Pass writer properties to the Rust parquet writer.
             commit_properties: properties of the transaction commit. If None, default values are used.
             post_commithook_properties: properties for the post commit hook. If None, default values are used.
+            max_deleted_rows_ratio: rewrite files when more than this share of their rows is marked
+                                    deleted by a deletion vector, even if they are already large. Must be
+                                    between 0.0 and 1.0; 1.0 turns this off. Defaults to 0.05, the same as Spark.
 
         Returns:
             optimize metrics
@@ -2932,6 +2945,7 @@ class TableOptimizer:
             writer_properties,
             commit_properties,
             post_commithook_properties,
+            max_deleted_rows_ratio,
         )
         self.table.update_incremental()
         return json.loads(metrics)
@@ -2949,6 +2963,7 @@ class TableOptimizer:
         *args: Any,
         commit_properties: CommitProperties | None = None,
         post_commithook_properties: PostCommitHookProperties | None = None,
+        max_input_bytes_per_bin: int | None = None,
     ) -> dict[str, Any]:
         """
         Reorders the data using a Z-order curve to improve data skipping.
@@ -2968,10 +2983,21 @@ class TableOptimizer:
             max_temp_directory_size: the maximum disk space for temporary spill files. If not specified, uses DataFusion's default.
             min_commit_interval: minimum interval in seconds or as timedeltas before a new commit is
                                     created. Interval is useful for long running executions. Set to 0 or timedelta(0), if you
-                                    want a commit per partition.
+                                    want a commit per partition, or per bin when ``max_input_bytes_per_bin`` is set.
             writer_properties: Pass writer properties to the Rust parquet writer.
             commit_properties: properties of the transaction commit. If None, default values are used.
             post_commithook_properties: properties for the post commit hook. If None, default values are used.
+            max_input_bytes_per_bin: if set, Z-order each partition in bins of at most this many input bytes
+                                    instead of all at once. Each bin is sorted on its own, so bins can cover
+                                    overlapping key ranges. Up to ``max_concurrent_tasks`` bins are sorted at
+                                    the same time, so lower it as well if memory is the constraint. Fails if a
+                                    single file is larger than this limit. With ``min_commit_interval`` set, earlier
+                                    bins of a partition may be committed before a later bin fails, leaving the
+                                    partition partly Z-ordered until the next run. A rewritten file can be
+                                    larger than this limit, because each bin's output is written to the target
+                                    size and sorted data can compress differently. A later run with the same
+                                    limit can then fail on that file, including a retry after a bin failed with
+                                    ``min_commit_interval`` set, so recovering can require raising the limit.
 
         Returns:
             optimize metrics
@@ -3017,6 +3043,7 @@ class TableOptimizer:
             writer_properties,
             commit_properties,
             post_commithook_properties,
+            max_input_bytes_per_bin,
         )
         self.table.update_incremental()
         return json.loads(metrics)

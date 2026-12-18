@@ -13,6 +13,8 @@ use delta_kernel::expressions::{Scalar, StructData};
 use delta_kernel::scan::scan_row_schema;
 use delta_kernel::schema::DataType;
 #[cfg(any(test, feature = "datafusion"))]
+use delta_kernel::table_features::ColumnMappingMode;
+#[cfg(any(test, feature = "datafusion"))]
 use indexmap::IndexMap;
 use object_store::ObjectMeta;
 use object_store::path::Path;
@@ -251,15 +253,19 @@ impl LogicalFileView {
 
     /// Builds the complete typed partition tuple in table metadata order.
     #[cfg(feature = "datafusion")]
+    /// The typed partition values of the file, keyed by the physical names of the partition columns
+    /// (as they are in the log) under column mapping.
     pub(crate) fn full_partition_values(
         &self,
         partition_columns: &[String],
         table_schema: &StructType,
+        mode: ColumnMappingMode,
     ) -> DeltaResult<IndexMap<String, Scalar>> {
-        typed_partition_values_from_raw_map(
+        typed_partition_values_from_raw_map_mapped(
             &self.partition_values_map(),
             partition_columns,
             table_schema,
+            mode,
         )
     }
 
@@ -345,10 +351,8 @@ impl LogicalFileView {
     }
 
     /// Converts this file view into an Add action for log operations.
-    #[deprecated(
-        since = "0.31.0",
-        note = "Use Arrow arrays directly instead of converting to Add actions."
-    )]
+    ///
+    /// Allocates an owned copy of every file field on each call.
     pub fn add_action(&self) -> Add {
         self.to_add()
     }
@@ -377,6 +381,21 @@ fn typed_partition_values_from_raw_map(
     partition_columns: &[String],
     table_schema: &StructType,
 ) -> DeltaResult<IndexMap<String, Scalar>> {
+    typed_partition_values_from_raw_map_mapped(
+        raw_partition_values,
+        partition_columns,
+        table_schema,
+        ColumnMappingMode::None,
+    )
+}
+
+#[cfg(any(test, feature = "datafusion"))]
+fn typed_partition_values_from_raw_map_mapped(
+    raw_partition_values: &HashMap<String, Option<String>>,
+    partition_columns: &[String],
+    table_schema: &StructType,
+    mode: ColumnMappingMode,
+) -> DeltaResult<IndexMap<String, Scalar>> {
     let mut partition_values = IndexMap::with_capacity(partition_columns.len());
 
     for column in partition_columns {
@@ -390,7 +409,8 @@ fn typed_partition_values_from_raw_map(
                 msg: format!("Partition column '{column}' is not a primitive type"),
             }
         })?;
-        let scalar = match raw_partition_values.get(column) {
+        let physical = field.physical_name(mode);
+        let scalar = match raw_partition_values.get(physical) {
             Some(Some(raw)) => primitive_type.parse_scalar(raw.as_str())?,
             Some(None) => Scalar::Null(field.data_type().clone()),
             None => {
@@ -402,7 +422,7 @@ fn typed_partition_values_from_raw_map(
             }
         };
 
-        partition_values.insert(column.clone(), scalar);
+        partition_values.insert(physical.to_string(), scalar);
     }
 
     Ok(partition_values)
@@ -454,14 +474,11 @@ where
         Scalar::Timestamp(v) => Scalar::Timestamp(func(v, 1_000)),
         Scalar::TimestampNtz(v) => Scalar::TimestampNtz(func(v, 1_000)),
         Scalar::Struct(struct_data) => {
-            let mut fields = Vec::with_capacity(struct_data.fields().len());
             let mut scalars = Vec::with_capacity(struct_data.values().len());
-
-            for (field, value) in struct_data.fields().iter().zip(struct_data.values().iter()) {
-                fields.push(field.clone());
+            for value in struct_data.values() {
                 scalars.push(round_ms_datetimes(value.clone(), func));
             }
-            let data = StructData::try_new(fields, scalars).unwrap();
+            let data = StructData::try_new(struct_data.schema().clone(), scalars).unwrap();
             Scalar::Struct(data)
         }
         value => value,
@@ -1005,7 +1022,11 @@ mod tests {
             true,
         )];
         let values = vec![Scalar::Timestamp(1609459200000)];
-        let struct_data = StructData::try_new(fields.clone(), values).unwrap();
+        let struct_data = StructData::try_new(
+            Arc::new(StructType::try_new(fields.clone()).unwrap()),
+            values,
+        )
+        .unwrap();
         let struct_scalar = Scalar::Struct(struct_data);
 
         let rounded = round_ms_datetimes(struct_scalar, &ceil_fn);
@@ -1038,7 +1059,6 @@ mod tests {
     }
 
     #[test]
-    #[allow(deprecated)]
     fn logical_file_view_add_action_preserves_full_stats_when_stats_parsed_is_partial() {
         let full_stats_json = r#"{"maxValues":{"value":9},"numRecords":11,"nullCount":{"value":0},"minValues":{"value":1}}"#;
         let view = logical_file_view_with_partial_stats(full_stats_json);

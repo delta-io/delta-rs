@@ -4,7 +4,7 @@ use std::{
 };
 
 use dashmap::DashMap;
-use object_store::{DynObjectStore, path::Path};
+use object_store::{DynObjectStore, ObjectStoreScheme, local::LocalFileSystem, path::Path};
 use url::Url;
 
 use super::{DeltaIOStorageBackend, LogStore, ObjectStoreRef, StorageConfig, default_logstore};
@@ -54,10 +54,18 @@ fn default_parse_url_opts(
     options: &HashMap<String, String>,
 ) -> DeltaResult<(ObjectStoreRef, Path)> {
     match url.scheme() {
-        "memory" | "file" => {
+        "memory" => {
             let (store, path) = object_store::parse_url_opts(url, options)?;
             tracing::debug!("building store with:\n\tParsed URL: {url}\n\tPath in store: {path}");
             Ok((Arc::new(store), path))
+        }
+        "file" => {
+            let (_, path) = ObjectStoreScheme::parse(url).map_err(object_store::Error::from)?;
+            tracing::debug!("building store with:\n\tParsed URL: {url}\n\tPath in store: {path}");
+            // A commit is reported as done when the store returns, so the store has to sync
+            // files and their directories first, as object stores do. Otherwise a power loss
+            // can leave acknowledged commits as empty files (#4934).
+            Ok((Arc::new(LocalFileSystem::new().with_fsync(true)), path))
         }
         _ => Err(DeltaTableError::InvalidTableLocation(url.clone().into())),
     }
@@ -164,4 +172,39 @@ pub fn logstore_factories() -> LogStoreFactoryRegistry {
 }
 
 #[cfg(test)]
-mod tests {}
+mod tests {
+    use super::*;
+    use crate::{DeltaTableBuilder, ensure_table_uri};
+
+    // A commit is acknowledged as soon as the store returns, so a local store must sync
+    // files and their directories before returning, as object stores do (#4934).
+    // `LocalFileSystem` prints that setting in its `Debug` output.
+    fn assert_syncs_writes(store: &DynObjectStore) {
+        let debug = format!("{store:?}");
+        assert!(
+            debug.contains("fsync: true"),
+            "local store does not sync writes: {debug}"
+        );
+    }
+
+    #[test]
+    fn file_url_store_syncs_writes() {
+        let dir = tempfile::tempdir().unwrap();
+        let url = Url::from_directory_path(dir.path()).unwrap();
+        let (store, _) = DefaultObjectStoreFactory::default()
+            .parse_url_opts(&url, &StorageConfig::default())
+            .unwrap();
+        assert_syncs_writes(store.as_ref());
+    }
+
+    #[test]
+    fn plain_path_table_store_syncs_writes() {
+        let dir = tempfile::tempdir().unwrap();
+        let url = ensure_table_uri(dir.path().to_str().unwrap()).unwrap();
+        let log_store = DeltaTableBuilder::from_url(url)
+            .unwrap()
+            .build_storage()
+            .unwrap();
+        assert_syncs_writes(log_store.root_object_store().as_ref());
+    }
+}

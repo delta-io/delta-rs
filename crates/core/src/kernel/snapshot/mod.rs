@@ -191,6 +191,16 @@ impl<'a> ConflictReadSet<'a> {
             } => LogDataHandler::new(batches.as_ref().as_slice(), table_configuration),
         }
     }
+
+    pub(crate) fn table_configuration(&self) -> &'a TableConfiguration {
+        match &self.inner {
+            ConflictReadSetInner::Borrowed(log_data) => log_data.table_configuration(),
+            ConflictReadSetInner::Owned {
+                table_configuration,
+                ..
+            } => table_configuration,
+        }
+    }
 }
 
 /// A snapshot of a Delta table
@@ -200,6 +210,20 @@ pub struct Snapshot {
     pub(crate) inner: Arc<KernelSnapshot>,
     /// Optional materialized replay state owned by this snapshot.
     materialized_files: Option<Arc<MaterializedFiles>>,
+}
+
+/// Whether `error` reports that no Delta table exists at the table root.
+///
+/// Kernel reports a missing table as `DELTA_PATH_DOES_NOT_EXIST` with `EmptyLog` as its source,
+/// or as a bare `EmptyLog` when a target version is set.
+fn is_missing_table(error: &delta_kernel::Error) -> bool {
+    match error {
+        delta_kernel::Error::Kernel(delta_kernel::KernelError::EmptyLog) => true,
+        delta_kernel::Error::Delta(delta) => {
+            delta.condition() == delta_kernel::DeltaErrorCondition::DeltaPathDoesNotExist
+        }
+        _ => false,
+    }
 }
 
 impl Snapshot {
@@ -245,7 +269,7 @@ impl Snapshot {
             Ok(snapshot) => snapshot,
             Err(e) => {
                 // TODO: we should have more handling-friendly errors upstream in kernel.
-                if matches!(e, delta_kernel::KernelError::EmptyLog) {
+                if is_missing_table(&e) {
                     return Err(DeltaTableError::NotATable(e.to_string()));
                 } else {
                     return Err(e.into());
@@ -982,7 +1006,7 @@ impl Snapshot {
             let dummy_path = dummy_url
                 .join(meta.location.as_ref())
                 .map_err(|err| DeltaTableError::InvalidTableLocation(err.to_string()))?;
-            if let Some(parsed_path) = ParsedLogPath::try_from(dummy_path)?
+            if let Some(parsed_path) = ParsedLogPath::new(dummy_path)
                 && matches!(parsed_path.file_type, LogPathFileType::Commit)
             {
                 commit_files.push(meta);
@@ -1133,10 +1157,11 @@ impl Snapshot {
         let engine = log_store.engine();
         let inner = self.inner.clone();
         let domain = domain.to_string();
-        let metadata =
-            spawn_blocking_with_span(move || inner.get_domain_metadata(&domain, engine.as_ref()))
-                .await
-                .map_err(|e| DeltaTableError::GenericError { source: e.into() })??;
+        let metadata = spawn_blocking_with_span(move || {
+            inner.reader().get_domain_metadata(&domain, engine.as_ref())
+        })
+        .await
+        .map_err(|e| DeltaTableError::GenericError { source: e.into() })??;
         Ok(metadata)
     }
 
@@ -3262,13 +3287,7 @@ mod tests {
             // The parsed accessor is narrowed to the predicate-referenced columns: `day` is dropped.
             let narrowed: BTreeSet<String> = view
                 .partition_values()
-                .map(|values| {
-                    values
-                        .fields()
-                        .iter()
-                        .map(|f| f.name().to_string())
-                        .collect()
-                })
+                .map(|values| values.fields().map(|f| f.name().to_string()).collect())
                 .unwrap_or_default();
             assert!(
                 !narrowed.contains("day"),

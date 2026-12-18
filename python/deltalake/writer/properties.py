@@ -173,6 +173,7 @@ class WriterProperties:
         default_column_properties: ColumnProperties | None = None,
         column_properties: dict[str, ColumnProperties] | None = None,
         writer_version: Literal["PARQUET_1_0", "PARQUET_2_0"] | None = None,
+        max_row_group_bytes: int | None = None,
     ) -> None:
         """Create a Writer Properties instance for the Rust parquet writer:
 
@@ -192,6 +193,8 @@ class WriterProperties:
             column_properties: Column Properties for the Rust parquet writer.
             writer_version: Parquet writer version, selecting the DataPage format. Either PARQUET_1_0
                 (DataPage V1, the default) or PARQUET_2_0 (DataPage V2).
+            max_row_group_bytes: Max estimated uncompressed size of a row group, in bytes.
+                Approximate. When set with max_row_group_size, the smaller limit applies.
         """
         self.data_page_size_limit = data_page_size_limit
         self.dictionary_page_size_limit = dictionary_page_size_limit
@@ -203,6 +206,7 @@ class WriterProperties:
         self.default_column_properties = default_column_properties
         self.column_properties = column_properties
         self.writer_version = writer_version
+        self.max_row_group_bytes = max_row_group_bytes
 
         if compression_level is not None and compression is None:
             raise ValueError(
@@ -237,6 +241,7 @@ class WriterProperties:
             f"WriterProperties(data_page_size_limit: {self.data_page_size_limit}, dictionary_page_size_limit: {self.dictionary_page_size_limit}, "
             f"data_page_row_count_limit: {self.data_page_row_count_limit}, write_batch_size: {self.write_batch_size}, "
             f"max_row_group_size: {self.max_row_group_size}, "
+            f"max_row_group_bytes: {self.max_row_group_bytes}, "
             f"compression: {self.compression}, statistics_truncate_length: {self.statistics_truncate_length}, "
             f"writer_version: {self.writer_version}, default_column_properties: {self.default_column_properties}, "
             f"column_properties: {column_properties_str})"

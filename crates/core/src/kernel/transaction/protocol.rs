@@ -294,15 +294,6 @@ impl ProtocolChecker {
             }
         }
 
-        if actions
-            .iter()
-            .any(|action| matches!(action, Action::DomainMetadata(_)))
-        {
-            return Err(TransactionError::UnsupportedTableFeatures(vec![
-                TableFeature::DomainMetadata,
-            ]));
-        }
-
         let enables_in_commit_timestamps = actions.iter().any(|action| {
             matches!(action, Action::Metadata(metadata) if metadata
                 .configuration()
@@ -373,9 +364,8 @@ pub static INSTANCE: LazyLock<ProtocolChecker> = LazyLock::new(|| {
     // `checkpointProtection` is a writer-only feature which constrains checkpoint
     // creation and metadata cleanup, neither of which this crate performs when
     // writing. delta-rs only ever appends data, so it can safely claim support
-    // (see https://github.com/delta-io/delta-rs/issues/4462). There is no named
-    // kernel variant yet, so use the Unknown representation.
-    writer_features.insert(TableFeature::Unknown("checkpointProtection".to_owned()));
+    // (see https://github.com/delta-io/delta-rs/issues/4462).
+    writer_features.insert(TableFeature::CheckpointProtection);
 
     ProtocolChecker::new(reader_features, writer_features)
 });
@@ -580,7 +570,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_can_commit_rejects_domain_metadata_actions() {
+    async fn test_can_commit_accepts_domain_metadata_actions() {
         let snapshot = DeltaTableState::from_actions(vec![
             Action::Protocol(ProtocolInner::new(1, 1).as_kernel()),
             metadata_action(None).into(),
@@ -594,14 +584,11 @@ mod tests {
             removed: false,
         })];
 
-        let err = INSTANCE
-            .can_commit(snapshot.snapshot(), &actions, &op)
-            .unwrap_err();
-        assert!(matches!(
-            err,
-            TransactionError::UnsupportedTableFeatures(features)
-                if features == vec![TableFeature::DomainMetadata]
-        ));
+        assert!(
+            INSTANCE
+                .can_commit(snapshot.snapshot(), &actions, &op)
+                .is_ok()
+        );
     }
 
     #[tokio::test]
