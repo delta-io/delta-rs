@@ -34,7 +34,7 @@ use delta_kernel::expressions::Scalar;
 use delta_kernel::table_features::ColumnMappingMode;
 use futures::future::BoxFuture;
 use futures::stream::BoxStream;
-use futures::{Future, StreamExt, TryStreamExt};
+use futures::{Future, StreamExt, TryFutureExt, TryStreamExt};
 use indexmap::IndexMap;
 use itertools::Itertools;
 
@@ -920,7 +920,8 @@ impl MergePlan {
                     .flat_map(|(_, (partition, bins))| {
                         futures::stream::iter(bins).map(move |bin| (partition.clone(), bin))
                     })
-                    .map(move |(partition, files)| {
+                    .enumerate()
+                    .map(move |(bin_index, (partition, files))| {
                         debug!(
                             "merging a group of {} files in partition {partition:?}",
                             files.len(),
@@ -944,6 +945,7 @@ impl MergePlan {
                             true,
                         ));
                         util::flatten_join_error(rewrite_result)
+                            .map_ok(move |(actions, metrics)| (bin_index, actions, metrics))
                     })
                     // Bins are independent. Yielding in plan order lets a slow
                     // bin delay the commit of bins that have already finished.
@@ -976,7 +978,8 @@ impl MergePlan {
                     .flat_map(|(_, (partition, bins))| {
                         futures::stream::iter(bins).map(move |bin| (partition.clone(), bin))
                     })
-                    .map(move |(partition, files)| {
+                    .enumerate()
+                    .map(move |(bin_index, (partition, files))| {
                         let batch_stream = Self::read_zorder(
                             files.clone(),
                             exec_context.clone(),
@@ -991,6 +994,7 @@ impl MergePlan {
                             false,
                         ));
                         util::flatten_join_error(rewrite_result)
+                            .map_ok(move |(actions, metrics)| (bin_index, actions, metrics))
                     })
                     .buffer_unordered(max_concurrent_tasks)
                     .boxed()
@@ -1000,9 +1004,10 @@ impl MergePlan {
         let mut table =
             DeltaTable::new_with_state(log_store.clone(), DeltaTableState::new(snapshot.clone()));
 
-        // Actions buffered so far. These will be flushed either at the end
-        // or when we reach the commit interval.
-        let mut actions = vec![];
+        // Actions buffered so far, keyed by the bin's position in the plan.
+        // These will be flushed either at the end or when we reach the commit
+        // interval.
+        let mut actions: Vec<(usize, Vec<Action>)> = vec![];
 
         // Each time we commit, we'll reset buffered_metrics to orig_metrics.
         let mut orig_metrics = std::mem::take(&mut self.metrics);
@@ -1038,9 +1043,11 @@ impl MergePlan {
                     next = stream.next() => {
                         let next = next.transpose()?;
                         end = next.is_none();
-                        if let Some((partial_actions, partial_metrics)) = next {
+                        if let Some((bin_index, partial_actions, partial_metrics)) = next {
                             debug!("Recording metrics for a completed partition");
-                            actions.extend(partial_actions);
+                            if !partial_actions.is_empty() {
+                                actions.push((bin_index, partial_actions));
+                            }
                             buffered_metrics.add(&partial_metrics);
                             total_metrics.add(&partial_metrics);
                         }
@@ -1058,7 +1065,15 @@ impl MergePlan {
                     Some(interval) => now.duration_since(last_commit) > interval,
                 };
             if !actions.is_empty() && (mature || end) {
-                let actions = std::mem::take(&mut actions);
+                // Bins finish out of order, but the add actions must land in
+                // plan order. The next compaction reads that order back to
+                // keep neighbouring files together.
+                let mut finished = std::mem::take(&mut actions);
+                finished.sort_unstable_by_key(|(bin_index, _)| *bin_index);
+                let actions: Vec<Action> = finished
+                    .into_iter()
+                    .flat_map(|(_, bin_actions)| bin_actions)
+                    .collect();
                 last_commit = now;
 
                 let mut properties = CommitProperties::default();
@@ -2525,8 +2540,19 @@ mod compaction_commit_tests {
         RecordBatch::try_new(schema.clone(), vec![Arc::new(Int32Array::from(ids))]).unwrap()
     }
 
-    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn test_compact_commits_finished_bin_while_earlier_bin_is_blocked() {
+    /// Four small files planned as two bins of two, with reads of the first
+    /// planned bin held behind a gate.
+    struct TwoBinFixture {
+        inner: LogStoreRef,
+        gated_table: DeltaTable,
+        gate: Arc<ReadGate>,
+        blocked: watch::Receiver<bool>,
+        target: u64,
+        start_version: Version,
+        fast_paths: BTreeSet<String>,
+    }
+
+    async fn two_bin_fixture_with_first_bin_gated() -> TwoBinFixture {
         let schema = Arc::new(ArrowSchema::new(vec![Field::new(
             "id",
             ArrowDataType::Int32,
@@ -2575,9 +2601,8 @@ mod compaction_commit_tests {
             .map(|file| file.path().into_owned())
             .collect();
 
-        let (gate, mut blocked) = ReadGate::new();
+        let (gate, blocked) = ReadGate::new();
         *gate.paths.lock().unwrap() = slow_paths;
-        let _release = ReleaseOnDrop(gate.clone());
         let inner = table.log_store();
         let start_version = table.version().unwrap();
         let gated = Arc::new(GatedLogStore {
@@ -2594,15 +2619,18 @@ mod compaction_commit_tests {
         let mut gated_table = DeltaTable::new(gated);
         gated_table.load().await.unwrap();
 
-        let optimize = tokio::spawn(async move {
-            gated_table
-                .optimize()
-                .with_target_size(NonZeroU64::new(target).unwrap())
-                .with_max_concurrent_tasks(2)
-                .with_min_commit_interval(COMMIT_INTERVAL)
-                .await
-        });
+        TwoBinFixture {
+            inner,
+            gated_table,
+            gate,
+            blocked,
+            target,
+            start_version,
+            fast_paths,
+        }
+    }
 
+    async fn wait_until_blocked(gate: &ReadGate, blocked: &mut watch::Receiver<bool>) {
         tokio::time::timeout(
             Duration::from_secs(15),
             blocked.wait_for(|is_blocked| *is_blocked),
@@ -2615,6 +2643,31 @@ mod compaction_commit_tests {
             )
         })
         .unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn test_compact_commits_finished_bin_while_earlier_bin_is_blocked() {
+        let TwoBinFixture {
+            inner,
+            gated_table,
+            gate,
+            mut blocked,
+            target,
+            start_version,
+            fast_paths,
+        } = two_bin_fixture_with_first_bin_gated().await;
+        let _release = ReleaseOnDrop(gate.clone());
+
+        let optimize = tokio::spawn(async move {
+            gated_table
+                .optimize()
+                .with_target_size(NonZeroU64::new(target).unwrap())
+                .with_max_concurrent_tasks(2)
+                .with_min_commit_interval(COMMIT_INTERVAL)
+                .await
+        });
+
+        wait_until_blocked(&gate, &mut blocked).await;
 
         let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
         let mut committed_at = None;
@@ -2662,5 +2715,85 @@ mod compaction_commit_tests {
         assert_eq!(metrics.num_files_added, 2);
         assert_eq!(metrics.num_files_removed, 4);
         assert_eq!(optimized.version().unwrap(), start_version + 2);
+    }
+
+    /// Bins can finish out of order, but a single commit must still list its
+    /// add actions in plan order. The next compaction plans from that order,
+    /// so a shuffled log breaks up neighbouring files.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn test_compact_commits_adds_in_plan_order_when_bins_finish_out_of_order() {
+        let TwoBinFixture {
+            inner,
+            gated_table,
+            gate,
+            mut blocked,
+            target,
+            start_version,
+            ..
+        } = two_bin_fixture_with_first_bin_gated().await;
+        let _release = ReleaseOnDrop(gate.clone());
+
+        let optimize = tokio::spawn(async move {
+            gated_table
+                .optimize()
+                .with_target_size(NonZeroU64::new(target).unwrap())
+                .with_max_concurrent_tasks(2)
+                .await
+        });
+
+        wait_until_blocked(&gate, &mut blocked).await;
+
+        // Let the second bin write its output before the first bin may read.
+        let store = inner.object_store();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            let data_files = store
+                .list(None)
+                .try_filter(|meta| {
+                    futures::future::ready(meta.location.as_ref().ends_with(".parquet"))
+                })
+                .try_collect::<Vec<_>>()
+                .await
+                .unwrap()
+                .len();
+            if data_files > 4 {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the unblocked bin never wrote its output"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+
+        gate.release();
+        let (optimized, metrics) = tokio::time::timeout(Duration::from_secs(30), optimize)
+            .await
+            .expect("optimize did not finish after the slow bin was released")
+            .expect("optimize task panicked")
+            .expect("optimize failed");
+        assert_eq!(metrics.num_files_added, 2);
+        let committed_at = start_version + 1;
+        assert_eq!(optimized.version().unwrap(), committed_at);
+
+        let bytes = inner
+            .read_commit_entry(committed_at)
+            .await
+            .unwrap()
+            .expect("commit just written");
+        let add_min_ids: Vec<i64> = get_actions(committed_at, &bytes)
+            .unwrap()
+            .into_iter()
+            .filter_map(|action| match action {
+                Action::Add(add) => {
+                    let stats: serde_json::Value =
+                        serde_json::from_str(add.stats.as_deref().unwrap()).unwrap();
+                    stats["minValues"]["id"].as_i64()
+                }
+                _ => None,
+            })
+            .collect();
+        // The first planned bin holds the two newest files, ids 200..350.
+        assert_eq!(add_min_ids, vec![200, 0]);
     }
 }
