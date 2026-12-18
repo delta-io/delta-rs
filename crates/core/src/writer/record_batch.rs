@@ -27,7 +27,7 @@ use crate::kernel::Version;
 use crate::kernel::schema::cast::{cast_record_batch, normalize_for_delta};
 use crate::kernel::schema::merge_arrow_schema;
 use crate::kernel::transaction::CommitProperties;
-use crate::kernel::{Action, Add};
+use crate::kernel::{Action, Add, ProtocolExt};
 use crate::parquet_utils::default_writer_properties;
 use crate::table::builder::DeltaTableBuilder;
 use crate::table::config::DEFAULT_NUM_INDEX_COLS;
@@ -411,6 +411,29 @@ impl DeltaWriter<RecordBatch> for RecordBatchWriter {
                     .to_owned(),
             ));
         }
+        let evolved_actions = if evolve_schema {
+            let schema: StructType = self.window.schema().clone().try_into_kernel()?;
+            // Evolve the schema on the passed table's *current* metadata (preserving
+            // its config and table id), not a fresh one.
+            // TODO: there is no guarantee the passed `table` is the one the writer was
+            // created against.
+            let snapshot = table.snapshot()?;
+            let current_meta = snapshot.metadata().clone();
+            let current_protocol = snapshot.protocol();
+            let new_protocol = current_protocol
+                .clone()
+                .apply_column_metadata_to_protocol(&schema)?
+                .move_table_properties_into_features(current_meta.configuration());
+            let metadata = current_meta.with_schema(Arc::new(schema))?;
+            let mut actions = vec![Action::Metadata(metadata)];
+            if current_protocol != &new_protocol {
+                actions.push(Action::Protocol(new_protocol));
+            }
+            actions
+        } else {
+            Vec::new()
+        };
+
         // Stage (seal) without clearing: if the commit fails (e.g. a concurrent-writer
         // conflict) the data stays staged so the caller can retry without re-uploading,
         // and the schema baseline only advances once the commit lands.
@@ -422,17 +445,7 @@ impl DeltaWriter<RecordBatch> for RecordBatchWriter {
             .cloned()
             .map(Action::Add)
             .collect();
-
-        if evolve_schema {
-            let schema: StructType = self.window.schema().clone().try_into_kernel()?;
-            // Evolve the schema on the passed table's *current* metadata (preserving
-            // its config and table id), not a fresh one.
-            // TODO: there is no guarantee the passed `table` is the one the writer was
-            // created against.
-            let current_meta = table.snapshot()?.metadata().clone();
-            let metadata = current_meta.with_schema(Arc::new(schema))?;
-            adds.push(Action::Metadata(metadata));
-        }
+        adds.extend(evolved_actions);
         let version = super::flush_and_commit(adds, table, self.commit_properties.clone()).await?;
         // Commit landed: advance the baseline and empty the window. (A failed commit
         // returns early above, leaving the window staged for retry.)
@@ -1909,6 +1922,90 @@ mod tests {
             assert!(
                 result.is_err(),
                 "Should not have been able to write with a missing non-nullable column: {result:?}",
+            );
+        }
+
+        #[cfg(feature = "float16-in-dev")]
+        #[tokio::test]
+        #[serial_test::parallel(float16_flag)]
+        async fn test_write_schema_evolution_float16() {
+            use arrow_array::Float16Array;
+            use delta_kernel::schema::DataType as KernelDataType;
+            use delta_kernel::table_features::TableFeature;
+            use half::f16;
+
+            let table_schema = get_delta_schema();
+            let table_dir = tempfile::tempdir().unwrap();
+            let table_path = table_dir.path();
+
+            let mut table = CreateBuilder::new()
+                .with_location(table_path.to_str().unwrap())
+                .with_columns(table_schema.fields().cloned())
+                .await
+                .unwrap();
+
+            let mut writer = RecordBatchWriter::for_table(&table).unwrap();
+            writer.write(get_record_batch(None, false)).await.unwrap();
+            assert_eq!(writer.flush_and_commit(&mut table).await.unwrap(), 1);
+            assert!(
+                !table
+                    .snapshot()
+                    .unwrap()
+                    .protocol()
+                    .writer_features()
+                    .unwrap_or_default()
+                    .contains(&TableFeature::Float16Dev)
+            );
+
+            let evolved_schema = Arc::new(ArrowSchema::new(vec![
+                Field::new("id", DataType::Utf8, true),
+                Field::new("value", DataType::Int32, true),
+                Field::new("modified", DataType::Utf8, true),
+                Field::new("score", DataType::Float16, true),
+            ]));
+            let evolved_batch = RecordBatch::try_new(
+                evolved_schema,
+                vec![
+                    Arc::new(StringArray::from(vec![Some("X"), Some("Y")])),
+                    Arc::new(Int32Array::from(vec![Some(10), Some(20)])),
+                    Arc::new(StringArray::from(vec![
+                        Some("2024-01-01"),
+                        Some("2024-01-02"),
+                    ])),
+                    Arc::new(Float16Array::from(vec![
+                        Some(f16::from_f32(1.5)),
+                        Some(f16::from_f32(-2.25)),
+                    ])),
+                ],
+            )
+            .unwrap();
+
+            writer
+                .write_with_mode(evolved_batch, WriteMode::MergeSchema)
+                .await
+                .unwrap();
+            assert_eq!(writer.flush_and_commit(&mut table).await.unwrap(), 2);
+
+            table.load().await.unwrap();
+            assert_eq!(table.version(), Some(2));
+            let snapshot = table.snapshot().unwrap();
+            let protocol = snapshot.protocol();
+            assert!(
+                protocol
+                    .reader_features()
+                    .unwrap_or_default()
+                    .contains(&TableFeature::Float16Dev)
+            );
+            assert!(
+                protocol
+                    .writer_features()
+                    .unwrap_or_default()
+                    .contains(&TableFeature::Float16Dev)
+            );
+            let new_schema = snapshot.metadata().parse_schema().unwrap();
+            assert_eq!(
+                new_schema.field("score").unwrap().data_type(),
+                &KernelDataType::FLOAT16
             );
         }
     }

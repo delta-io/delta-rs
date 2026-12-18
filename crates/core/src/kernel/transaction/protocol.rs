@@ -1,9 +1,13 @@
 use std::collections::HashSet;
 use std::sync::LazyLock;
+#[cfg(feature = "float16-in-dev")]
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use delta_kernel::table_features::TableFeature;
 
 use super::{TableReference, TransactionError};
+#[cfg(feature = "float16-in-dev")]
+use crate::kernel::contains_float16;
 #[cfg(feature = "nanosecond-timestamps")]
 use crate::kernel::contains_timestamp_nanos;
 use crate::kernel::{
@@ -64,6 +68,34 @@ static WRITER_V6: LazyLock<HashSet<TableFeature>> = LazyLock::new(|| {
         TableFeature::IdentityColumns,
     ])
 });
+
+/// The Python extension enables the `float16-in-dev` feature, but wants to
+/// enable/disable it at runtime. In Rust this defaults to `true` when the
+/// `float16-in-dev` feature is compiled in; Python sets it to `false` on
+/// module initialization until `enable_float16()` is called.
+#[cfg(feature = "float16-in-dev")]
+static FLOAT16_ENABLED: AtomicBool = AtomicBool::new(true);
+
+/// Set whether experimental `float16` support is enabled at runtime.
+#[cfg(feature = "float16-in-dev")]
+pub fn set_float16_enabled(enabled: bool) {
+    FLOAT16_ENABLED.store(enabled, Ordering::Release);
+}
+
+/// Check whether experimental `float16` support is enabled at runtime.
+#[cfg(feature = "float16-in-dev")]
+pub fn is_float16_enabled() -> bool {
+    FLOAT16_ENABLED.load(Ordering::Acquire)
+}
+
+fn is_feature_runtime_enabled(feature: &TableFeature) -> bool {
+    #[cfg(feature = "float16-in-dev")]
+    if matches!(feature, TableFeature::Float16Dev) {
+        return is_float16_enabled();
+    }
+    let _ = feature;
+    true
+}
 
 pub struct ProtocolChecker {
     reader_features: HashSet<TableFeature>,
@@ -158,6 +190,24 @@ impl ProtocolChecker {
         )
     }
 
+    #[cfg(feature = "float16-in-dev")]
+    /// Check whether the snapshot's protocol supports writing `float16` columns.
+    pub fn check_can_write_float16(
+        &self,
+        snapshot: &EagerSnapshot,
+        schema: &Schema,
+    ) -> Result<(), TransactionError> {
+        trace!(
+            "checking if snapshot v{} can write float16",
+            snapshot.version()
+        );
+        self.check_can_write_feature(
+            snapshot,
+            contains_float16(schema.fields()),
+            TableFeature::Float16Dev,
+        )
+    }
+
     /// Check can write variant
     pub fn check_can_write_variant(
         &self,
@@ -217,7 +267,10 @@ impl ProtocolChecker {
         trace!("my reader features: {:?}", self.reader_features);
         trace!("desired reader features: {required_features:?}");
         if let Some(features) = required_features {
-            let mut diff = features.difference(&self.reader_features).peekable();
+            let mut diff = features
+                .iter()
+                .filter(|f| !self.reader_features.contains(*f) || !is_feature_runtime_enabled(f))
+                .peekable();
             if diff.peek().is_some() {
                 return Err(TransactionError::UnsupportedTableFeatures(
                     diff.cloned().collect(),
@@ -247,7 +300,10 @@ impl ProtocolChecker {
         trace!("required writer features: {required_features:?}");
 
         if let Some(features) = required_features {
-            let mut diff = features.difference(&self.writer_features).peekable();
+            let mut diff = features
+                .iter()
+                .filter(|f| !self.writer_features.contains(*f) || !is_feature_runtime_enabled(f))
+                .peekable();
             if diff.peek().is_some() {
                 return Err(TransactionError::UnsupportedTableFeatures(
                     diff.cloned().collect(),
@@ -330,6 +386,8 @@ pub static INSTANCE: LazyLock<ProtocolChecker> = LazyLock::new(|| {
     reader_features.insert(TableFeature::VacuumProtocolCheck);
     #[cfg(feature = "nanosecond-timestamps")]
     reader_features.insert(TableFeature::TimestampNanos);
+    #[cfg(feature = "float16-in-dev")]
+    reader_features.insert(TableFeature::Float16Dev);
     #[cfg(feature = "datafusion")]
     {
         reader_features.insert(TableFeature::ColumnMapping);
@@ -340,6 +398,8 @@ pub static INSTANCE: LazyLock<ProtocolChecker> = LazyLock::new(|| {
     writer_features.insert(TableFeature::TimestampWithoutTimezone);
     #[cfg(feature = "nanosecond-timestamps")]
     writer_features.insert(TableFeature::TimestampNanos);
+    #[cfg(feature = "float16-in-dev")]
+    writer_features.insert(TableFeature::Float16Dev);
     writer_features.insert(TableFeature::VariantType);
     writer_features.insert(TableFeature::VariantTypePreview);
     writer_features.insert(TableFeature::V2Checkpoint);
@@ -939,5 +999,48 @@ mod tests {
                 .check_can_write_variant(preview_feature.snapshot(), &schema)
                 .is_ok()
         );
+    }
+
+    #[cfg(feature = "float16-in-dev")]
+    #[tokio::test]
+    #[serial_test::serial(float16_flag)]
+    async fn test_float16_runtime_toggle_protocol_checker() {
+        struct ResetGuard;
+        impl Drop for ResetGuard {
+            fn drop(&mut self) {
+                set_float16_enabled(true);
+            }
+        }
+        let _guard = ResetGuard;
+
+        let actions = vec![
+            Action::Protocol(
+                ProtocolInner::new(3, 7)
+                    .append_reader_features([TableFeature::Float16Dev])
+                    .append_writer_features([TableFeature::Float16Dev])
+                    .as_kernel(),
+            ),
+            metadata_action(None).into(),
+        ];
+        let snapshot = DeltaTableState::from_actions(actions).await.unwrap();
+        let eager = snapshot.snapshot();
+
+        set_float16_enabled(true);
+        assert!(INSTANCE.can_read_from(eager).is_ok());
+        assert!(INSTANCE.can_write_to(eager).is_ok());
+
+        set_float16_enabled(false);
+        let read_err = INSTANCE.can_read_from(eager).unwrap_err();
+        assert!(matches!(
+            read_err,
+            TransactionError::UnsupportedTableFeatures(features)
+                if features == vec![TableFeature::Float16Dev]
+        ));
+        let write_err = INSTANCE.can_write_to(eager).unwrap_err();
+        assert!(matches!(
+            write_err,
+            TransactionError::UnsupportedTableFeatures(features)
+                if features == vec![TableFeature::Float16Dev]
+        ));
     }
 }
