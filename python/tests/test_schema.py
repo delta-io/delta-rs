@@ -189,6 +189,14 @@ def test_struct_delta_types():
     assert struct_type == StructType.from_arrow(pa_type)
 
 
+def test_struct_type_duplicate_field_names_raise():
+    from deltalake.exceptions import SchemaMismatchError
+
+    fields = [Field("x", "integer"), Field("X", "string")]
+    with pytest.raises(SchemaMismatchError):
+        StructType(fields)
+
+
 @pytest.mark.pyarrow
 def test_delta_field():
     args = [
