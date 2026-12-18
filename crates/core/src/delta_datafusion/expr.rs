@@ -1649,6 +1649,51 @@ mod test {
             assert_eq!(null_check, KernelExpression::column(["name"]).is_null());
         }
 
+        #[rstest::rstest]
+        #[case::space_separator("ts >= '2024-01-05 00:00:00Z'", 1_704_412_800_000_000)]
+        #[case::t_separator("ts >= '2024-01-05T00:00:00Z'", 1_704_412_800_000_000)]
+        #[case::millis("ts >= '2024-01-05T00:00:00.000Z'", 1_704_412_800_000_000)]
+        // Past 2262, so it does not fit in nanoseconds.
+        #[case::far_future("ts >= '9999-12-31 00:00:00Z'", 253_402_214_400_000_000)]
+        #[tokio::test]
+        async fn keeps_timestamp_literal_at_column_precision(
+            #[case] sql: &str,
+            #[case] micros: i64,
+        ) {
+            let session = SessionContext::new();
+            let schema = StructType::try_new(vec![StructField::new(
+                "ts",
+                DataType::Primitive(PrimitiveType::Timestamp),
+                true,
+            )])
+            .unwrap();
+
+            let predicate = parse_sql_predicate_to_kernel(sql, &schema, &session.state()).unwrap();
+
+            let expected = KernelExpression::column(["ts"]).ge(Scalar::Timestamp(micros));
+            assert_eq!(predicate, expected);
+        }
+
+        #[tokio::test]
+        async fn keeps_timestamp_literal_finer_than_column_exact() {
+            let session = SessionContext::new();
+            let schema = StructType::try_new(vec![StructField::new(
+                "ts",
+                DataType::Primitive(PrimitiveType::Timestamp),
+                true,
+            )])
+            .unwrap();
+
+            // Truncating to microseconds would also match 2024-01-05T00:00:00Z. The first
+            // microsecond value at or after the literal matches the same rows.
+            let sql = "ts >= '2024-01-05T00:00:00.000000001Z'";
+            let predicate = parse_sql_predicate_to_kernel(sql, &schema, &session.state()).unwrap();
+
+            let expected =
+                KernelExpression::column(["ts"]).ge(Scalar::Timestamp(1_704_412_800_000_001));
+            assert_eq!(predicate, expected);
+        }
+
         #[tokio::test]
         async fn unknown_column_errors_with_name() {
             let session = SessionContext::new();
