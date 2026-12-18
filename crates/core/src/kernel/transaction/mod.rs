@@ -211,6 +211,11 @@ pub enum TransactionError {
     #[error("{0}")]
     InvalidEncryptionConfig(String),
 
+    /// The commit carries more than one action of a kind the Delta protocol allows once per
+    /// commit.
+    #[error("A commit can carry at most one '{0}' action")]
+    DuplicateAction(&'static str),
+
     /// Error returned when unsupported table features are required
     #[error("Unsupported table features required: {0:?}")]
     UnsupportedTableFeatures(Vec<TableFeature>),

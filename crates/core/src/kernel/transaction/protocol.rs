@@ -294,7 +294,7 @@ impl ProtocolChecker {
         actions: &[Action],
         operation: &DeltaOperation,
     ) -> Result<(), TransactionError> {
-        let commit = CommitActions::new(actions);
+        let commit = CommitActions::try_new(actions)?;
         if let Some(metadata) = commit.metadata {
             check_encryption_feature_kept(metadata.configuration(), commit.protocol)?;
             // No snapshot means version 0: this commit creates the table whatever its
@@ -327,14 +327,12 @@ impl ProtocolChecker {
         actions: &[Action],
         operation: &DeltaOperation,
     ) -> Result<(), TransactionError> {
-        let commit = CommitActions::new(actions);
+        let commit = CommitActions::try_new(actions)?;
         let configuration = commit
             .metadata
             .map_or(snapshot.metadata().configuration(), |m| m.configuration());
         let protocol = commit.protocol.unwrap_or(snapshot.protocol());
-        if commit.metadata.is_some() || commit.protocol.is_some() {
-            check_encryption_feature_kept(configuration, Some(protocol))?;
-        }
+        check_encryption_feature_kept(configuration, Some(protocol))?;
         if let Some(metadata) = commit.metadata {
             // Create-or-replace removes every existing data file, so nothing of the old
             // encryption configuration carries over.
@@ -473,21 +471,27 @@ struct CommitActions<'a> {
 }
 
 impl<'a> CommitActions<'a> {
-    fn new(actions: &'a [Action]) -> Self {
+    /// Fails on a second `protocol` or `metaData` action: the Delta protocol allows one of
+    /// each per commit, and the checks only look at the one gathered here.
+    fn try_new(actions: &'a [Action]) -> Result<Self, TransactionError> {
         let mut commit = Self::default();
         for action in actions {
             match action {
                 Action::Protocol(protocol) => {
-                    commit.protocol.get_or_insert(protocol);
+                    if commit.protocol.replace(protocol).is_some() {
+                        return Err(TransactionError::DuplicateAction("protocol"));
+                    }
                 }
                 Action::Metadata(metadata) => {
-                    commit.metadata.get_or_insert(metadata);
+                    if commit.metadata.replace(metadata).is_some() {
+                        return Err(TransactionError::DuplicateAction("metaData"));
+                    }
                 }
                 Action::Add(_) | Action::Cdc(_) => commit.adds_data_files = true,
                 _ => {}
             }
         }
-        commit
+        Ok(commit)
     }
 }
 
@@ -1448,6 +1452,50 @@ mod tests {
             }
             None => result.unwrap(),
         }
+    }
+
+    /// The checks look at one Protocol and one Metadata action, so a commit carrying a
+    /// second one is refused rather than written with an unchecked action.
+    #[rstest::rstest]
+    #[case::protocol(true, "protocol")]
+    #[case::metadata(false, "metaData")]
+    #[tokio::test]
+    async fn duplicate_protocol_or_metadata_action_is_refused(
+        #[case] duplicate_protocol: bool,
+        #[case] expected: &str,
+        #[values(true, false)] table_exists: bool,
+    ) {
+        let table = crate::DeltaTable::new_in_memory()
+            .create()
+            .with_columns(TestSchemas::simple().fields().cloned())
+            .await
+            .unwrap();
+        let snapshot = table.snapshot().unwrap().snapshot();
+        let protocol = Action::Protocol(snapshot.protocol().clone());
+        let metadata = Action::Metadata(snapshot.metadata().clone());
+        let duplicate = if duplicate_protocol {
+            protocol.clone()
+        } else {
+            metadata.clone()
+        };
+        let actions = [protocol, metadata, duplicate];
+        let create = DeltaOperation::Create {
+            mode: SaveMode::ErrorIfExists,
+            location: url::Url::parse("memory:///").unwrap(),
+            protocol: snapshot.protocol().clone(),
+            metadata: snapshot.metadata().clone(),
+        };
+
+        let result = if table_exists {
+            INSTANCE.can_commit(snapshot, &actions, &create)
+        } else {
+            INSTANCE.can_create(&actions, &create)
+        };
+        let err = result.unwrap_err();
+        assert!(
+            matches!(err, TransactionError::DuplicateAction(action) if action == expected),
+            "{err}"
+        );
     }
 
     /// Create-or-replace is a commit to the existing table like any other: a build that
