@@ -2953,3 +2953,62 @@ async fn test_optimize_compaction_rewrites_deletion_vector_file_without_row_coun
     assert_eq!(sorted_int_values(&optimized).await?, expected_values);
     Ok(())
 }
+
+/// Z-order tags must survive a checkpoint so the skip still fires when the snapshot is
+/// rebuilt from checkpoint parquet instead of JSON commits.
+#[tokio::test]
+async fn test_zorder_second_run_after_checkpoint_is_noop() -> Result<(), Box<dyn Error>> {
+    let tmp_dir = tempfile::tempdir()?;
+    let table_url = url::Url::from_directory_path(tmp_dir.path()).unwrap();
+    let table = DeltaTable::try_from_url(table_url.clone())
+        .await?
+        .write(vec![single_int_batch(vec![5, 1, 3])?])
+        .await?;
+    let table = table
+        .write(vec![single_int_batch(vec![6, 2, 4])?])
+        .with_save_mode(deltalake_core::protocol::SaveMode::Append)
+        .await?;
+
+    let (table, metrics) = table
+        .optimize()
+        .with_type(OptimizeType::ZOrder(vec!["value".to_string()]))
+        .await?;
+    assert_eq!(metrics.num_files_removed, 2);
+    let version = table.version().unwrap();
+
+    deltalake_core::checkpoints::create_checkpoint(&table).await?;
+    // Drop every JSON commit so the next load can only come from the checkpoint.
+    for v in 0..=version {
+        std::fs::remove_file(tmp_dir.path().join(format!("_delta_log/{v:020}.json")))?;
+    }
+
+    let table = open_table(table_url).await?;
+    assert_eq!(table.version(), Some(version));
+    let files = table
+        .get_active_add_actions_by_partitions(&[])
+        .try_collect::<Vec<_>>()
+        .await?;
+    assert!(!files.is_empty());
+    for file in &files {
+        let tags = file.tags().expect("tags survive the checkpoint");
+        assert_eq!(
+            tags.get("ZCUBE_ZORDER_BY").and_then(|v| v.as_deref()),
+            Some("[\"value\"]")
+        );
+        assert_eq!(
+            tags.get("ZCUBE_ZORDER_CURVE").and_then(|v| v.as_deref()),
+            Some("zorder")
+        );
+    }
+
+    let (table, metrics) = table
+        .optimize()
+        .with_type(OptimizeType::ZOrder(vec!["value".to_string()]))
+        .await?;
+    assert_eq!(metrics.num_files_added, 0);
+    assert_eq!(metrics.num_files_removed, 0);
+    assert_eq!(metrics.total_files_skipped, metrics.total_considered_files);
+    assert_eq!(table.version(), Some(version));
+    assert_eq!(sorted_int_values(&table).await?, vec![1, 2, 3, 4, 5, 6]);
+    Ok(())
+}
