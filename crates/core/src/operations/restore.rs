@@ -20,7 +20,6 @@
 //! let (table, metrics) = RestoreBuilder::new(table.object_store(), table.state).with_version_to_restore(1).await?;
 //! ````
 
-use std::cmp::max;
 use std::collections::HashSet;
 use std::ops::BitXor;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -34,14 +33,19 @@ use serde::Serialize;
 
 use crate::kernel::transaction::{CommitBuilder, CommitProperties};
 use crate::kernel::{
-    Action, ActiveAddOptions, Add, AddStatsPolicy, EagerSnapshot, LogicalFileView,
-    ProtocolExt as _, ProtocolInner, Remove, Snapshot, Version, resolve_snapshot,
+    Action, ActiveAddOptions, Add, AddStatsPolicy, EagerSnapshot, LogicalFileView, Remove,
+    Snapshot, Version, resolve_snapshot,
 };
 use crate::logstore::with_operation;
 use crate::logstore::{LogStore, LogStoreRef};
 use crate::protocol::DeltaOperation;
+use crate::table::config::TablePropertiesExt as _;
 use crate::table::state::DeltaTableState;
 use crate::{DeltaResult, DeltaTable, DeltaTableError, ObjectStoreError};
+
+mod protocol;
+
+use protocol::{RestoreProtocolState, resolve_restore_protocol};
 
 /// Errors that can occur during restore
 #[derive(thiserror::Error, Debug)]
@@ -54,6 +58,12 @@ enum RestoreError {
 
     #[error("Find missing file {0} when restore.")]
     MissingDataFile(String),
+
+    #[error("Unsupported protocol version ({0}, {1}) for restore.")]
+    UnsupportedProtocolVersion(i32, i32),
+
+    #[error("Failed to build restored protocol: {0}")]
+    InvalidProtocol(String),
 }
 
 impl From<RestoreError> for DeltaTableError {
@@ -272,35 +282,19 @@ async fn execute(
     };
 
     let mut actions = vec![];
-    let protocol = if protocol_downgrade_allowed {
-        ProtocolInner {
-            min_reader_version: target_snapshot.protocol().min_reader_version(),
-            min_writer_version: target_snapshot.protocol().min_writer_version(),
-            writer_features: if current_snapshot.protocol().min_writer_version() < 7 {
-                None
-            } else {
-                target_snapshot.protocol().writer_features_set()
-            },
-            reader_features: if current_snapshot.protocol().min_reader_version() < 3 {
-                None
-            } else {
-                target_snapshot.protocol().reader_features_set()
-            },
-        }
-    } else {
-        ProtocolInner {
-            min_reader_version: max(
-                target_snapshot.protocol().min_reader_version(),
-                current_snapshot.protocol().min_reader_version(),
-            ),
-            min_writer_version: max(
-                target_snapshot.protocol().min_writer_version(),
-                current_snapshot.protocol().min_writer_version(),
-            ),
-            writer_features: current_snapshot.protocol().writer_features_set(),
-            reader_features: current_snapshot.protocol().reader_features_set(),
-        }
-    };
+    let protocol = resolve_restore_protocol(
+        RestoreProtocolState {
+            protocol: current_snapshot.protocol(),
+            append_only: current_snapshot.table_properties().append_only(),
+            schema: current_snapshot.schema().as_ref(),
+        },
+        RestoreProtocolState {
+            protocol: target_snapshot.protocol(),
+            append_only: target_snapshot.table_properties().append_only(),
+            schema: target_snapshot.schema().as_ref(),
+        },
+        protocol_downgrade_allowed,
+    )?;
     commit_properties
         .app_metadata
         .insert("readVersion".to_owned(), current_snapshot.version().into());
@@ -309,7 +303,7 @@ async fn execute(
         serde_json::to_value(&metrics)?,
     );
 
-    actions.push(Action::Protocol(protocol.as_kernel()));
+    actions.push(Action::Protocol(protocol));
     actions.extend(files_to_add.into_iter().map(Action::Add));
     actions.extend(files_to_remove.into_iter().map(Action::Remove));
     // Add the metadata from the restored version to undo e.g. constraint or field metadata changes
@@ -710,3 +704,6 @@ mod tests {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod protocol_tests;
