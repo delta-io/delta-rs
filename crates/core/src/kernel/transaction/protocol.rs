@@ -335,14 +335,15 @@ impl ProtocolChecker {
         check_encryption_feature_kept(configuration, Some(protocol))?;
         if let Some(metadata) = commit.metadata {
             // Create-or-replace removes every existing data file, so nothing of the old
-            // encryption configuration carries over.
+            // encryption configuration carries over. A hand-built commit may carry the
+            // label and keep files, so the removal is verified.
             let replaces_table = matches!(
                 operation,
                 DeltaOperation::Create {
                     mode: SaveMode::Overwrite,
                     ..
                 }
-            );
+            ) && removes_every_file(snapshot, actions);
             check_encryption_change(
                 snapshot.metadata().configuration(),
                 replaces_table,
@@ -461,6 +462,27 @@ pub static INSTANCE: LazyLock<ProtocolChecker> = LazyLock::new(|| {
     ProtocolChecker::new(reader_features, writer_features)
 });
 
+/// Whether `actions` remove every active file of `snapshot`, as create-or-replace does.
+/// `false` when the snapshot's files are not loaded, since that cannot be verified.
+fn removes_every_file(snapshot: &dyn TableReference, actions: &[Action]) -> bool {
+    let removed: HashSet<&str> = actions
+        .iter()
+        .filter_map(|action| match action {
+            Action::Remove(remove) => Some(remove.path.as_str()),
+            _ => None,
+        })
+        .collect();
+    snapshot
+        .eager_snapshot()
+        .snapshot()
+        .try_materialized_log_data()
+        .is_ok_and(|files| {
+            files
+                .iter()
+                .all(|file| removed.contains(file.path().as_ref()))
+        })
+}
+
 /// What a commit's actions install, gathered in one pass.
 #[derive(Default)]
 struct CommitActions<'a> {
@@ -478,12 +500,14 @@ impl<'a> CommitActions<'a> {
         for action in actions {
             match action {
                 Action::Protocol(protocol) => {
-                    if commit.protocol.replace(protocol).is_some() {
+                    let previous = commit.protocol.replace(protocol);
+                    if previous.is_some() {
                         return Err(TransactionError::DuplicateAction("protocol"));
                     }
                 }
                 Action::Metadata(metadata) => {
-                    if commit.metadata.replace(metadata).is_some() {
+                    let previous = commit.metadata.replace(metadata);
+                    if previous.is_some() {
                         return Err(TransactionError::DuplicateAction("metaData"));
                     }
                 }
@@ -1452,6 +1476,110 @@ mod tests {
             }
             None => result.unwrap(),
         }
+    }
+
+    /// A commit labelled create-or-replace may set encryption on a plaintext table only if
+    /// it removes every data file: an empty table has none, so no Remove action is needed.
+    #[rstest::rstest]
+    #[case::allow_on_empty_table_without_removes(false, false, None)]
+    #[case::allow_when_every_file_is_removed(true, true, None)]
+    #[case::fail_when_a_file_is_kept(
+        true,
+        false,
+        Some("only be configured when a table is created")
+    )]
+    #[tokio::test]
+    async fn create_or_replace_label_must_remove_every_file(
+        #[case] table_has_file: bool,
+        #[case] removes_file: bool,
+        #[case] expected_error: Option<&str>,
+    ) {
+        use crate::kernel::MetadataExt as _;
+
+        let mut builder = crate::DeltaTable::new_in_memory()
+            .create()
+            .with_columns(TestSchemas::simple().fields().cloned());
+        if table_has_file {
+            builder = builder.with_actions([Action::Add(Add {
+                path: "plain.parquet".to_string(),
+                data_change: true,
+                ..Default::default()
+            })]);
+        }
+        let table = builder.await.unwrap();
+        let snapshot = table.snapshot().unwrap().snapshot();
+        let encrypted_table = encrypted_table().await;
+        let protocol = encrypted_table.snapshot().unwrap().protocol().clone();
+        let encrypted = snapshot
+            .metadata()
+            .clone()
+            .add_config_key(
+                TableProperty::EncryptionKmsId.as_ref().to_string(),
+                "kms".to_string(),
+            )
+            .unwrap()
+            .add_config_key(
+                TableProperty::EncryptionFooterKey.as_ref().to_string(),
+                "fk".to_string(),
+            )
+            .unwrap();
+        let create = DeltaOperation::Create {
+            mode: SaveMode::Overwrite,
+            location: url::Url::parse("memory:///").unwrap(),
+            protocol: protocol.clone(),
+            metadata: encrypted.clone(),
+        };
+        let mut actions = vec![Action::Protocol(protocol), Action::Metadata(encrypted)];
+        if removes_file {
+            actions.push(Action::Remove(Remove {
+                path: "plain.parquet".to_string(),
+                data_change: true,
+                ..Default::default()
+            }));
+        }
+
+        let result = INSTANCE.can_commit(snapshot, &actions, &create);
+        match expected_error {
+            Some(expected) => {
+                let err = result.unwrap_err().to_string();
+                assert!(err.contains(expected), "{err}");
+            }
+            None => result.unwrap(),
+        }
+    }
+
+    /// Create-or-replace of an empty plaintext table commits no Remove action and can
+    /// still set encryption.
+    #[tokio::test]
+    async fn create_or_replace_sets_encryption_on_an_empty_table() {
+        use crate::operations::create::CreateBuilder;
+
+        let table = crate::DeltaTable::new_in_memory()
+            .create()
+            .with_columns(TestSchemas::simple().fields().cloned())
+            .await
+            .unwrap();
+
+        let replaced = CreateBuilder::new()
+            .with_log_store(table.log_store())
+            .with_columns(TestSchemas::simple().fields().cloned())
+            .with_save_mode(SaveMode::Overwrite)
+            .with_configuration_property(TableProperty::EncryptionKmsId, Some("test-kms"))
+            .with_configuration_property(TableProperty::EncryptionFooterKey, Some("fk"))
+            .await
+            .unwrap();
+        let state = replaced.snapshot().unwrap();
+        assert_eq!(state.version(), 1);
+        assert!(EncryptionConfig::is_configured(
+            state.metadata().configuration()
+        ));
+        let commit = table
+            .log_store()
+            .read_commit_entry(1)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(!String::from_utf8_lossy(&commit).contains("\"remove\""));
     }
 
     /// The checks look at one Protocol and one Metadata action, so a commit carrying a
