@@ -31,7 +31,6 @@ use arrow::datatypes::SchemaRef;
 use datafusion::catalog::Session;
 use datafusion::execution::context::{SessionContext, SessionState};
 use delta_kernel::expressions::Scalar;
-use delta_kernel::table_features::ColumnMappingMode;
 use futures::future::BoxFuture;
 use futures::stream::BoxStream;
 use futures::{Future, StreamExt, TryStreamExt};
@@ -46,13 +45,14 @@ use tracing::*;
 use crate::datafile::DeltaWriterProperties;
 use crate::datafile::properties::OPTIMIZE_PARQUET_PROPERTIES;
 use crate::datafile::writer::{
-    ArrowWriterOptions, PartitionWriter, PartitionWriterConfig, UploadBudget,
+    ArrowWriterOptions, PartitionWriter, PartitionWriterConfig, UploadBudget, random_prefix,
 };
+use crate::delta_datafusion::ColumnMappingState;
 use crate::delta_datafusion::{
     DeltaScanConfig, DeltaScanNext, SessionFallbackPolicy, SessionResolveContext,
     create_session_state_with_spill_config, resolve_session_state, update_datafusion_session,
 };
-use crate::errors::{ColumnMappingOperation, DeltaResult, DeltaTableError};
+use crate::errors::{DeltaResult, DeltaTableError};
 use crate::kernel::transaction::{CommitBuilder, CommitProperties, DEFAULT_RETRIES, PROTOCOL};
 use crate::kernel::{Action, Add, DataType, PartitionsExt, Remove, StructType, Version};
 use crate::kernel::{EagerSnapshot, LogicalFileView, resolve_snapshot};
@@ -467,12 +467,6 @@ impl<'a> std::future::IntoFuture for OptimizeBuilder<'a> {
                 return Err(catalog_managed_maintenance_error("OPTIMIZE"));
             }
 
-            if snapshot.table_configuration().column_mapping_mode() != ColumnMappingMode::None {
-                return Err(DeltaTableError::unsupported_column_mapping(
-                    ColumnMappingOperation::Write,
-                    "OPTIMIZE",
-                ));
-            }
             PROTOCOL.can_write_to(&snapshot)?;
 
             let writer_properties = this.writer_properties;
@@ -654,8 +648,10 @@ impl PlannerStats {
 /// Parameters passed to individual merge tasks
 #[derive(Debug)]
 pub struct MergeTaskParameters {
-    /// Schema of written files
+    /// Schema of the batches the rewrite scan produces, with logical column names
     file_schema: SchemaRef,
+    /// Maps the batches to the physical names and field ids of a column mapped table
+    column_mapping: Option<ColumnMappingState>,
     /// How the written files are encoded; the target file size is set per task
     writer_properties: DeltaWriterProperties,
     /// Input parameters for the optimize operation
@@ -761,15 +757,29 @@ impl MergePlan {
         } else {
             Some(task_parameters.input_parameters.target_size)
         };
+        let written_schema = match &task_parameters.column_mapping {
+            Some(state) => state.physical_schema(&task_parameters.file_schema),
+            None => task_parameters.file_schema.clone(),
+        };
+        // Files of a column mapped table go under a random prefix, as its writers do, which keeps
+        // the physical column names of the partitions out of the paths
+        let prefix = match &task_parameters.column_mapping {
+            Some(state) => Some(object_store::path::Path::parse(format!(
+                "{}/{}",
+                random_prefix(state.random_prefix_length()),
+                partition_values.hive_partition_path()
+            ))?),
+            None => None,
+        };
         let writer_config = PartitionWriterConfig::try_new(
-            task_parameters.file_schema.clone(),
+            written_schema,
             partition_values.clone(),
             task_parameters
                 .writer_properties
                 .clone()
                 .with_target_file_size(target_file_size),
             None,
-            None,
+            prefix,
         )?
         .with_upload_budget(task_parameters.upload_budget.clone());
         let mut writer = PartitionWriter::try_with_config(object_store, writer_config)?;
@@ -785,6 +795,9 @@ impl MergePlan {
                 false,
                 true,
             )?;
+            if let Some(state) = &task_parameters.column_mapping {
+                batch = state.transform_batch(&batch)?;
+            }
             partial_metrics.num_batches += 1;
             writer.write(&batch).await?;
         }
@@ -1180,6 +1193,7 @@ async fn create_merge_plan_with_deleted_rows_ratio(
         planner_stats,
         task_parameters: Arc::new(MergeTaskParameters {
             file_schema,
+            column_mapping: ColumnMappingState::from_table_config(snapshot.table_configuration()),
             writer_properties: writer_properties
                 .apply_table_stats(snapshot.table_configuration())
                 .apply_table_format(snapshot.table_configuration())?,
@@ -1364,8 +1378,11 @@ async fn build_compaction_plan(
         let file = file?;
         metrics.total_considered_files += 1;
         let object_meta = ObjectMeta::try_from(&file)?;
-        let partition_values =
-            file.full_partition_values(partition_columns, table_schema.as_ref())?;
+        let partition_values = file.full_partition_values(
+            partition_columns,
+            table_schema.as_ref(),
+            snapshot.table_configuration().column_mapping_mode(),
+        )?;
         let partition_path = partition_values.hive_partition_path();
         let entry = partition_files
             .entry(partition_path)
@@ -1501,7 +1518,11 @@ async fn build_zorder_plan(
     let mut file_stream = snapshot.file_views(log_store, predicate);
     while let Some(file) = file_stream.next().await {
         let file = file?;
-        let partition_values = file.full_partition_values(partition_keys, table_schema.as_ref())?;
+        let partition_values = file.full_partition_values(
+            partition_keys,
+            table_schema.as_ref(),
+            snapshot.table_configuration().column_mapping_mode(),
+        )?;
         metrics.total_considered_files += 1;
         partition_files
             .entry(partition_values.hive_partition_path())

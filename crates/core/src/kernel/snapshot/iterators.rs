@@ -13,6 +13,8 @@ use delta_kernel::expressions::{Scalar, StructData};
 use delta_kernel::scan::scan_row_schema;
 use delta_kernel::schema::DataType;
 #[cfg(any(test, feature = "datafusion"))]
+use delta_kernel::table_features::ColumnMappingMode;
+#[cfg(any(test, feature = "datafusion"))]
 use indexmap::IndexMap;
 use object_store::ObjectMeta;
 use object_store::path::Path;
@@ -251,15 +253,19 @@ impl LogicalFileView {
 
     /// Builds the complete typed partition tuple in table metadata order.
     #[cfg(feature = "datafusion")]
+    /// The typed partition values of the file, keyed by the physical names of the partition columns
+    /// (as they are in the log) under column mapping.
     pub(crate) fn full_partition_values(
         &self,
         partition_columns: &[String],
         table_schema: &StructType,
+        mode: ColumnMappingMode,
     ) -> DeltaResult<IndexMap<String, Scalar>> {
-        typed_partition_values_from_raw_map(
+        typed_partition_values_from_raw_map_mapped(
             &self.partition_values_map(),
             partition_columns,
             table_schema,
+            mode,
         )
     }
 
@@ -375,6 +381,21 @@ fn typed_partition_values_from_raw_map(
     partition_columns: &[String],
     table_schema: &StructType,
 ) -> DeltaResult<IndexMap<String, Scalar>> {
+    typed_partition_values_from_raw_map_mapped(
+        raw_partition_values,
+        partition_columns,
+        table_schema,
+        ColumnMappingMode::None,
+    )
+}
+
+#[cfg(any(test, feature = "datafusion"))]
+fn typed_partition_values_from_raw_map_mapped(
+    raw_partition_values: &HashMap<String, Option<String>>,
+    partition_columns: &[String],
+    table_schema: &StructType,
+    mode: ColumnMappingMode,
+) -> DeltaResult<IndexMap<String, Scalar>> {
     let mut partition_values = IndexMap::with_capacity(partition_columns.len());
 
     for column in partition_columns {
@@ -388,7 +409,8 @@ fn typed_partition_values_from_raw_map(
                 msg: format!("Partition column '{column}' is not a primitive type"),
             }
         })?;
-        let scalar = match raw_partition_values.get(column) {
+        let physical = field.physical_name(mode);
+        let scalar = match raw_partition_values.get(physical) {
             Some(Some(raw)) => primitive_type.parse_scalar(raw.as_str())?,
             Some(None) => Scalar::Null(field.data_type().clone()),
             None => {
@@ -400,7 +422,7 @@ fn typed_partition_values_from_raw_map(
             }
         };
 
-        partition_values.insert(column.clone(), scalar);
+        partition_values.insert(physical.to_string(), scalar);
     }
 
     Ok(partition_values)
