@@ -194,6 +194,28 @@ def _new_column_mapping_table(tmp_path: pathlib.Path, configuration=None) -> str
     return table_uri
 
 
+def test_create_overwrite_with_column_mapped_schema(tmp_path: pathlib.Path):
+    """Overwriting a table with the schema read from a column-mapped table keeps the column ids
+    and physical names when column mapping stays enabled."""
+    table_uri = _new_column_mapping_table(tmp_path)
+    schema = DeltaTable(table_uri).schema()
+
+    table = DeltaTable.create(
+        table_uri,
+        schema=schema,
+        mode="overwrite",
+        configuration={"delta.columnMapping.mode": "name"},
+    )
+
+    assert table.schema() == schema
+    assert table.metadata().configuration["delta.columnMapping.maxColumnId"] == "2"
+
+    write_deltalake(table_uri, _cm_data(["BMS"], ["New Customer"]), mode="append")
+    assert _cm_read(table_uri, '"Super Name"') == [
+        {"Company Very Short": "BMS", "Super Name": "New Customer"},
+    ]
+
+
 def _assert_column_mapping_feature(table_uri: str) -> None:
     protocol = DeltaTable(table_uri).protocol()
     assert (protocol.min_reader_version, protocol.min_writer_version) == (3, 7)
