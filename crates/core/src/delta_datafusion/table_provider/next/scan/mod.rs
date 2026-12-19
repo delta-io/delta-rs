@@ -70,7 +70,9 @@ use deltalake_kernel_executor::query::scan::expr_adapter::{
 };
 use futures::{Stream, StreamExt as _, TryStreamExt as _, future::ready};
 use itertools::Itertools as _;
-use object_store::ObjectMeta;
+use object_store::path::Path;
+use object_store::prefix::PrefixStore;
+use object_store::{ObjectMeta, ObjectStore};
 use parquet::arrow::RowNumber;
 use parquet::file::metadata::{PageIndexPolicy, ParquetMetaData};
 use tracing::debug;
@@ -559,16 +561,29 @@ async fn get_data_scan_plan(
     let has_deletion_vectors = !dvs.is_empty();
     let mut partition_stats = HashMap::new();
     let log_counts: Vec<_> = files.iter().map(|file| file.num_records).collect();
+    // One copy of the table prefix. File locations under this store drop it.
+    let table_prefix = table_store_prefix(scan_plan.scan.table_root())?;
 
     // Convert files into DataFusion `PartitionedFile`s grouped by object store.
     // Create one `DataSourceExec` plan for each store.
     // Add a compact scan file id as a partition value for file correlation.
     // The exec maps that id back to the public file path only when the file column is projected.
+    // Paths under the table store are root-relative; other stores keep full paths (#4521).
     let to_store_file = |(file_index, f): (usize, ScanFileContext)| {
         if let Some(part_stata) = &f.partitions {
             update_partition_stats(part_stata, &f.stats, &mut partition_stats)?;
         }
         let mut partitioned_file = to_partitioned_file(&f.meta)?;
+        let root_relative = if let Some(relative) = relativize_scan_location(
+            table_prefix.as_ref(),
+            &f.meta.location,
+            &partitioned_file.object_meta.location,
+        ) {
+            partitioned_file.object_meta.location = relative;
+            true
+        } else {
+            false
+        };
         let file_value = wrap_file_id_value(compact_internal_file_id(file_index));
         // NOTE: `PartitionedFile::with_statistics` appends exact stats for partition columns based
         // on `partition_values`, so partition values must be set first.
@@ -586,7 +601,11 @@ async fn get_data_scan_plan(
                 .reserve_exact(partitioned_file.partition_values.len());
             partitioned_file = partitioned_file.with_statistics(Arc::new(stats));
         }
-        Ok::<_, DataFusionError>((f.meta.location.as_object_store_url(), partitioned_file))
+        Ok::<_, DataFusionError>((
+            f.meta.location.as_object_store_url(),
+            root_relative,
+            partitioned_file,
+        ))
     };
 
     let partitioned_files = files
@@ -595,7 +614,8 @@ async fn get_data_scan_plan(
         .map(to_store_file)
         .try_collect::<_, Vec<_>, _>()?;
 
-    let mut dv_metadata_caches: HashMap<ObjectStoreUrl, Arc<FileMetadataCache>> = HashMap::new();
+    let mut dv_metadata_caches: HashMap<(ObjectStoreUrl, bool), Arc<FileMetadataCache>> =
+        HashMap::new();
     let mut uses_dv_cache = vec![false; partitioned_files.len()];
 
     let dv_state = if has_deletion_vectors {
@@ -612,17 +632,18 @@ async fn get_data_scan_plan(
         let mut entries = HashMap::new();
         let mut identities = PhysicalFileIdentityMap::new();
         let mut footer_tasks = Vec::new();
-        for (index, (store_url, file)) in partitioned_files.iter().enumerate() {
+        for (index, (store_url, root_relative, file)) in partitioned_files.iter().enumerate() {
             let id = compact_internal_file_id(index);
             let mask = masks.remove(&id);
             if let Some(mask) = mask {
                 uses_dv_cache[index] = true;
                 dv_metadata_caches
-                    .entry(store_url.clone())
+                    .entry((store_url.clone(), *root_relative))
                     .or_insert_with(|| Arc::new(DefaultCache::new(usize::MAX)));
                 footer_tasks.push((
                     id.clone(),
                     store_url.clone(),
+                    *root_relative,
                     file.object_meta.clone(),
                     log_counts[index],
                     mask,
@@ -648,35 +669,41 @@ async fn get_data_scan_plan(
             return plan_err!("Deletion vector was loaded for an unselected file");
         }
         let loaded = futures::stream::iter(footer_tasks)
-            .map(|(id, store_url, object_meta, log_count, mask)| {
-                let cache = Arc::clone(
-                    dv_metadata_caches
-                        .get(&store_url)
-                        .expect("selected store must have a scan-local metadata cache"),
-                );
-                async move {
-                    let store = session.runtime_env().object_store(&store_url)?;
-                    let metadata = DFParquetMetadata::new(store.as_ref(), &object_meta)
-                        .with_file_metadata_cache(Some(cache))
-                        .with_page_index_policy(Some(PageIndexPolicy::Skip))
-                        .fetch_metadata()
-                        .await?;
-                    let count = validate_dv_parquet_metadata(
-                        &metadata,
-                        log_count,
-                        mask.len(),
-                        &id,
-                        file_id_name,
-                    )?;
-                    Ok::<_, DataFusionError>((
-                        id,
-                        exec::DeletionVectorEntry {
-                            keep_mask: Some(mask),
-                            row_count: Some(count),
-                        },
-                    ))
-                }
-            })
+            .map(
+                |(id, store_url, root_relative, object_meta, log_count, mask)| {
+                    let cache = Arc::clone(
+                        dv_metadata_caches
+                            .get(&(store_url.clone(), root_relative))
+                            .expect("selected store must have a scan-local metadata cache"),
+                    );
+                    let prefix = root_relative
+                        .then(|| table_prefix.as_ref().map(|root| root.prefix.clone()))
+                        .flatten();
+                    async move {
+                        let store = session.runtime_env().object_store(&store_url)?;
+                        let store = with_store_prefix(store, prefix.as_ref());
+                        let metadata = DFParquetMetadata::new(store.as_ref(), &object_meta)
+                            .with_file_metadata_cache(Some(cache))
+                            .with_page_index_policy(Some(PageIndexPolicy::Skip))
+                            .fetch_metadata()
+                            .await?;
+                        let count = validate_dv_parquet_metadata(
+                            &metadata,
+                            log_count,
+                            mask.len(),
+                            &id,
+                            file_id_name,
+                        )?;
+                        Ok::<_, DataFusionError>((
+                            id,
+                            exec::DeletionVectorEntry {
+                                keep_mask: Some(mask),
+                                row_count: Some(count),
+                            },
+                        ))
+                    }
+                },
+            )
             .buffer_unordered(8)
             .try_collect::<Vec<_>>()
             .await?;
@@ -692,17 +719,22 @@ async fn get_data_scan_plan(
     let files_by_store = partitioned_files
         .into_iter()
         .zip(uses_dv_cache)
-        .map(|((store, file), uses_dv_cache)| ((store, uses_dv_cache), file))
+        .map(|((store, root_relative, file), uses_dv_cache)| {
+            ((store, root_relative, uses_dv_cache), file)
+        })
         .into_group_map()
         .into_iter()
-        .map(|((store, uses_dv_cache), files)| {
+        .map(|((store, root_relative, uses_dv_cache), files)| {
             let cache = uses_dv_cache.then(|| {
                 dv_metadata_caches
-                    .get(&store)
+                    .get(&(store.clone(), root_relative))
                     .expect("DV store must have a scan-local metadata cache")
                     .clone()
             });
-            (store, files, has_deletion_vectors, cache)
+            let prefix = root_relative
+                .then(|| table_prefix.as_ref().map(|root| root.prefix.clone()))
+                .flatten();
+            (store, files, has_deletion_vectors, cache, prefix)
         });
 
     // TODO(roeap); not sure exactly how row tracking is implemented in kernel right now
@@ -794,7 +826,51 @@ type FilesByStore = (
     Vec<PartitionedFile>,
     bool,
     Option<Arc<FileMetadataCache>>,
+    // Table-root prefix to apply when file locations are root-relative.
+    Option<Path>,
 );
+
+/// The table root inside its object store, when the table is not the store root.
+struct TableStorePrefix {
+    url: ObjectStoreUrl,
+    prefix: Path,
+}
+
+fn table_store_prefix(table_root: &Url) -> Result<Option<TableStorePrefix>> {
+    let prefix = crate::logstore::object_store_path(table_root)
+        .map_err(|err| DataFusionError::External(Box::new(err)))?;
+    if prefix.is_root() {
+        return Ok(None);
+    }
+    Ok(Some(TableStorePrefix {
+        url: table_root.as_object_store_url(),
+        prefix,
+    }))
+}
+
+/// `location` with the table prefix removed, when `file_url` is a file in that store.
+fn relativize_scan_location(
+    root: Option<&TableStorePrefix>,
+    file_url: &Url,
+    location: &Path,
+) -> Option<Path> {
+    let root = root?;
+    if file_url.as_object_store_url() != root.url {
+        return None;
+    }
+    let mut parts = location.prefix_match(&root.prefix)?;
+    let first = parts.next()?;
+    let mut relative = Path::default();
+    relative.extend(std::iter::once(first).chain(parts));
+    Some(relative)
+}
+
+fn with_store_prefix(store: Arc<dyn ObjectStore>, prefix: Option<&Path>) -> Arc<dyn ObjectStore> {
+    match prefix {
+        Some(prefix) => Arc::new(PrefixStore::new(store, prefix.clone())),
+        None => store,
+    }
+}
 
 fn compact_internal_file_id(file_index: usize) -> String {
     file_index.to_string()
@@ -975,8 +1051,11 @@ async fn get_read_plan(
     let parquet_predicate_df_schema = parquet_predicate_schema.clone().to_dfschema()?;
     let adapter_factory = Arc::new(DeltaPhysicalExprAdapterFactory);
 
-    for (store_url, files, has_deletion_vectors, scan_cache) in files_by_store.into_iter() {
-        let store = state.runtime_env().object_store(&store_url)?;
+    for (store_url, files, has_deletion_vectors, scan_cache, path_prefix) in files_by_store {
+        let store = with_store_prefix(
+            state.runtime_env().object_store(&store_url)?,
+            path_prefix.as_ref(),
+        );
         let metadata_cache = scan_cache
             .unwrap_or_else(|| state.runtime_env().cache_manager.get_file_metadata_cache());
         let reader_factory = Arc::new(CachedParquetFileReaderFactory::new(store, metadata_cache));
@@ -1218,6 +1297,8 @@ impl SchemaAdapter {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use arrow::array::AsArray;
     use arrow_array::Array;
     use arrow_array::{
@@ -1227,7 +1308,7 @@ mod tests {
     use arrow_schema::{ArrowError, DataType, Field, Fields, Schema};
     use datafusion::{
         error::DataFusionError,
-        physical_plan::collect,
+        physical_plan::{ExecutionPlan, collect},
         prelude::{col, lit},
     };
     use delta_kernel::FileMeta;
@@ -1903,7 +1984,13 @@ mod tests {
         file.partition_values
             .push(wrap_file_id_value("memory:///test_data.parquet"));
 
-        let files_by_store = vec![(store_url.as_object_store_url(), vec![file], false, None)];
+        let files_by_store = vec![(
+            store_url.as_object_store_url(),
+            vec![file],
+            false,
+            None,
+            None,
+        )];
 
         let file_id_field =
             crate::delta_datafusion::file_id::file_id_field(Some(FILE_ID_COLUMN_DEFAULT));
@@ -2031,7 +2118,13 @@ mod tests {
         file.partition_values
             .push(wrap_file_id_value("memory:///test_data.parquet"));
 
-        let files_by_store = vec![(store_url.as_object_store_url(), vec![file], false, None)];
+        let files_by_store = vec![(
+            store_url.as_object_store_url(),
+            vec![file],
+            false,
+            None,
+            None,
+        )];
 
         let file_id_field =
             crate::delta_datafusion::file_id::file_id_field(Some(FILE_ID_COLUMN_DEFAULT));
@@ -2256,8 +2349,20 @@ mod tests {
             .push(wrap_file_id_value("second:///test_data.parquet"));
 
         let files_by_store = vec![
-            (store_url_1.as_object_store_url(), vec![file_1], false, None),
-            (store_url_2.as_object_store_url(), vec![file_2], false, None),
+            (
+                store_url_1.as_object_store_url(),
+                vec![file_1],
+                false,
+                None,
+                None,
+            ),
+            (
+                store_url_2.as_object_store_url(),
+                vec![file_2],
+                false,
+                None,
+                None,
+            ),
         ];
 
         let file_id_field =
@@ -2322,7 +2427,13 @@ mod tests {
         file.partition_values
             .push(wrap_file_id_value("memory:///test_data.parquet"));
 
-        let files_by_store = vec![(store_url.as_object_store_url(), vec![file], false, None)];
+        let files_by_store = vec![(
+            store_url.as_object_store_url(),
+            vec![file],
+            false,
+            None,
+            None,
+        )];
 
         let file_id_field =
             crate::delta_datafusion::file_id::file_id_field(Some(FILE_ID_COLUMN_DEFAULT));
@@ -2386,7 +2497,13 @@ mod tests {
         file.partition_values
             .push(wrap_file_id_value("memory:///test_rewrite_failure.parquet"));
 
-        let files_by_store = vec![(store_url.as_object_store_url(), vec![file], false, None)];
+        let files_by_store = vec![(
+            store_url.as_object_store_url(),
+            vec![file],
+            false,
+            None,
+            None,
+        )];
 
         let file_id_field =
             crate::delta_datafusion::file_id::file_id_field(Some(FILE_ID_COLUMN_DEFAULT));
@@ -2463,7 +2580,13 @@ mod tests {
         file.partition_values
             .push(wrap_file_id_value("memory:///test_view_literal.parquet"));
 
-        let files_by_store = vec![(store_url.as_object_store_url(), vec![file], false, None)];
+        let files_by_store = vec![(
+            store_url.as_object_store_url(),
+            vec![file],
+            false,
+            None,
+            None,
+        )];
 
         let file_id_field =
             crate::delta_datafusion::file_id::file_id_field(Some(FILE_ID_COLUMN_DEFAULT));
@@ -2537,7 +2660,13 @@ mod tests {
         file.partition_values
             .push(wrap_file_id_value("memory:///test_sql_literal.parquet"));
 
-        let files_by_store = vec![(store_url.as_object_store_url(), vec![file], false, None)];
+        let files_by_store = vec![(
+            store_url.as_object_store_url(),
+            vec![file],
+            false,
+            None,
+            None,
+        )];
 
         let file_id_field =
             crate::delta_datafusion::file_id::file_id_field(Some(FILE_ID_COLUMN_DEFAULT));
@@ -2612,7 +2741,13 @@ mod tests {
             "memory:///test_column_mapping_pushdown.parquet",
         ));
 
-        let files_by_store = vec![(store_url.as_object_store_url(), vec![file], false, None)];
+        let files_by_store = vec![(
+            store_url.as_object_store_url(),
+            vec![file],
+            false,
+            None,
+            None,
+        )];
 
         let file_id_field =
             crate::delta_datafusion::file_id::file_id_field(Some(FILE_ID_COLUMN_DEFAULT));
@@ -2699,7 +2834,13 @@ mod tests {
         file.partition_values
             .push(wrap_file_id_value("memory:///test_binary_view.parquet"));
 
-        let files_by_store = vec![(store_url.as_object_store_url(), vec![file], false, None)];
+        let files_by_store = vec![(
+            store_url.as_object_store_url(),
+            vec![file],
+            false,
+            None,
+            None,
+        )];
 
         let file_id_field =
             crate::delta_datafusion::file_id::file_id_field(Some(FILE_ID_COLUMN_DEFAULT));
@@ -2739,6 +2880,159 @@ mod tests {
         assert_eq!(batches[0].num_columns(), 3);
         assert_eq!(batches[0].schema().field(2).name(), FILE_ID_COLUMN_DEFAULT);
 
+        Ok(())
+    }
+
+    /// Long object-store roots must not be copied into every planned file.
+    ///
+    /// DataFusion reads through the store registered for the table, so object
+    /// locations only need the path relative to that store. Public `file_id`
+    /// values stay fully qualified.
+    const LONG_STORE_ROOT: &str = "very/long/object/store/root/table";
+
+    fn planned_object_locations(plan: &Arc<dyn ExecutionPlan>) -> Vec<String> {
+        let mut locations = Vec::new();
+        collect_planned_object_locations(plan, &mut locations);
+        locations
+    }
+
+    fn collect_planned_object_locations(
+        plan: &Arc<dyn ExecutionPlan>,
+        locations: &mut Vec<String>,
+    ) {
+        use datafusion_datasource::{file_scan_config::FileScanConfig, source::DataSourceExec};
+
+        if let Some(exec) = plan.downcast_ref::<DataSourceExec>()
+            && let Some(config) = exec.data_source().downcast_ref::<FileScanConfig>()
+        {
+            for group in config.file_groups.iter() {
+                for file in group.files() {
+                    locations.push(file.object_meta.location.to_string());
+                }
+            }
+        }
+        for child in plan.children() {
+            collect_planned_object_locations(child, locations);
+        }
+    }
+
+    #[tokio::test]
+    async fn planned_files_drop_repeated_object_store_root() -> TestResult {
+        use arrow::datatypes::UInt16Type;
+
+        use crate::kernel::{DataType as DeltaType, PrimitiveType, StructField};
+        use crate::protocol::SaveMode;
+
+        let table_url = Url::parse(&format!("memory:///{LONG_STORE_ROOT}/"))?;
+        let mut table = crate::DeltaTableBuilder::from_url(table_url)?.build()?;
+        table = table
+            .create()
+            .with_columns([StructField::new(
+                "id",
+                DeltaType::Primitive(PrimitiveType::Integer),
+                false,
+            )])
+            .await?;
+
+        let arrow_schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int32, false)]));
+        for id in [1, 2] {
+            let batch = RecordBatch::try_new(
+                Arc::clone(&arrow_schema),
+                vec![Arc::new(Int32Array::from(vec![id]))],
+            )?;
+            table = table
+                .write(vec![batch])
+                .with_save_mode(SaveMode::Append)
+                .await?;
+        }
+
+        let provider = table.table_provider().with_file_column("file_id").await?;
+        let session = Arc::new(create_session().into_inner());
+        let plan = provider.scan(&session.state(), None, &[], None).await?;
+        let locations = planned_object_locations(&plan);
+        let batches = collect(plan, session.task_ctx()).await?;
+
+        let rows: usize = batches.iter().map(|batch| batch.num_rows()).sum();
+        assert_eq!(rows, 2, "both files should still be readable");
+        let mut saw_public_file_id = false;
+        for batch in &batches {
+            let file_ids = batch.column(1);
+            let values: Vec<Option<&str>> =
+                if let Some(dict) = file_ids.as_dictionary_opt::<UInt16Type>() {
+                    let strings = dict.values().as_string::<i32>();
+                    dict.keys()
+                        .iter()
+                        .map(|key| key.map(|key| strings.value(key as usize)))
+                        .collect()
+                } else if let Some(array) = file_ids.as_string_view_opt() {
+                    array.iter().collect()
+                } else if let Some(array) = file_ids.as_string_opt::<i32>() {
+                    array.iter().collect()
+                } else {
+                    panic!(
+                        "file_id column should be a string, got {}",
+                        file_ids.data_type()
+                    );
+                };
+            for value in values.into_iter().flatten() {
+                assert!(
+                    value.contains(LONG_STORE_ROOT),
+                    "public file_id should keep the fully qualified path, got {value}"
+                );
+                saw_public_file_id = true;
+            }
+        }
+        assert!(saw_public_file_id, "expected public file_id values");
+
+        assert!(
+            !locations.is_empty(),
+            "scan plan should expose one object location per file"
+        );
+        for location in &locations {
+            assert!(
+                !location.contains(LONG_STORE_ROOT),
+                "planned object path repeats the object store root: {location}"
+            );
+            assert!(
+                location.ends_with(".parquet"),
+                "planned object path should stay a data file path, got {location}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn scan_locations_keep_paths_outside_the_table_store() -> TestResult {
+        let table = Url::parse("s3://bucket/very/long/object/store/root/table/")?;
+        let root = table_store_prefix(&table)?;
+        assert_eq!(
+            root.as_ref().map(|root| root.prefix.as_ref()),
+            Some("very/long/object/store/root/table")
+        );
+
+        let under_table =
+            Url::parse("s3://bucket/very/long/object/store/root/table/year=2024/part-000.parquet")?;
+        let under_path = Path::from_url_path(under_table.path())?;
+        let relative = relativize_scan_location(root.as_ref(), &under_table, &under_path)
+            .expect("file under the table root");
+        assert_eq!(relative.as_ref(), "year=2024/part-000.parquet");
+
+        let other_bucket = Url::parse("s3://other/warehouse/part-000.parquet")?;
+        let other_path = Path::from_url_path(other_bucket.path())?;
+        assert!(
+            relativize_scan_location(root.as_ref(), &other_bucket, &other_path).is_none(),
+            "a file in another bucket keeps its store path"
+        );
+
+        let same_bucket = Url::parse("s3://bucket/other/prefix/part-000.parquet")?;
+        let same_path = Path::from_url_path(same_bucket.path())?;
+        assert!(
+            relativize_scan_location(root.as_ref(), &same_bucket, &same_path).is_none(),
+            "a file outside the table prefix keeps its full store path"
+        );
+
+        let store_root = Url::parse("memory:///")?;
+        assert!(table_store_prefix(&store_root)?.is_none());
         Ok(())
     }
 }
