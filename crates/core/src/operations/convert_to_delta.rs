@@ -1046,6 +1046,40 @@ mod tests {
             .expect_err("The given location is already a delta table location. Should error");
     }
 
+    #[tokio::test]
+    async fn test_convert_rejects_encryption_properties() {
+        let temp_dir = tempdir().expect("Failed to create a temp directory");
+        let schema = Arc::new(ArrowSchema::new(vec![ArrowField::new(
+            "id",
+            ArrowDataType::Int32,
+            true,
+        )]));
+        let batch = RecordBatch::try_new(schema.clone(), vec![Arc::new(Int32Array::from(vec![1]))])
+            .unwrap();
+        let file = File::create(temp_dir.path().join("part-0.parquet")).unwrap();
+        let mut writer = ArrowWriter::try_new(file, schema, None).unwrap();
+        writer.write(&batch).unwrap();
+        writer.close().unwrap();
+
+        let err = ConvertToDeltaBuilder::new()
+            .with_location(temp_dir.path().to_str().unwrap())
+            .with_configuration([
+                (
+                    "delta.encryption.kms_id".to_string(),
+                    Some("kms".to_string()),
+                ),
+                (
+                    "delta.encryption.footer_key".to_string(),
+                    Some("fk".to_string()),
+                ),
+            ])
+            .await
+            .expect_err("Converting with encryption properties should error")
+            .to_string();
+        assert!(err.contains("existing data files"), "{err}");
+        assert!(!temp_dir.path().join("_delta_log").exists());
+    }
+
     #[test]
     fn test_partition_strategy_from_str() {
         assert!(matches!(
