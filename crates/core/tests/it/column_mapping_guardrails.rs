@@ -253,28 +253,169 @@ async fn column_mapping_drop_partition_column_is_rejected() -> TestResult {
     Ok(())
 }
 
-/// Schema evolution on a column-mapped table is rejected for now (handled in a follow-up).
+/// A schema merge adds the new column under a new physical name: the existing files read it back
+/// as null and the appended row keeps its value.
 #[cfg(feature = "datafusion")]
 #[tokio::test]
-async fn column_mapping_schema_evolution_rejected() -> TestResult {
+async fn column_mapping_schema_merge_roundtrip() -> TestResult {
+    use std::sync::Arc;
+
+    use arrow_array::{Int32Array, RecordBatch, StringArray};
+    use arrow_schema::{DataType as ArrowDataType, Field, Schema};
     use deltalake_core::operations::write::SchemaMode;
 
-    let (_temp_dir, table_path, table) = copied_column_mapping_table().await?;
-    let before = collect_data_files(&table_path)?;
+    let (_temp_dir, _table_path, table) = copied_column_mapping_table().await?;
+    let before = table.snapshot()?.schema();
 
-    let err = table
-        .write(vec![column_mapping_batch()])
+    let batch = RecordBatch::try_new(
+        Arc::new(Schema::new(vec![
+            Field::new("Company Very Short", ArrowDataType::Utf8, true),
+            Field::new("Super Name", ArrowDataType::Utf8, true),
+            Field::new("extra", ArrowDataType::Int32, true),
+        ])),
+        vec![
+            Arc::new(StringArray::from(vec!["BMS"])),
+            Arc::new(StringArray::from(vec!["New Customer"])),
+            Arc::new(Int32Array::from(vec![1])),
+        ],
+    )?;
+    let table = table
+        .write(vec![batch])
         .with_schema_mode(SchemaMode::Merge)
-        .await
-        .expect_err("schema evolution should be rejected on column-mapped tables");
-    match err {
-        DeltaTableError::Generic(message) => assert_eq!(
-            message,
-            "Schema evolution on column-mapped tables is not yet supported"
-        ),
-        other => panic!("expected a Generic schema-evolution error, got: {other:?}"),
+        .await?;
+
+    let schema = table.snapshot()?.schema();
+    for name in ["Company Very Short", "Super Name"] {
+        assert_eq!(schema.field(name), before.field(name));
     }
-    assert_eq!(before, collect_data_files(&table_path)?);
+    assert_eq!(
+        schema
+            .field("extra")
+            .and_then(StructField::column_mapping_id),
+        Some(3)
+    );
+
+    let batches = read_all(&table).await?;
+    assert_batches_sorted_eq! {
+        [
+            "+------------------------+--------------------+-------+",
+            "| Super Name             | Company Very Short | extra |",
+            "+------------------------+--------------------+-------+",
+            "| Anthony Johnson        | BMS                |       |",
+            "| Mr. Daniel Ferguson MD | BMS                |       |",
+            "| Nathan Bennett         | BMS                |       |",
+            "| New Customer           | BMS                | 1     |",
+            "| Stephanie Mcgrath      | BMS                |       |",
+            "| Timothy Lamb           | BME                |       |",
+            "+------------------------+--------------------+-------+",
+        ],
+        &batches
+    };
+
+    Ok(())
+}
+
+/// A schema overwrite that only changes the partitioning keeps every column id and physical
+/// name.
+#[cfg(feature = "datafusion")]
+#[tokio::test]
+async fn column_mapping_schema_overwrite_changes_partitioning() -> TestResult {
+    use deltalake_core::operations::write::SchemaMode;
+    use deltalake_core::protocol::SaveMode;
+
+    let (_temp_dir, _table_path, table) = copied_column_mapping_table().await?;
+    let before = table.snapshot()?.schema();
+
+    let table = table
+        .write(vec![column_mapping_batch()])
+        .with_save_mode(SaveMode::Overwrite)
+        .with_schema_mode(SchemaMode::Overwrite)
+        .with_partition_columns(["Super Name"])
+        .await?;
+
+    let snapshot = table.snapshot()?;
+    assert_eq!(snapshot.schema(), before);
+    assert_eq!(snapshot.metadata().partition_columns(), &["Super Name"]);
+
+    let batches = read_all(&table).await?;
+    assert_batches_sorted_eq! {
+        [
+            "+--------------------+--------------+",
+            "| Company Very Short | Super Name   |",
+            "+--------------------+--------------+",
+            "| BMS                | New Customer |",
+            "+--------------------+--------------+",
+        ],
+        &batches
+    };
+
+    Ok(())
+}
+
+/// A schema overwrite with other columns keeps the id and physical name of the column that
+/// stays and gives the added column a new id.
+#[cfg(feature = "datafusion")]
+#[tokio::test]
+async fn column_mapping_schema_overwrite_changes_columns() -> TestResult {
+    use std::sync::Arc;
+
+    use arrow_array::{Int32Array, RecordBatch, StringArray};
+    use arrow_schema::{DataType as ArrowDataType, Field, Schema};
+    use deltalake_core::operations::write::SchemaMode;
+    use deltalake_core::protocol::SaveMode;
+
+    let (_temp_dir, _table_path, table) = copied_column_mapping_table().await?;
+    let before = table.snapshot()?.schema();
+
+    let batch = RecordBatch::try_new(
+        Arc::new(Schema::new(vec![
+            Field::new("Company Very Short", ArrowDataType::Utf8, true),
+            Field::new("extra", ArrowDataType::Int32, true),
+        ])),
+        vec![
+            Arc::new(StringArray::from(vec!["BMS"])),
+            Arc::new(Int32Array::from(vec![1])),
+        ],
+    )?;
+    let table = table
+        .write(vec![batch])
+        .with_save_mode(SaveMode::Overwrite)
+        .with_schema_mode(SchemaMode::Overwrite)
+        .await?;
+
+    let snapshot = table.snapshot()?;
+    let schema = snapshot.schema();
+    assert_eq!(
+        schema.field("Company Very Short"),
+        before.field("Company Very Short")
+    );
+    assert!(schema.field("Super Name").is_none());
+    assert_eq!(
+        schema
+            .field("extra")
+            .and_then(StructField::column_mapping_id),
+        Some(3)
+    );
+    assert_eq!(
+        snapshot
+            .metadata()
+            .configuration()
+            .get("delta.columnMapping.maxColumnId")
+            .map(String::as_str),
+        Some("3")
+    );
+
+    let batches = read_all(&table).await?;
+    assert_batches_sorted_eq! {
+        [
+            "+--------------------+-------+",
+            "| Company Very Short | extra |",
+            "+--------------------+-------+",
+            "| BMS                | 1     |",
+            "+--------------------+-------+",
+        ],
+        &batches
+    };
 
     Ok(())
 }

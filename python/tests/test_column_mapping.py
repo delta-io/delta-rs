@@ -165,8 +165,8 @@ def test_column_mapping_add_columns(tmp_path: pathlib.Path):
     ]
 
 
-def test_column_mapping_write_schema_evolution_rejected(tmp_path: pathlib.Path):
-    """Schema evolution via write (schema_mode='merge') is rejected on column-mapped tables."""
+def test_column_mapping_write_schema_merge(tmp_path: pathlib.Path):
+    """A schema merge adds the new column: the existing rows read it back as null."""
     table_uri = _column_mapping_table(tmp_path)
     evolving = Table(
         {
@@ -183,11 +183,48 @@ def test_column_mapping_write_schema_evolution_rejected(tmp_path: pathlib.Path):
             ),
         }
     )
-    with pytest.raises(
-        DeltaError,
-        match="Schema evolution on column-mapped tables is not yet supported",
-    ):
-        write_deltalake(table_uri, evolving, mode="append", schema_mode="merge")
+    write_deltalake(table_uri, evolving, mode="append", schema_mode="merge")
+
+    result = (
+        QueryBuilder()
+        .register("tbl", DeltaTable(table_uri))
+        .execute('select "Super Name", extra from tbl order by "Super Name"')
+        .read_all()
+    )
+    assert result.to_struct_array().to_pylist() == [
+        {"Super Name": "Anthony Johnson", "extra": None},
+        {"Super Name": "Mr. Daniel Ferguson MD", "extra": None},
+        {"Super Name": "Nathan Bennett", "extra": None},
+        {"Super Name": "New Customer", "extra": 1},
+        {"Super Name": "Stephanie Mcgrath", "extra": None},
+        {"Super Name": "Timothy Lamb", "extra": None},
+    ]
+
+
+@pytest.mark.parametrize("partition_by", [None, ["Super Name"]])
+def test_column_mapping_write_schema_overwrite(
+    tmp_path: pathlib.Path, partition_by: list[str] | None
+):
+    """A schema overwrite with the same columns keeps their ids and physical names, also when
+    it changes the partitioning."""
+    table_uri = _column_mapping_table(tmp_path)
+    schema = DeltaTable(table_uri).schema()
+
+    write_deltalake(
+        table_uri,
+        _cm_data(["BMS"], ["New Customer"]),
+        mode="overwrite",
+        schema_mode="overwrite",
+        partition_by=partition_by,
+    )
+
+    table = DeltaTable(table_uri)
+    assert table.schema() == schema
+    if partition_by is not None:
+        assert table.metadata().partition_columns == partition_by
+    assert _cm_read(table_uri, '"Super Name"') == [
+        {"Company Very Short": "BMS", "Super Name": "New Customer"},
+    ]
 
 
 def test_column_mapping_merge_schema_evolution_rejected(tmp_path: pathlib.Path):

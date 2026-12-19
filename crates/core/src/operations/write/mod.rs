@@ -39,7 +39,6 @@ use datafusion::datasource::{MemTable, provider_as_source};
 use datafusion::logical_expr::{LogicalPlan, LogicalPlanBuilder, UNNAMED_TABLE};
 use delta_kernel::engine::arrow_conversion::TryIntoKernel as _;
 use delta_kernel::table_configuration::TableConfiguration;
-use delta_kernel::table_features::ColumnMappingMode;
 use futures::future::BoxFuture;
 use parquet::file::properties::WriterProperties;
 use serde::{Deserialize, Serialize};
@@ -447,14 +446,6 @@ impl WriteBuilder {
 
         match &self.snapshot {
             Some(snapshot) => {
-                if snapshot.table_configuration().column_mapping_mode() != ColumnMappingMode::None
-                    && self.schema_mode.is_some()
-                {
-                    return Err(DeltaTableError::Generic(
-                        "Schema evolution on column-mapped tables is not yet supported".to_string(),
-                    ));
-                }
-
                 if self.mode == SaveMode::Overwrite {
                     PROTOCOL.check_append_only(snapshot)?;
                 }
@@ -730,6 +721,7 @@ mod tests {
     use datafusion::{assert_batches_eq, assert_batches_sorted_eq};
     use delta_kernel::engine::arrow_conversion::TryIntoArrow;
     use delta_kernel::schema::MetadataValue;
+    use delta_kernel::table_features::ColumnMappingMode;
     use futures::TryStreamExt;
     use itertools::Itertools;
     use serde_json::{Value, json};

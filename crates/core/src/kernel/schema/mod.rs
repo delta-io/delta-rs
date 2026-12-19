@@ -1,6 +1,7 @@
 use std::any::Any;
 
 pub mod cast;
+pub(crate) mod column_mapping;
 pub mod partitions;
 #[allow(clippy::module_inception)]
 mod schema;
