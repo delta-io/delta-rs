@@ -170,6 +170,27 @@ fn plan_set_table_properties_actions(
         )?;
     }
 
+    // Encrypted columns have no statistics in the log, so they are dropped from a
+    // `dataSkippingStatsColumns` this operation sets.
+    let stats_prop = TableProperty::DataSkippingStatsColumns.as_ref();
+    if properties.contains_key(stats_prop)
+        && let Ok(Some(encryption)) =
+            EncryptionConfig::try_from_configuration(metadata.configuration())
+    {
+        let mut configuration = metadata.configuration().clone();
+        if encryption.filter_stats_columns(
+            &mut configuration,
+            snapshot.table_configuration.logical_schema().as_ref(),
+            snapshot.metadata.partition_columns(),
+            snapshot.table_configuration.column_mapping_mode(),
+        ) {
+            metadata = match configuration.remove(stats_prop) {
+                Some(value) => metadata.add_config_key(stats_prop.to_string(), value)?,
+                None => metadata.remove_config_key(stats_prop)?,
+            };
+        }
+    }
+
     if let Some(mode) = properties.get(TableProperty::ColumnMappingMode.as_ref()) {
         metadata = apply_column_mapping_mode(snapshot.table_configuration, metadata, mode)?;
     }
@@ -322,6 +343,88 @@ pub mod tests {
         assert_eq!(
             &metadata.configuration()[ENCRYPTION_COLUMN_KEYS_PROP],
             stored
+        );
+        Ok(())
+    }
+
+    /// Setting `dataSkippingStatsColumns` on an encrypted table (`ssn` is encrypted) stores
+    /// it without the encrypted columns. A value the table already has is only touched
+    /// when the operation sets the property.
+    #[rstest]
+    #[case::set_for_the_first_time(None, "delta.dataSkippingStatsColumns", "id,ssn", Some("id"))]
+    #[case::existing_without_encrypted_kept(
+        Some("id"),
+        "delta.checkpointInterval",
+        "20",
+        Some("id")
+    )]
+    #[case::existing_with_encrypted_left_as_is(
+        Some("id,ssn"),
+        "delta.checkpointInterval",
+        "20",
+        Some("id,ssn")
+    )]
+    #[tokio::test]
+    async fn stats_columns_are_stored_without_encrypted_columns(
+        #[case] existing_stats_columns: Option<&str>,
+        #[case] set_key: &str,
+        #[case] set_value: &str,
+        #[case] expected_stats_columns: Option<&str>,
+    ) -> crate::DeltaResult<()> {
+        use super::plan_set_table_properties_actions;
+        use crate::kernel::{Action, MetadataExt as _, SnapshotMetadataRef};
+        use crate::table::config::{
+            ENCRYPTION_COLUMN_KEYS_PROP, ENCRYPTION_FOOTER_KEY_PROP, ENCRYPTION_KMS_ID_PROP,
+        };
+        use delta_kernel::table_configuration::TableConfiguration;
+
+        let stats_prop = "delta.dataSkippingStatsColumns";
+        let table = DeltaTable::new_in_memory()
+            .create()
+            .with_columns([
+                StructField::nullable("id", DataType::INTEGER),
+                StructField::nullable("ssn", DataType::STRING),
+            ])
+            .with_configuration([
+                (ENCRYPTION_KMS_ID_PROP, Some("kms")),
+                (ENCRYPTION_FOOTER_KEY_PROP, Some("fk")),
+                (ENCRYPTION_COLUMN_KEYS_PROP, Some("pii:ssn")),
+            ])
+            .await?;
+        let snapshot = table.snapshot()?.snapshot();
+        // The existing value is put in the metadata by hand: delta-rs filters it at
+        // create, but another engine may have stored it with an encrypted column.
+        let mut metadata = snapshot.metadata().clone();
+        if let Some(stats_columns) = existing_stats_columns {
+            metadata =
+                metadata.add_config_key(stats_prop.to_string(), stats_columns.to_string())?;
+        }
+        let table_configuration = TableConfiguration::try_new(
+            metadata.clone(),
+            snapshot.protocol().clone(),
+            snapshot
+                .snapshot()
+                .table_configuration()
+                .table_root()
+                .clone(),
+            0,
+        )?;
+
+        let (actions, _) = plan_set_table_properties_actions(
+            SnapshotMetadataRef {
+                protocol: snapshot.protocol(),
+                metadata: &metadata,
+                table_configuration: &table_configuration,
+            },
+            HashMap::from([(set_key.to_string(), set_value.to_string())]),
+            true,
+        )?;
+        let Some(Action::Metadata(metadata)) = actions.first() else {
+            panic!("expected a Metadata action")
+        };
+        assert_eq!(
+            metadata.configuration().get(stats_prop).map(String::as_str),
+            expected_stats_columns
         );
         Ok(())
     }

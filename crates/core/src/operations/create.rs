@@ -386,12 +386,12 @@ impl CreateBuilder {
                 ));
             }
             if let Some(encryption) = EncryptionConfig::try_from_configuration(&configuration)? {
-                encryption.validate_stats_columns(
-                    &configuration,
+                encryption.filter_stats_columns(
+                    &mut configuration,
                     &schema,
                     &partition_columns,
                     column_mapping_mode,
-                )?;
+                );
             }
         }
 

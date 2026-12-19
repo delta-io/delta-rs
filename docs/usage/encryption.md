@@ -45,9 +45,9 @@ encrypted, since their values appear in the log. With column mapping the stored 
 physical names, so renaming a column keeps the configuration valid; delta-rs accepts display
 names at creation and stores the physical names.
 
-The log holds no statistics for encrypted columns, so `delta.dataSkippingStatsColumns` must not
-include encrypted columns, and data skipping is not available on them. Under uniform encryption no column
-statistics are written at all.
+The log holds no statistics for encrypted columns, so data skipping is not available on them.
+Encrypted columns are dropped from `delta.dataSkippingStatsColumns` when it is set, with a
+warning. Under uniform encryption no column statistics are written at all.
 
 ## Changing the configuration
 

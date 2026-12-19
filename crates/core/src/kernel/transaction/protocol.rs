@@ -593,13 +593,6 @@ fn check_encryption_change(
     if let Some(new) = &new {
         new.validate_columns(&schema, metadata.partition_columns(), column_mapping_mode)
             .map_err(invalid)?;
-        new.validate_stats_columns(
-            new_configuration,
-            &schema,
-            metadata.partition_columns(),
-            column_mapping_mode,
-        )
-        .map_err(invalid)?;
     }
     if creates_table {
         return Ok(());
@@ -1656,5 +1649,34 @@ mod tests {
             ),
             "{err:?}"
         );
+    }
+
+    /// Another engine may have stored a `dataSkippingStatsColumns` naming an encrypted
+    /// column (`value`). That is not an encryption change, so it does not block a commit
+    /// that changes something else.
+    #[tokio::test]
+    async fn existing_stats_columns_naming_an_encrypted_column_do_not_block_commits() {
+        use crate::kernel::MetadataExt as _;
+
+        let table = encrypted_table().await;
+        let existing = table
+            .snapshot()
+            .unwrap()
+            .metadata()
+            .clone()
+            .add_config_key(
+                TableProperty::DataSkippingStatsColumns.as_ref().to_string(),
+                "id,value".to_string(),
+            )
+            .unwrap();
+        let changed = existing
+            .clone()
+            .add_config_key(
+                TableProperty::CheckpointInterval.as_ref().to_string(),
+                "20".to_string(),
+            )
+            .unwrap();
+        check_encryption_change(Some(existing.configuration()), &changed, &set_properties())
+            .unwrap();
     }
 }
