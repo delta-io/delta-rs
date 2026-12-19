@@ -577,10 +577,9 @@ impl WriteBuilder {
                 else {
                     unreachable!("CreateBuilder always yields a Create operation")
                 };
-                // A first write creates the table and commits without a snapshot, so
-                // `can_commit` never checks the new protocol: refuse encryption here while
-                // this build cannot write it, before any plaintext file is uploaded.
-                PROTOCOL.check_can_write_encrypted(&protocol)?;
+                // A first write creates the table with data files: refuse a protocol this
+                // build cannot write before any file is uploaded, not at the commit.
+                PROTOCOL.can_write_to_new_protocol(&protocol)?;
                 Ok((
                     actions,
                     TableConfiguration::try_new(metadata, protocol, location, 0)?,
@@ -1034,25 +1033,32 @@ mod tests {
         assert!(objects.is_empty(), "{objects:?}");
     }
 
-    /// The first-write check is for encryption only: a protocol with another writer
-    /// feature this build lacks is created as before.
+    /// A first write refuses any protocol this build cannot write, before uploading:
+    /// writer version 6 implies identity columns, which delta-rs does not support.
     #[tokio::test]
-    async fn test_first_write_refuses_only_encryption() {
-        // Writer version 6 implies identity columns, which this build cannot write. The
-        // first write still succeeds: it creates the table without a protocol check,
-        // as it did before the encryption check was added.
-        let table = DeltaTable::new_in_memory()
+    async fn test_first_write_needs_a_writable_protocol() {
+        use futures::TryStreamExt as _;
+
+        use crate::kernel::transaction::TransactionError;
+
+        let table = DeltaTable::new_in_memory();
+        let store = table.object_store();
+        let err = table
             .write(vec![get_record_batch(None, false)])
             .with_configuration([("delta.minWriterVersion", Some("6"))])
             .await
-            .unwrap();
-        let protocol = table.snapshot().unwrap().protocol();
-        assert_eq!(protocol.min_writer_version(), 6);
-        // Confirm the premise: this build cannot write to the protocol it just created.
-        // If this fails, delta-rs now supports every writer version 6 feature and the
-        // test no longer exercises an unsupported protocol: pick another feature this
-        // build cannot write.
-        assert!(PROTOCOL.can_write_to_protocol(protocol).is_err());
+            .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                DeltaTableError::Transaction {
+                    source: TransactionError::UnsupportedTableFeatures(_)
+                }
+            ),
+            "{err:?}"
+        );
+        let objects: Vec<_> = store.list(None).try_collect().await.unwrap();
+        assert!(objects.is_empty(), "{objects:?}");
     }
 
     #[tokio::test]
