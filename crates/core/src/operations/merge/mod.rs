@@ -2445,7 +2445,7 @@ mod tests {
         let parameters = last_commit.operation_parameters.clone().unwrap();
         assert_eq!(
             parameters["predicate"],
-            json!("id >= 'A' AND id <= 'X' AND modified = '2021-02-01'")
+            json!("`id` >= 'A' AND `id` <= 'X' AND `modified` = '2021-02-01'")
         );
 
         let actual = get_data(&table).await;
@@ -2788,7 +2788,7 @@ mod tests {
             .unwrap()
             .operation_parameters
             .unwrap();
-        assert_eq!(parameters["predicate"], json!("id = 'A' OR id = 'B'"));
+        assert_eq!(parameters["predicate"], json!("`id` = 'A' OR `id` = 'B'"));
     }
 
     #[tokio::test]
@@ -2807,7 +2807,7 @@ mod tests {
             .unwrap()
             .operation_parameters
             .unwrap();
-        assert_eq!(parameters["predicate"], json!("id = 'B'"));
+        assert_eq!(parameters["predicate"], json!("`id` = 'B'"));
     }
 
     #[tokio::test]
@@ -4155,7 +4155,10 @@ mod tests {
         let last_commit = table.last_commit().await.unwrap();
         let parameters = last_commit.operation_parameters.clone().unwrap();
         assert!(parameters.contains_key("predicate"));
-        assert_eq!(parameters["mergePredicate"], json!("target.id = source.id"));
+        assert_eq!(
+            parameters["mergePredicate"],
+            json!("`target`.`id` = `source`.`id`")
+        );
         assert_eq!(
             parameters["matchedPredicates"],
             json!(r#"[{"actionType":"update"}]"#)
@@ -4166,7 +4169,7 @@ mod tests {
         );
         assert_eq!(
             parameters["notMatchedBySourcePredicates"],
-            json!(r#"[{"actionType":"update","predicate":"target.value = 1"}]"#)
+            json!(r#"[{"actionType":"update","predicate":"`target`.`value` = 1"}]"#)
         );
 
         assert_merge(table, metrics).await;
@@ -4392,7 +4395,10 @@ mod tests {
 
         let parameters = last_commit.operation_parameters.clone().unwrap();
         assert!(parameters.contains_key("predicate"));
-        assert_eq!(parameters["mergePredicate"], json!("target.id = source.id"));
+        assert_eq!(
+            parameters["mergePredicate"],
+            json!("`target`.`id` = `source`.`id`")
+        );
         assert_eq!(
             parameters["matchedPredicates"],
             json!(r#"[{"actionType":"update"}]"#)
@@ -4403,7 +4409,7 @@ mod tests {
         );
         assert_eq!(
             parameters["notMatchedBySourcePredicates"],
-            json!(r#"[{"actionType":"update","predicate":"target.value = 1"}]"#)
+            json!(r#"[{"actionType":"update","predicate":"`target`.`value` = 1"}]"#)
         );
 
         assert_eq!(
@@ -4863,7 +4869,10 @@ mod tests {
 
         let last_commit = table.last_commit().await.unwrap();
         let parameters = last_commit.operation_parameters.clone().unwrap();
-        assert_eq!(parameters["mergePredicate"], json!("target.id = source.id"));
+        assert_eq!(
+            parameters["mergePredicate"],
+            json!("`target`.`id` = `source`.`id`")
+        );
         let expected = vec![
             "+----+-------+------------+-------------+",
             "| id | value | modified   | inserted_by |",
@@ -4934,7 +4943,10 @@ mod tests {
 
         let last_commit = table.last_commit().await.unwrap();
         let parameters = last_commit.operation_parameters.clone().unwrap();
-        assert_eq!(parameters["mergePredicate"], json!("target.id = source.id"));
+        assert_eq!(
+            parameters["mergePredicate"],
+            json!("`target`.`id` = `source`.`id`")
+        );
         let expected = vec![
             "+----+-------+------------+-------------+",
             "| id | value | modified   | inserted_by |",
@@ -5006,7 +5018,10 @@ mod tests {
 
         let last_commit = table.last_commit().await.unwrap();
         let parameters = last_commit.operation_parameters.clone().unwrap();
-        assert_eq!(parameters["mergePredicate"], json!("target.id = source.id"));
+        assert_eq!(
+            parameters["mergePredicate"],
+            json!("`target`.`id` = `source`.`id`")
+        );
         let expected = vec![
             "+----+-------+------------+-------------+",
             "| id | value | modified   | inserted_by |",
@@ -5072,7 +5087,10 @@ mod tests {
 
         let last_commit = table.last_commit().await.unwrap();
         let parameters = last_commit.operation_parameters.clone().unwrap();
-        assert_eq!(parameters["mergePredicate"], json!("target.id = source.id"));
+        assert_eq!(
+            parameters["mergePredicate"],
+            json!("`target`.`id` = `source`.`id`")
+        );
         assert_eq!(
             parameters["notMatchedPredicates"],
             json!(r#"[{"actionType":"insert"}]"#)
@@ -5132,7 +5150,10 @@ mod tests {
         let last_commit = table.last_commit().await.unwrap();
         let parameters = last_commit.operation_parameters.clone().unwrap();
         assert!(parameters.contains_key("predicate"));
-        assert_eq!(parameters["mergePredicate"], json!("target.id = source.id"));
+        assert_eq!(
+            parameters["mergePredicate"],
+            json!("`target`.`id` = `source`.`id`")
+        );
         assert_eq!(
             parameters["matchedPredicates"],
             json!(r#"[{"actionType":"update"}]"#)
@@ -5143,7 +5164,7 @@ mod tests {
         );
         assert_eq!(
             parameters["notMatchedBySourcePredicates"],
-            json!(r#"[{"actionType":"update","predicate":"target.value = 1"}]"#)
+            json!(r#"[{"actionType":"update","predicate":"`target`.`value` = 1"}]"#)
         );
 
         assert_merge(table, metrics).await;
@@ -6477,7 +6498,7 @@ mod tests {
         assert!(parameters.contains_key("predicate"));
         assert_eq!(
             parameters["mergePredicate"],
-            "target.id = source.id AND target.modified = '2021-02-02'"
+            "`target`.`id` = `source`.`id` AND `target`.`modified` = '2021-02-02'"
         );
 
         let expected = vec![
@@ -6545,11 +6566,11 @@ mod tests {
         let parameters = last_commit.operation_parameters.clone().unwrap();
         assert_eq!(
             parameters["predicate"],
-            "id >= 'B' AND id <= 'C' AND modified = '2021-02-02'"
+            "`id` >= 'B' AND `id` <= 'C' AND `modified` = '2021-02-02'"
         );
         assert_eq!(
             parameters["mergePredicate"],
-            "target.id = source.id AND target.modified = '2021-02-02'"
+            "`target`.`id` = `source`.`id` AND `target`.`modified` = '2021-02-02'"
         );
     }
 
@@ -6613,7 +6634,7 @@ mod tests {
         let last_commit = table.last_commit().await.unwrap();
         let parameters = last_commit.operation_parameters.clone().unwrap();
         let predicate = parameters["predicate"].as_str().unwrap();
-        let re = Regex::new(r"^id = '(C|X|B)' OR id = '(C|X|B)' OR id = '(C|X|B)'$").unwrap();
+        let re = Regex::new(r"^`id` = '(C|X|B)' OR `id` = '(C|X|B)' OR `id` = '(C|X|B)'$").unwrap();
         assert!(re.is_match(predicate));
 
         let expected = vec![
@@ -6863,8 +6884,11 @@ mod tests {
             extra_info["operationMetrics"],
             serde_json::to_value(&metrics).unwrap()
         );
-        assert_eq!(parameters["predicate"], "id >= 'B' AND id <= 'X'");
-        assert_eq!(parameters["mergePredicate"], json!("target.id = source.id"));
+        assert_eq!(parameters["predicate"], "`id` >= 'B' AND `id` <= 'X'");
+        assert_eq!(
+            parameters["mergePredicate"],
+            json!("`target`.`id` = `source`.`id`")
+        );
         assert_eq!(
             parameters["matchedPredicates"],
             json!(r#"[{"actionType":"delete"}]"#)
@@ -6927,10 +6951,13 @@ mod tests {
 
         let last_commit = table.last_commit().await.unwrap();
         let parameters = last_commit.operation_parameters.clone().unwrap();
-        assert_eq!(parameters["mergePredicate"], json!("target.id = source.id"));
+        assert_eq!(
+            parameters["mergePredicate"],
+            json!("`target`.`id` = `source`.`id`")
+        );
         assert_eq!(
             parameters["matchedPredicates"],
-            json!(r#"[{"actionType":"delete","predicate":"source.value <= 10"}]"#)
+            json!(r#"[{"actionType":"delete","predicate":"`source`.`value` <= 10"}]"#)
         );
 
         let expected = vec![
@@ -6996,7 +7023,10 @@ mod tests {
         let last_commit = table.last_commit().await.unwrap();
         let parameters = last_commit.operation_parameters.clone().unwrap();
         assert!(!parameters.contains_key("predicate"));
-        assert_eq!(parameters["mergePredicate"], json!("target.id = source.id"));
+        assert_eq!(
+            parameters["mergePredicate"],
+            json!("`target`.`id` = `source`.`id`")
+        );
         assert_eq!(
             parameters["notMatchedBySourcePredicates"],
             json!(r#"[{"actionType":"delete"}]"#)
@@ -7059,10 +7089,13 @@ mod tests {
 
         let last_commit = table.last_commit().await.unwrap();
         let parameters = last_commit.operation_parameters.clone().unwrap();
-        assert_eq!(parameters["mergePredicate"], json!("target.id = source.id"));
+        assert_eq!(
+            parameters["mergePredicate"],
+            json!("`target`.`id` = `source`.`id`")
+        );
         assert_eq!(
             parameters["notMatchedBySourcePredicates"],
-            json!(r#"[{"actionType":"delete","predicate":"target.modified > '2021-02-01'"}]"#)
+            json!(r#"[{"actionType":"delete","predicate":"`target`.`modified` > '2021-02-01'"}]"#)
         );
 
         let expected = vec![
@@ -7129,7 +7162,10 @@ mod tests {
         let last_commit = table.last_commit().await.unwrap();
         let parameters = last_commit.operation_parameters.clone().unwrap();
         assert!(!parameters.contains_key("predicate"));
-        assert_eq!(parameters["mergePredicate"], json!("target.id = source.id"));
+        assert_eq!(
+            parameters["mergePredicate"],
+            json!("`target`.`id` = `source`.`id`")
+        );
         assert_eq!(
             parameters["notMatchedBySourcePredicates"],
             json!(r#"[{"actionType":"delete"}]"#)
@@ -7192,10 +7228,13 @@ mod tests {
 
         let last_commit = table.last_commit().await.unwrap();
         let parameters = last_commit.operation_parameters.clone().unwrap();
-        assert_eq!(parameters["mergePredicate"], json!("target.id = source.id"));
+        assert_eq!(
+            parameters["mergePredicate"],
+            json!("`target`.`id` = `source`.`id`")
+        );
         assert_eq!(
             parameters["notMatchedBySourcePredicates"],
-            json!(r#"[{"actionType":"delete","predicate":"target.modified > '2021-02-01'"}]"#)
+            json!(r#"[{"actionType":"delete","predicate":"`target`.`modified` > '2021-02-01'"}]"#)
         );
 
         let expected = vec![
@@ -7276,7 +7315,7 @@ mod tests {
 
         assert_eq!(
             parameters["predicate"],
-            json!("id >= 'B' AND id <= 'X' AND modified = '2021-02-02'")
+            json!("`id` >= 'B' AND `id` <= 'X' AND `modified` = '2021-02-02'")
         );
 
         let expected = vec![
@@ -7359,7 +7398,7 @@ mod tests {
 
         assert_eq!(
             parameters["predicate"],
-            json!("id >= 'B' AND id <= 'X' AND modified = '2021-02-02'")
+            json!("`id` >= 'B' AND `id` <= 'X' AND `modified` = '2021-02-02'")
         );
 
         let expected = vec![
