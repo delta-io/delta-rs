@@ -382,18 +382,34 @@ async fn column_mapping_optimize_roundtrip() -> TestResult {
     Ok(())
 }
 
+/// ADD COLUMN only commits metadata: the existing files read back with the new column as null.
+#[cfg(feature = "datafusion")]
 #[tokio::test]
-async fn column_mapping_guardrails_metadata_operations() -> TestResult {
+async fn column_mapping_add_column_roundtrip() -> TestResult {
     let (_temp_dir, table_path, table) = copied_column_mapping_table().await?;
     let before = collect_data_files(&table_path)?;
 
-    let err = table
+    let table = table
         .add_columns()
         .with_fields([StructField::nullable("new_col", DataType::STRING)])
-        .await
-        .expect_err("add column should reject column-mapped tables");
-    assert_unsupported_column_mapping_write(&err, "ADD COLUMN");
+        .await?;
     assert_eq!(before, collect_data_files(&table_path)?);
+
+    let batches = read_all(&table).await?;
+    assert_batches_sorted_eq! {
+        [
+            "+--------------------+------------------------+---------+",
+            "| Company Very Short | Super Name             | new_col |",
+            "+--------------------+------------------------+---------+",
+            "| BME                | Timothy Lamb           |         |",
+            "| BMS                | Anthony Johnson        |         |",
+            "| BMS                | Mr. Daniel Ferguson MD |         |",
+            "| BMS                | Nathan Bennett         |         |",
+            "| BMS                | Stephanie Mcgrath      |         |",
+            "+--------------------+------------------------+---------+",
+        ],
+        &batches
+    };
 
     Ok(())
 }
