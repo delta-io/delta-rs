@@ -12,7 +12,7 @@ import pytest
 from arro3.core import Array, DataType, Table
 from arro3.core import Field as ArrowField
 
-from deltalake import DeltaTable, TableFeatures, write_deltalake
+from deltalake import DeltaTable, Field, TableFeatures, write_deltalake
 from deltalake.exceptions import DeltaError
 from deltalake.query import QueryBuilder
 
@@ -120,6 +120,48 @@ def test_column_mapping_merge_roundtrip(tmp_path: pathlib.Path):
         {"Company Very Short": "BMS", "Super Name": "Mr. Daniel Ferguson MD"},
         {"Company Very Short": "BMS", "Super Name": "Nathan Bennett"},
         {"Company Very Short": "BMS", "Super Name": "Stephanie Mcgrath"},
+    ]
+
+
+def test_column_mapping_add_columns(tmp_path: pathlib.Path):
+    """Add a column to a column-mapped table: the existing rows read it back as null and a later
+    append can write it."""
+    table_uri = _column_mapping_table(tmp_path)
+    DeltaTable(table_uri).alter.add_columns([Field("new_col", "integer")])
+
+    configuration = DeltaTable(table_uri).metadata().configuration
+    assert configuration["delta.columnMapping.maxColumnId"] == "3"
+
+    data = Table(
+        {
+            "Company Very Short": Array(
+                ["BMS"],
+                ArrowField("Company Very Short", type=DataType.string(), nullable=True),
+            ),
+            "Super Name": Array(
+                ["New Customer"],
+                ArrowField("Super Name", type=DataType.string(), nullable=True),
+            ),
+            "new_col": Array(
+                [1], ArrowField("new_col", type=DataType.int32(), nullable=True)
+            ),
+        }
+    )
+    write_deltalake(table_uri, data, mode="append")
+
+    result = (
+        QueryBuilder()
+        .register("tbl", DeltaTable(table_uri))
+        .execute('select "Super Name", new_col from tbl order by "Super Name"')
+        .read_all()
+    )
+    assert result.to_struct_array().to_pylist() == [
+        {"Super Name": "Anthony Johnson", "new_col": None},
+        {"Super Name": "Mr. Daniel Ferguson MD", "new_col": None},
+        {"Super Name": "Nathan Bennett", "new_col": None},
+        {"Super Name": "New Customer", "new_col": 1},
+        {"Super Name": "Stephanie Mcgrath", "new_col": None},
+        {"Super Name": "Timothy Lamb", "new_col": None},
     ]
 
 
