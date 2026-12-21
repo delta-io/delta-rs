@@ -25,6 +25,7 @@ exhaustive_enums = "deny"
 delta_kernel = { package = "buoyant_kernel", version = "0.31.0,<0.31.100", features = [
     "arrow-60",
     "internal-api",
+    "parquet-encryption-in-dev",
 ] }
 #delta_kernel_default_engine = {  package = "buoyant_kernel_engine",  path = "../delta-kernel-rs/default-engine", features = ["arrow-59", "rustls"], default-features = false }
 #delta_kernel_default_engine = {  package = "buoyant_kernel_engine",  git = "https://github.com/buoyant-data/delta-kernel-rs", rev = "b4a5ff550110590fe07107d897832aa61d77400d", features = ["arrow-60", "rustls"], default-features = false }

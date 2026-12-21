@@ -136,6 +136,8 @@ datafusion = [
     "dep:deltalake-kernel-executor",
 ]
 datafusion-ext = ["datafusion"]
+# Parquet Modular Encryption for tables configured with `delta.encryption.*` properties
+encryption = ["parquet/encryption", "datafusion?/parquet_encryption"]
 # DataFusion file codecs (gzip, bzip2, xz, zstd), including liblzma. Parquet codecs do not need this.
 compression = [
     "datafusion",
