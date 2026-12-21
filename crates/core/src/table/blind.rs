@@ -479,6 +479,49 @@ mod tests {
         assert_eq!(table.version(), Some(1));
     }
 
+    #[tokio::test]
+    async fn test_blind_commit_preserves_column_statistics() {
+        let table = CreateBuilder::new()
+            .with_location("memory:///")
+            .with_columns(vec![StructField::new("id", DataType::LONG, true)])
+            .await
+            .unwrap();
+        let mut blind = BlindDeltaTable::try_new_with_log_store(table.log_store())
+            .await
+            .unwrap();
+        let expected = serde_json::json!({
+            "numRecords": 3,
+            "minValues": {"id": 1},
+            "maxValues": {"id": 3},
+            "nullCount": {"id": 1}
+        });
+        let add = Add {
+            path: "part-00000.parquet".to_string(),
+            size: 128,
+            data_change: true,
+            stats: Some(expected.to_string()),
+            ..Default::default()
+        };
+
+        let version = blind.commit(vec![add]).await.unwrap();
+        let bytes = table
+            .log_store()
+            .read_commit_entry(version)
+            .await
+            .unwrap()
+            .unwrap();
+        let actions: Vec<serde_json::Value> = serde_json::Deserializer::from_slice(&bytes)
+            .into_iter()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        let committed_add = actions.iter().find_map(|action| action.get("add")).unwrap();
+        let actual: serde_json::Value =
+            serde_json::from_str(committed_add["stats"].as_str().unwrap()).unwrap();
+        for field in ["numRecords", "minValues", "maxValues", "nullCount"] {
+            assert_eq!(actual[field], expected[field], "statistic {field} was lost");
+        }
+    }
+
     #[test]
     fn test_adds_to_record_batch() {
         let adds = vec![
