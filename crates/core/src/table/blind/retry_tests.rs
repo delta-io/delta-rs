@@ -155,11 +155,11 @@ async fn test_blind_commit_retry_limits_and_reuse() {
         }
         let initial_commit = log_store.read_commit_entry(0).await.unwrap().unwrap();
         let error = blind.commit(vec![add("part.parquet")]).await.unwrap_err();
-        let expected_error = format!(
-            "Max commit retries ({}) exceeded",
-            configured_retries.unwrap_or(14)
+        let expected_error = format!("Max commit attempts ({expected_attempts}) exceeded");
+        assert!(
+            matches!(&error, DeltaTableError::Generic(message) if message == &expected_error),
+            "{error}"
         );
-        assert!(matches!(error, DeltaTableError::Generic(message) if message == expected_error));
         assert_eq!(attempts.load(Ordering::SeqCst), expected_attempts);
         assert_eq!(blind.version(), 0);
         assert_eq!(log_store.read_commit_entry(1).await.unwrap(), None);
