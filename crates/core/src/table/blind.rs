@@ -230,7 +230,8 @@ impl BlindDeltaTable {
                     Ok(CommitResult::Retryable(retryable)) => {
                         if retries >= max_commit_retries {
                             return Err(DeltaTableError::Generic(format!(
-                                "Max commit retries ({max_commit_retries}) exceeded"
+                                "Max commit attempts ({}) exceeded",
+                                max_commit_retries as u128 + 1
                             )));
                         }
                         retries += 1;
