@@ -539,6 +539,165 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_blind_commit_preserves_record_batch_writer_statistics() {
+        use crate::writer::{DeltaWriter, RecordBatchWriter};
+        use arrow::array::{
+            BooleanArray, Date32Array, Decimal128Array, Float64Array, TimestampMicrosecondArray,
+        };
+
+        let table = CreateBuilder::new()
+            .with_location("memory:///")
+            .with_columns(vec![
+                StructField::new("flag", DataType::BOOLEAN, true),
+                StructField::new("finite", DataType::DOUBLE, true),
+                StructField::new("nan", DataType::DOUBLE, true),
+                StructField::new("infinite", DataType::DOUBLE, true),
+                StructField::new("date", DataType::DATE, true),
+                StructField::new("timestamp", DataType::TIMESTAMP, true),
+                StructField::new("timestamp_ntz", DataType::TIMESTAMP_NTZ, true),
+                StructField::new("amount", DataType::decimal(38, 2).unwrap(), true),
+                StructField::new("precise", DataType::decimal(38, 18).unwrap(), true),
+            ])
+            .await
+            .unwrap();
+        let mut blind = BlindDeltaTable::try_new_with_log_store(table.log_store())
+            .await
+            .unwrap();
+        let mut writer = RecordBatchWriter::for_blind_appends(&blind).unwrap();
+        let timestamps = vec![Some(-1_234_567), Some(1_234_567), None];
+        let batch = RecordBatch::try_new(
+            writer.arrow_schema(),
+            vec![
+                Arc::new(BooleanArray::from(vec![Some(false), Some(true), None])),
+                Arc::new(Float64Array::from(vec![Some(-1.5), Some(42.5), None])),
+                Arc::new(Float64Array::from(vec![f64::NAN, 1.0, 2.0])),
+                Arc::new(Float64Array::from(vec![
+                    f64::NEG_INFINITY,
+                    f64::INFINITY,
+                    0.0,
+                ])),
+                Arc::new(Date32Array::from(vec![Some(-1), Some(0), None])),
+                Arc::new(TimestampMicrosecondArray::from(timestamps.clone()).with_timezone("UTC")),
+                Arc::new(TimestampMicrosecondArray::from(timestamps)),
+                Arc::new(
+                    Decimal128Array::from(vec![
+                        Some(-1_234_567_890_123_456_789_012_i128),
+                        Some(1_234_567_890_123_456_789_013_i128),
+                        None,
+                    ])
+                    .with_precision_and_scale(38, 2)
+                    .unwrap(),
+                ),
+                Arc::new(
+                    Decimal128Array::from(vec![
+                        Some(1_123_456_789_012_345_678_i128),
+                        Some(2_500_000_000_000_000_001_i128),
+                        None,
+                    ])
+                    .with_precision_and_scale(38, 18)
+                    .unwrap(),
+                ),
+            ],
+        )
+        .unwrap();
+        writer.write(batch).await.unwrap();
+        let adds = writer.flush().await.unwrap();
+        assert_eq!(adds.len(), 1);
+        let expected_json = adds[0].stats.clone().unwrap();
+        let expected: serde_json::Value = serde_json::from_str(&expected_json).unwrap();
+        let columns = [
+            "finite",
+            "date",
+            "timestamp",
+            "timestamp_ntz",
+            "amount",
+            "precise",
+        ];
+        assert_eq!(expected["numRecords"], 3);
+        for column in columns {
+            assert!(
+                !expected["minValues"][column].is_null(),
+                "missing min for {column}"
+            );
+            assert!(
+                !expected["maxValues"][column].is_null(),
+                "missing max for {column}"
+            );
+            assert_eq!(expected["nullCount"][column], 1);
+        }
+        for column in ["nan", "infinite"] {
+            assert!(expected["minValues"][column].is_null());
+            assert!(expected["maxValues"][column].is_null());
+            assert_eq!(expected["nullCount"][column], 0);
+        }
+
+        let version = blind.commit(adds).await.unwrap();
+        let bytes = table
+            .log_store()
+            .read_commit_entry(version)
+            .await
+            .unwrap()
+            .unwrap();
+        let actions: Vec<serde_json::Value> = serde_json::Deserializer::from_slice(&bytes)
+            .into_iter()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        let committed = actions.iter().find_map(|action| action.get("add")).unwrap();
+        let actual_json = committed["stats"].as_str().unwrap();
+        let actual: serde_json::Value = serde_json::from_str(actual_json).unwrap();
+        assert_eq!(actual["numRecords"], expected["numRecords"]);
+        // Kernel includes boolean null counts but excludes boolean bounds.
+        assert_eq!(expected["nullCount"]["flag"], 1);
+        assert_eq!(actual["nullCount"]["flag"], expected["nullCount"]["flag"]);
+        assert!(actual["minValues"]["flag"].is_null());
+        assert!(actual["maxValues"]["flag"].is_null());
+        for column in columns.into_iter().chain(["nan", "infinite"]) {
+            assert_eq!(actual["nullCount"][column], expected["nullCount"][column]);
+        }
+        // Compare raw decimal tokens exactly; serde_json::Value parses floats lossily.
+        let decimal_stat = |json: &str, field: &str, column: &str, scale: i8| {
+            let object = json
+                .split_once(&format!("\"{field}\":{{"))
+                .unwrap()
+                .1
+                .split('}')
+                .next()
+                .unwrap();
+            let token = object
+                .split_once(&format!("\"{column}\":"))
+                .unwrap()
+                .1
+                .split(',')
+                .next()
+                .unwrap();
+            arrow_cast::parse::parse_decimal::<arrow::datatypes::Decimal128Type>(token, 38, scale)
+                .unwrap()
+        };
+        for field in ["minValues", "maxValues"] {
+            for column in [
+                "finite",
+                "date",
+                "timestamp",
+                "timestamp_ntz",
+                "nan",
+                "infinite",
+            ] {
+                assert_eq!(
+                    actual[field][column], expected[field][column],
+                    "{field}.{column}"
+                );
+            }
+            for (column, scale) in [("amount", 2), ("precise", 18)] {
+                assert_eq!(
+                    decimal_stat(actual_json, field, column, scale),
+                    decimal_stat(&expected_json, field, column, scale),
+                    "{field}.{column}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn test_blind_commit_preserves_required_clustering_statistics() {
         use crate::kernel::spawn_blocking_with_span;
         use crate::logstore::logstore_for;
