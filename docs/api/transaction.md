@@ -15,3 +15,6 @@ search:
 ::: deltalake.transaction.RemoveAction
 ::: deltalake.transaction.create_table_with_add_actions
 ::: deltalake.DeltaTable.create_write_transaction
+
+## Lightweight appends
+::: deltalake.BlindDeltaTable

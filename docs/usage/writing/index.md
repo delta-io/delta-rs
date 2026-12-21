@@ -34,6 +34,50 @@ partition columns. This is only supported for full table overwrites. Overwrites
 that use a `predicate` (also known as `replaceWhere`) must keep the existing
 partition columns because they replace only a subset of the table.
 
+## Appending already-written Parquet files
+
+[`BlindDeltaTable`](../../api/transaction.md#deltalake.BlindDeltaTable) opens an
+existing table without materializing its active-file list. It exposes schema and
+version access and commits `AddAction` entries for files written separately:
+
+```python
+import json
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
+import pyarrow as pa
+import pyarrow.parquet as pq
+
+from deltalake import BlindDeltaTable, DeltaTable, Field, Schema
+from deltalake.transaction import AddAction
+
+with TemporaryDirectory() as directory:
+    path = Path(directory)
+    DeltaTable.create(path, schema=Schema([Field("id", "long")]))
+    parquet_file = path / "part-00000.parquet"
+    pq.write_table(pa.table({"id": [1, 2]}), parquet_file)
+    file_info = parquet_file.stat()
+
+    table = BlindDeltaTable(path)
+    version = table.commit([
+        AddAction(
+            path=parquet_file.name,
+            size=file_info.st_size,
+            partition_values={},
+            modification_time=int(file_info.st_mtime * 1000),
+            data_change=True,
+            stats=json.dumps({"numRecords": 2}),
+        )
+    ])
+    assert table.version() == version
+```
+
+The caller supplies files compatible with the table's schema, partitioning and
+protocol; the commit does not read Parquet to validate them. Currently only
+`numRecords` is preserved from the supplied statistics. The handle observes its
+own commits; open a new handle to see changes from other writers. See the API
+reference for conflict and retry behavior.
+
 ## Generated column expressions
 
 delta-rs evaluates generated column expressions using
