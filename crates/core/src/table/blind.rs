@@ -41,21 +41,18 @@ use crate::logstore::{LogStoreRef, ObjectStoreRef, StorageConfig};
 /// Maximum number of commit retries for blind append operations.
 const BLIND_COMMIT_MAX_RETRIES: usize = 15;
 
-/// Options for committing file additions through [`BlindDeltaTable`].
-///
-/// Application transaction identifiers are recorded atomically with the added files.
+/// Options for committing files and application transaction IDs atomically.
 #[derive(Debug, Clone, Default)]
 pub struct BlindCommitOptions {
     transaction_ids: Vec<(String, i64)>,
 }
 
 impl BlindCommitOptions {
-    /// Record an application-specific transaction version with the file additions.
+    /// Record an application transaction version alongside the files.
     ///
-    /// Each application id must be unique within a commit. The kernel rejects duplicate
-    /// ids and sets each action's `lastUpdated` to the commit timestamp.
-    /// Recording an identifier does not automatically skip previously committed batches;
-    /// callers must check [`BlindDeltaTable::transaction_version`] before replaying them.
+    /// IDs must be unique per commit; the kernel sets `lastUpdated` to the commit timestamp.
+    /// This does not deduplicate batches; check [`BlindDeltaTable::transaction_version`]
+    /// before replaying them.
     pub fn with_transaction_id(mut self, app_id: impl Into<String>, version: i64) -> Self {
         self.transaction_ids.push((app_id.into(), version));
         self
@@ -157,11 +154,9 @@ impl BlindDeltaTable {
         self.snapshot.version()
     }
 
-    /// Return the application transaction version recorded in this handle's snapshot.
+    /// Return this snapshot's retained transaction version for `app_id`, or `None`.
     ///
-    /// Returns `None` if the application has no retained transaction identifier. This
-    /// lookup respects transaction retention and does not refresh the snapshot to include
-    /// other writers' commits. Lookup failures are returned as errors.
+    /// Does not refresh the snapshot. Lookup failures return errors.
     pub async fn transaction_version(&self, app_id: impl ToString) -> DeltaResult<Option<i64>> {
         self.snapshot
             .application_transaction_version(self.log_store.as_ref(), app_id.to_string())
@@ -203,37 +198,21 @@ impl BlindDeltaTable {
         self.table_properties().append_only()
     }
 
-    /// Commit add actions to the table.
+    /// Append files and return the committed table version.
     ///
-    /// This commits the provided Add actions as an append operation to the Delta table
-    /// using the Kernel Transaction API directly. Statistics are projected to the
-    /// transaction statistics schema and parsed using the kernel JSON conversion rules.
-    /// Invalid date, timestamp, and decimal values become null within the statistics.
-    ///
-    /// # Errors
-    ///
-    /// Malformed statistics JSON or fields that cannot be decoded cause an error before
-    /// any commit is written.
-    ///
-    /// # Arguments
-    ///
-    /// * `adds` - The Add file actions to commit
-    ///
-    /// # Returns
-    ///
-    /// The new version number after the commit.
+    /// Statistics use the kernel transaction's statistics schema and JSON conversion rules.
+    /// Malformed JSON or undecodable fields fail before publication; invalid date,
+    /// timestamp and decimal values become null.
     pub async fn commit(&mut self, adds: Vec<Add>) -> DeltaResult<u64> {
         self.commit_with(adds, BlindCommitOptions::default()).await
     }
 
-    /// Commit file additions and application transaction identifiers atomically.
+    /// Atomically commit files and application transaction IDs.
     ///
-    /// Statistics follow the same conversion rules as [`Self::commit`]. Application
-    /// identifiers are retained across retryable commit attempts. A conflicting commit
-    /// returns [`crate::DeltaTableError::VersionAlreadyExists`]; callers must reopen the
-    /// table and check [`Self::transaction_version`] before retrying their batch.
-    ///
-    /// Returns the committed table version and updates this handle to that version.
+    /// Uses [`Self::commit`]'s statistics rules, retains IDs across retries, and updates
+    /// this handle to the returned commit version. On
+    /// [`crate::DeltaTableError::VersionAlreadyExists`], reopen the table and check
+    /// [`Self::transaction_version`] before retrying.
     ///
     /// # Example
     ///
