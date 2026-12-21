@@ -320,13 +320,10 @@ impl DeltaTable {
         &self,
         filters: &[FilterLiteral<'_>],
     ) -> Result<Vec<Path>, DeltaTableError> {
-        Ok(self
-            .get_active_add_actions_by_partitions(filters)
-            .try_collect::<Vec<_>>()
-            .await?
-            .into_iter()
-            .map(|add| add.object_store_path())
-            .collect())
+        self.get_active_add_actions_by_partitions(filters)
+            .map_ok(|add| add.object_store_path())
+            .try_collect()
+            .await
     }
 
     /// Return the file uris as strings for the partition(s)
@@ -334,11 +331,10 @@ impl DeltaTable {
         &self,
         filters: &[FilterLiteral<'_>],
     ) -> Result<Vec<String>, DeltaTableError> {
-        let files = self.get_files_by_partitions(filters).await?;
-        Ok(files
-            .iter()
-            .map(|fname| self.log_store.to_uri(fname))
-            .collect())
+        self.get_active_add_actions_by_partitions(filters)
+            .map_ok(|add| self.log_store.to_uri(&add.object_store_path()))
+            .try_collect()
+            .await
     }
 
     /// Returns a URIs for all active files present in the current table version.

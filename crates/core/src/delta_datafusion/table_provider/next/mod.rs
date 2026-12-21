@@ -571,23 +571,34 @@ impl DeltaScan {
         self
     }
 
-    /// Restrict reads to Add action paths. File metadata comes from the scan snapshot.
+    /// [Select files][Self::with_file_selection] from Add actions.
+    /// File metadata comes from the scan snapshot.
     pub fn with_adds(self, adds: impl IntoIterator<Item = Add>) -> Self {
         self.with_file_selection(FileSelection::from_adds(adds))
     }
 
-    /// Restrict reads to file paths.
+    /// [Select files][Self::with_file_selection] by path.
     pub fn with_file_paths(self, paths: impl IntoIterator<Item = impl Into<String>>) -> Self {
         self.with_file_selection(FileSelection::from_file_paths(paths))
     }
 
-    /// Restrict reads to a file selection resolved against this scan's snapshot.
+    /// Select files to read from the snapshot.
     ///
-    /// Path validation runs during scan or deletion vector planning. Malformed paths, paths
-    /// outside the table root, and missing selected files are reported there.
+    /// Scan and deletion vector planning validate paths and apply the missing file policy.
+    ///
+    /// `INSERT OVERWRITE` rejects a selection even if it's empty or lists all active files.
+    /// You can still append with a runtime log store.
     pub fn with_file_selection(mut self, selection: FileSelection) -> Self {
         self.file_selection = Some(selection);
         self
+    }
+
+    // Overwrite removes all active files. Add new scan restrictions here.
+    fn has_file_restrictions(&self) -> bool {
+        self.file_selection.is_some()
+            || self.file_skipping_predicate.is_some()
+            || self.runtime_file_filter.is_some()
+            || self.seed_rows.is_some()
     }
 
     pub(crate) fn with_row_index_column(mut self, column: impl ToString) -> Result<Self> {
@@ -794,22 +805,27 @@ impl TableProvider for DeltaScan {
             )
         })?;
 
+        let save_mode = match insert_op {
+            InsertOp::Append => SaveMode::Append,
+            InsertOp::Overwrite if self.has_file_restrictions() => {
+                return Err(DataFusionError::Plan(
+                    "INSERT OVERWRITE requires an unrestricted Delta table provider".to_string(),
+                ));
+            }
+            InsertOp::Overwrite => SaveMode::Overwrite,
+            InsertOp::Replace => {
+                return Err(DataFusionError::Plan(
+                    "Replace operation is not supported for DeltaScan".to_string(),
+                ));
+            }
+        };
+
         super::update_datafusion_session(state, log_store.as_ref())?;
 
         let snapshot = match &self.snapshot {
             SnapshotWrapper::EagerSnapshot(esnap) => esnap.as_ref().clone(),
             SnapshotWrapper::Snapshot(snap) => {
                 EagerSnapshot::try_new_with_snapshot(log_store.as_ref(), snap.clone()).await?
-            }
-        };
-
-        let save_mode = match insert_op {
-            InsertOp::Append => SaveMode::Append,
-            InsertOp::Overwrite => SaveMode::Overwrite,
-            InsertOp::Replace => {
-                return Err(DataFusionError::Plan(
-                    "Replace operation is not supported for DeltaScan".to_string(),
-                ));
             }
         };
 
@@ -903,6 +919,7 @@ mod tests {
     use parquet::file::reader::FileReader as _;
     use parquet::file::serialized_reader::SerializedFileReader;
     use std::{
+        collections::BTreeSet,
         fs::File,
         sync::{Arc, Mutex},
     };
@@ -1328,6 +1345,181 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_insert_into_rejects_overwrite_with_file_selection() {
+        let dir = tempfile::tempdir().unwrap();
+        let location = Url::from_directory_path(dir.path()).unwrap();
+        let table = CreateBuilder::new()
+            .with_location(location.as_str())
+            .with_columns([StructField::new(
+                "id",
+                DataType::Primitive(PrimitiveType::Long),
+                true,
+            )])
+            .await
+            .unwrap()
+            .write([id_batch(vec![1]).unwrap()])
+            .await
+            .unwrap();
+        let selected_file = table
+            .get_files_by_partitions(&[])
+            .await
+            .unwrap()
+            .pop()
+            .unwrap()
+            .to_string();
+        let table = table.write([id_batch(vec![2]).unwrap()]).await.unwrap();
+        assert_eq!(table.version(), Some(2));
+        let files: BTreeSet<_> = table.get_file_uris().unwrap().collect();
+        assert_eq!(files.len(), 2);
+
+        let session = create_session().into_inner();
+        let read_all = async |table: &crate::DeltaTable| {
+            let provider = table.table_provider().await.unwrap();
+            session
+                .read_table(provider)
+                .unwrap()
+                .collect()
+                .await
+                .unwrap()
+        };
+        session
+            .register_table(
+                "selected",
+                table
+                    .table_provider()
+                    .with_file_paths([selected_file])
+                    .await
+                    .unwrap(),
+            )
+            .unwrap();
+        let original_rows = ["+----+", "| id |", "+----+", "| 1  |", "| 2  |", "+----+"];
+        assert_batches_sorted_eq!(&original_rows, &read_all(&table).await);
+        assert_batches_sorted_eq!(
+            &["+----+", "| id |", "+----+", "| 1  |", "+----+"],
+            &session
+                .sql("SELECT id FROM selected")
+                .await
+                .unwrap()
+                .collect()
+                .await
+                .unwrap()
+        );
+
+        let store = table.log_store().object_store();
+        let objects = store
+            .list(None)
+            .map_ok(|meta| meta.location)
+            .try_collect::<BTreeSet<_>>()
+            .await
+            .unwrap();
+        let error = session
+            .sql("INSERT OVERWRITE selected VALUES (9)")
+            .await
+            .unwrap()
+            .create_physical_plan()
+            .await
+            .expect_err("file-restricted target accepted INSERT OVERWRITE");
+        assert!(
+            matches!(
+                error.find_root(),
+                DataFusionError::Plan(message)
+                    if message.contains("INSERT OVERWRITE requires an unrestricted Delta table provider")
+            ),
+            "unexpected error: {error}"
+        );
+
+        let reopened = crate::open_table(location.clone()).await.unwrap();
+        assert_eq!(reopened.version(), table.version());
+        assert_eq!(
+            reopened.get_file_uris().unwrap().collect::<BTreeSet<_>>(),
+            files
+        );
+        assert_eq!(
+            store
+                .list(None)
+                .map_ok(|meta| meta.location)
+                .try_collect::<BTreeSet<_>>()
+                .await
+                .unwrap(),
+            objects
+        );
+        assert_batches_sorted_eq!(&original_rows, &read_all(&reopened).await);
+
+        session
+            .sql("INSERT INTO selected VALUES (3)")
+            .await
+            .unwrap()
+            .collect()
+            .await
+            .unwrap();
+        let reopened = crate::open_table(location).await.unwrap();
+        assert_eq!(reopened.version(), Some(3));
+        assert_batches_sorted_eq!(
+            &[
+                "+----+", "| id |", "+----+", "| 1  |", "| 2  |", "| 3  |", "+----+"
+            ],
+            &read_all(&reopened).await
+        );
+    }
+
+    #[tokio::test]
+    async fn test_insert_into_rejects_overwrite_with_configured_file_restrictions() -> TestResult {
+        let table = create_in_memory_id_table_with_rows(vec![1]).await?;
+        let provider = table.table_provider().build().await?;
+        let adds = table
+            .get_active_add_actions_by_partitions(&[])
+            .map_ok(|file| file.add_action())
+            .try_collect::<Vec<_>>()
+            .await?;
+        assert_eq!(adds.len(), 1);
+        let ignore_missing = FileSelection::from_file_paths(["missing.parquet"])
+            .with_missing_file_policy(MissingSelectedFilePolicy::Ignore);
+        let session = create_session().into_inner();
+        let state = session.state();
+        let input = build_insert_input(&state, provider.schema(), vec![9]).await?;
+
+        for (restriction, target) in [
+            (
+                "empty selection",
+                provider
+                    .clone()
+                    .with_file_paths(std::iter::empty::<String>()),
+            ),
+            ("all active files", provider.clone().with_adds(adds)),
+            (
+                "ignore missing files",
+                provider.clone().with_file_selection(ignore_missing),
+            ),
+            (
+                "file-skipping predicate",
+                provider
+                    .clone()
+                    .with_file_skipping_predicate([col("id").eq(lit(0_i64))]),
+            ),
+            (
+                "runtime file filter",
+                provider
+                    .clone()
+                    .with_runtime_file_filter(RuntimeFileFilter::default()),
+            ),
+            ("seed rows", provider.with_seed_rows(vec![(0, 0)])),
+        ] {
+            let result = target
+                .insert_into(&state, input.clone(), InsertOp::Overwrite)
+                .await;
+            assert!(
+                matches!(
+                    &result,
+                    Err(DataFusionError::Plan(message))
+                        if message.contains("INSERT OVERWRITE requires an unrestricted Delta table provider")
+                ),
+                "unexpected result for {restriction}: {result:?}"
+            );
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn test_insert_into_dictionary_source_is_cast_to_table_schema() -> TestResult {
         let table = create_in_memory_id_table().await?;
         let log_store = table.log_store();
@@ -1382,10 +1574,16 @@ mod tests {
     #[tokio::test]
     async fn test_insert_into_rejects_replace() -> TestResult {
         let table = create_in_memory_id_table().await?;
-        let provider = DeltaScan::builder()
-            .with_log_store(table.log_store())
+        let root_calls = Arc::new(Mutex::new(0));
+        let tracked_log_store: LogStoreRef = Arc::new(RootRegistrationTrackingLogStore {
+            inner: table.log_store(),
+            root_calls: root_calls.clone(),
+        });
+        let provider = table
+            .table_provider()
             .build()
-            .await?;
+            .await?
+            .with_log_store(tracked_log_store);
 
         let session = Arc::new(create_session().into_inner());
         let state = session.state_ref().read().clone();
@@ -1397,6 +1595,7 @@ mod tests {
             .unwrap_err();
         let err_str = err.to_string();
         assert!(err_str.contains("Replace"), "unexpected error: {err_str}");
+        assert_eq!(*root_calls.lock().unwrap(), 0);
 
         Ok(())
     }
