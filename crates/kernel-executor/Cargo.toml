@@ -53,7 +53,7 @@ bytes = { workspace = true }
 chrono = { workspace = true }
 dashmap = "6"
 indexmap = "2.2.1"
-itertools = "0.15"
+itertools = "0.16"
 thiserror = { workspace = true }
 url = { workspace = true }
 
