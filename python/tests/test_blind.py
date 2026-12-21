@@ -82,7 +82,7 @@ def test_storage_options_select_local_backend_root(tmp_path: Path):
 def test_commit_prewritten_partitioned_file(tmp_path: Path, partition: str | None):
     schema = Schema([Field("id", "long"), Field("region", "string")])
     DeltaTable.create(tmp_path, schema, partition_by=["region"])
-    table = BlindDeltaTable(tmp_path, max_commit_retries=0)
+    table = BlindDeltaTable(tmp_path)
     directory = partition if partition is not None else "__HIVE_DEFAULT_PARTITION__"
     adds = [
         _write_add(
@@ -151,14 +151,6 @@ def test_conflict_then_reopen_and_retry(tmp_path: Path):
 def test_missing_table(tmp_path: Path):
     with pytest.raises(TableNotFoundError):
         BlindDeltaTable(tmp_path / "missing")
-
-
-@pytest.mark.parametrize(
-    "max_commit_retries, error", [(-1, OverflowError), (1.5, TypeError)]
-)
-def test_invalid_retry_limit(tmp_path: Path, max_commit_retries, error):
-    with pytest.raises(error):
-        BlindDeltaTable(tmp_path / "missing", max_commit_retries=max_commit_retries)
 
 
 @pytest.mark.parametrize(
