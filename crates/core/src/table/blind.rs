@@ -26,6 +26,7 @@ use arrow_schema::SchemaRef as ArrowSchemaRef;
 use delta_kernel::committer::FileSystemCommitter;
 use delta_kernel::engine::arrow_conversion::TryIntoArrow;
 use delta_kernel::engine::arrow_data::ArrowEngineData;
+use delta_kernel::engine::arrow_utils::parse_json_to_struct;
 use delta_kernel::schema::SchemaRef as KernelSchemaRef;
 use delta_kernel::table_properties::TableProperties;
 use delta_kernel::transaction::{CommitResult, UpdateTableOperation};
@@ -173,7 +174,8 @@ impl BlindDeltaTable {
     /// Commit add actions to the table.
     ///
     /// This commits the provided Add actions as an append operation to the Delta table
-    /// using the Kernel Transaction API directly.
+    /// using the Kernel Transaction API directly. Statistics are projected to the
+    /// transaction statistics schema and parsed using the kernel JSON conversion rules.
     ///
     /// # Arguments
     ///
@@ -185,8 +187,6 @@ impl BlindDeltaTable {
     pub async fn commit(&mut self, adds: Vec<Add>) -> DeltaResult<u64> {
         use crate::DeltaTableError;
         use crate::kernel::spawn_blocking_with_span;
-
-        let add_files_batch = adds_to_record_batch(&adds)?;
 
         let kernel_snapshot = self.snapshot.inner.clone();
         let engine = self.log_store.engine();
@@ -202,6 +202,7 @@ impl BlindDeltaTable {
                 .build(engine.as_ref(), committer)
                 .map_err(DeltaTableError::from)?;
 
+            let add_files_batch = adds_to_record_batch(&adds, txn.stats_schema()?)?;
             txn.add_files(Box::new(ArrowEngineData::new(add_files_batch)));
 
             let mut retries = 0;
@@ -244,15 +245,11 @@ impl BlindDeltaTable {
 /// - partitionValues: MAP<STRING, STRING> (not null)
 /// - size: LONG (not null)
 /// - modificationTime: LONG (not null)
-/// - stats: STRUCT { numRecords: LONG } (nullable)
-fn adds_to_record_batch(adds: &[Add]) -> DeltaResult<RecordBatch> {
+/// - stats: STRUCT matching the transaction statistics schema (nullable)
+fn adds_to_record_batch(adds: &[Add], stats_schema: KernelSchemaRef) -> DeltaResult<RecordBatch> {
     use crate::DeltaTableError;
-    use arrow::array::{
-        ArrayRef, Int64Array, Int64Builder, MapBuilder, StringBuilder, StructArray,
-    };
+    use arrow::array::{ArrayRef, Int64Array, MapBuilder, StringArray, StringBuilder};
     use arrow::datatypes::{DataType, Field, Fields, Schema};
-
-    let num_rows = adds.len();
 
     let paths: Vec<&str> = adds.iter().map(|a| a.path.as_str()).collect();
     let path_array: ArrayRef = Arc::new(arrow::array::StringArray::from(paths));
@@ -278,30 +275,8 @@ fn adds_to_record_batch(adds: &[Add]) -> DeltaResult<RecordBatch> {
     let mod_times: Vec<i64> = adds.iter().map(|a| a.modification_time).collect();
     let mod_time_array: ArrayRef = Arc::new(Int64Array::from(mod_times));
 
-    let mut num_records_builder = Int64Builder::with_capacity(num_rows);
-    for add in adds {
-        if let Some(stats_json) = &add.stats {
-            if let Ok(stats) = serde_json::from_str::<serde_json::Value>(stats_json) {
-                if let Some(num_records) = stats.get("numRecords").and_then(|v| v.as_i64()) {
-                    num_records_builder.append_value(num_records);
-                } else {
-                    num_records_builder.append_null();
-                }
-            } else {
-                num_records_builder.append_null();
-            }
-        } else {
-            num_records_builder.append_null();
-        }
-    }
-    let num_records_array: ArrayRef = Arc::new(num_records_builder.finish());
-
-    let stats_fields = Fields::from(vec![Field::new("numRecords", DataType::Int64, true)]);
-    let stats_array: ArrayRef = Arc::new(StructArray::new(
-        stats_fields,
-        vec![num_records_array],
-        None,
-    ));
+    let stats = StringArray::from_iter(adds.iter().map(|add| add.stats.as_deref()));
+    let stats_array: ArrayRef = Arc::new(parse_json_to_struct(&stats, stats_schema)?);
 
     // Build the schema - MapBuilder uses "key" and "value" as default field names
     let schema = Arc::new(Schema::new(vec![
@@ -323,15 +298,7 @@ fn adds_to_record_batch(adds: &[Add]) -> DeltaResult<RecordBatch> {
         ),
         Field::new("size", DataType::Int64, false),
         Field::new("modificationTime", DataType::Int64, false),
-        Field::new(
-            "stats",
-            DataType::Struct(Fields::from(vec![Field::new(
-                "numRecords",
-                DataType::Int64,
-                true,
-            )])),
-            true,
-        ),
+        Field::new("stats", stats_array.data_type().clone(), true),
     ]));
 
     RecordBatch::try_new(
@@ -350,7 +317,7 @@ fn adds_to_record_batch(adds: &[Add]) -> DeltaResult<RecordBatch> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::kernel::{DataType, PrimitiveType, StructField};
+    use crate::kernel::{DataType, PrimitiveType, StructField, StructType};
     use crate::operations::create::CreateBuilder;
 
     #[tokio::test]
@@ -522,6 +489,69 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn test_blind_commit_preserves_required_clustering_statistics() {
+        use crate::kernel::spawn_blocking_with_span;
+        use crate::logstore::logstore_for;
+        use delta_kernel::transaction::create_table::create_table;
+        use delta_kernel::transaction::data_layout::DataLayout;
+
+        let table_url = Url::parse("memory:///").unwrap();
+        let log_store = logstore_for(&table_url, StorageConfig::default()).unwrap();
+        let engine = log_store.engine();
+        let schema = Arc::new(
+            StructType::try_new([
+                StructField::new("id", DataType::LONG, true),
+                StructField::new("other", DataType::LONG, true),
+            ])
+            .unwrap(),
+        );
+        spawn_blocking_with_span(move || {
+            let result = create_table(table_url.as_str(), schema, "test", true)
+                .with_data_layout(DataLayout::clustered(["id"]))
+                .with_table_properties([("delta.dataSkippingNumIndexedCols", "0")])
+                .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))
+                .unwrap()
+                .commit(engine.as_ref())
+                .unwrap();
+            assert!(matches!(result, CommitResult::Committed(_)));
+        })
+        .await
+        .unwrap();
+
+        let mut blind = BlindDeltaTable::try_new_with_log_store(log_store.clone())
+            .await
+            .unwrap();
+        let expected = serde_json::json!({
+            "numRecords": 3,
+            "minValues": {"id": 1, "other": 10},
+            "maxValues": {"id": 3, "other": 30},
+            "nullCount": {"id": 0, "other": 1}
+        });
+        let add = Add {
+            path: "part-00000.parquet".to_string(),
+            size: 128,
+            data_change: true,
+            stats: Some(expected.to_string()),
+            ..Default::default()
+        };
+
+        let version = blind.commit(vec![add]).await.unwrap();
+        let bytes = log_store.read_commit_entry(version).await.unwrap().unwrap();
+        let actions: Vec<serde_json::Value> = serde_json::Deserializer::from_slice(&bytes)
+            .into_iter()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        let committed_add = actions.iter().find_map(|action| action.get("add")).unwrap();
+        let actual: serde_json::Value =
+            serde_json::from_str(committed_add["stats"].as_str().unwrap()).unwrap();
+        assert_eq!(actual["numRecords"], expected["numRecords"]);
+        for field in ["minValues", "maxValues", "nullCount"] {
+            assert_eq!(actual[field]["id"], expected[field]["id"]);
+            assert!(actual[field].get("other").is_none());
+        }
+    }
+
     #[test]
     fn test_adds_to_record_batch() {
         let adds = vec![
@@ -557,7 +587,10 @@ mod tests {
             },
         ];
 
-        let batch = adds_to_record_batch(&adds).unwrap();
+        let stats_schema = Arc::new(
+            StructType::try_new([StructField::new("numRecords", DataType::LONG, true)]).unwrap(),
+        );
+        let batch = adds_to_record_batch(&adds, stats_schema).unwrap();
         assert_eq!(batch.num_rows(), 2);
         assert_eq!(batch.num_columns(), 5);
 
@@ -576,6 +609,87 @@ mod tests {
             .unwrap();
         assert_eq!(size_col.value(0), 1024);
         assert_eq!(size_col.value(1), 2048);
+    }
+
+    #[test]
+    fn test_adds_to_record_batch_preserves_nested_statistics() {
+        use arrow::array::{Array, AsArray};
+        use arrow::datatypes::{Decimal128Type, Int64Type};
+
+        let nested = |data_type| {
+            let amount =
+                StructType::try_new([StructField::new("amount", data_type, true)]).unwrap();
+            StructType::try_new([StructField::new("details", amount, true)]).unwrap()
+        };
+        let schema = Arc::new(
+            StructType::try_new([
+                StructField::new("numRecords", DataType::LONG, true),
+                StructField::new("nullCount", nested(DataType::LONG), true),
+                StructField::new("minValues", nested(DataType::decimal(38, 2).unwrap()), true),
+                StructField::new("maxValues", nested(DataType::decimal(38, 2).unwrap()), true),
+                StructField::new("tightBounds", DataType::BOOLEAN, true),
+            ])
+            .unwrap(),
+        );
+        let adds = [
+            Add {
+                stats: Some(
+                    r#"{"numRecords":3,"nullCount":{"details":{"amount":1}},"minValues":{"details":{"amount":12345678901234567890.12}},"maxValues":{"details":{"amount":12345678901234567890.13}},"tightBounds":true}"#
+                        .to_string(),
+                ),
+                ..Default::default()
+            },
+            Add::default(),
+        ];
+
+        let batch = adds_to_record_batch(&adds, schema).unwrap();
+        let stats = batch.column_by_name("stats").unwrap().as_struct();
+        let amount = |field| {
+            stats
+                .column_by_name(field)
+                .unwrap()
+                .as_struct()
+                .column_by_name("details")
+                .unwrap()
+                .as_struct()
+                .column_by_name("amount")
+                .unwrap()
+        };
+        assert_eq!(amount("nullCount").as_primitive::<Int64Type>().value(0), 1);
+        assert_eq!(
+            amount("minValues")
+                .as_primitive::<Decimal128Type>()
+                .value(0),
+            1234567890123456789012_i128
+        );
+        assert_eq!(
+            amount("maxValues")
+                .as_primitive::<Decimal128Type>()
+                .value(0),
+            1234567890123456789013_i128
+        );
+        assert!(
+            stats
+                .column_by_name("tightBounds")
+                .unwrap()
+                .as_boolean()
+                .value(0)
+        );
+        assert!(stats.is_null(1));
+    }
+
+    #[test]
+    fn test_adds_to_record_batch_rejects_invalid_statistics() {
+        let schema = Arc::new(
+            StructType::try_new([StructField::new("numRecords", DataType::LONG, true)]).unwrap(),
+        );
+        for stats in ["{", r#"{"numRecords":"invalid"}"#] {
+            let add = Add {
+                stats: Some(stats.to_string()),
+                ..Default::default()
+            };
+            assert!(adds_to_record_batch(&[add], schema.clone()).is_err());
+        }
     }
 
     #[tokio::test]
@@ -863,7 +977,10 @@ mod tests {
             },
         ];
 
-        let batch = adds_to_record_batch(&adds).unwrap();
+        let stats_schema = Arc::new(
+            StructType::try_new([StructField::new("numRecords", DataType::LONG, true)]).unwrap(),
+        );
+        let batch = adds_to_record_batch(&adds, stats_schema).unwrap();
 
         // Get the stats column (index 4)
         let stats_col = batch
@@ -909,7 +1026,10 @@ mod tests {
             clustering_provider: None,
         }];
 
-        let batch = adds_to_record_batch(&adds).unwrap();
+        let stats_schema = Arc::new(
+            StructType::try_new([StructField::new("numRecords", DataType::LONG, true)]).unwrap(),
+        );
+        let batch = adds_to_record_batch(&adds, stats_schema).unwrap();
         assert_eq!(batch.num_rows(), 1);
 
         // Verify partition values map was created with 3 entries
@@ -941,7 +1061,10 @@ mod tests {
             clustering_provider: None,
         }];
 
-        let batch = adds_to_record_batch(&adds).unwrap();
+        let stats_schema = Arc::new(
+            StructType::try_new([StructField::new("numRecords", DataType::LONG, true)]).unwrap(),
+        );
+        let batch = adds_to_record_batch(&adds, stats_schema).unwrap();
         assert_eq!(batch.num_rows(), 1);
 
         // Verify partition values map has 1 entry with null value
