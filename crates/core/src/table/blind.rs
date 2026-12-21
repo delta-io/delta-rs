@@ -41,6 +41,27 @@ use crate::logstore::{LogStoreRef, ObjectStoreRef, StorageConfig};
 /// Maximum number of commit retries for blind append operations.
 const BLIND_COMMIT_MAX_RETRIES: usize = 15;
 
+/// Options for committing file additions through [`BlindDeltaTable`].
+///
+/// Application transaction identifiers are recorded atomically with the added files.
+#[derive(Debug, Clone, Default)]
+pub struct BlindCommitOptions {
+    transaction_ids: Vec<(String, i64)>,
+}
+
+impl BlindCommitOptions {
+    /// Record an application-specific transaction version with the file additions.
+    ///
+    /// Each application id must be unique within a commit. The kernel rejects duplicate
+    /// ids and sets each action's `lastUpdated` to the commit timestamp.
+    /// Recording an identifier does not automatically skip previously committed batches;
+    /// callers must check [`BlindDeltaTable::transaction_version`] before replaying them.
+    pub fn with_transaction_id(mut self, app_id: impl Into<String>, version: i64) -> Self {
+        self.transaction_ids.push((app_id.into(), version));
+        self
+    }
+}
+
 /// A Delta table optimized for blind append-only write operations.
 ///
 /// `BlindDeltaTable` loads only the table metadata (protocol, schema, properties)
@@ -136,6 +157,17 @@ impl BlindDeltaTable {
         self.snapshot.version()
     }
 
+    /// Return the application transaction version recorded in this handle's snapshot.
+    ///
+    /// Returns `None` if the application has no retained transaction identifier. This
+    /// lookup respects transaction retention and does not refresh the snapshot to include
+    /// other writers' commits. Lookup failures are returned as errors.
+    pub async fn transaction_version(&self, app_id: impl ToString) -> DeltaResult<Option<i64>> {
+        self.snapshot
+            .application_transaction_version(self.log_store.as_ref(), app_id.to_string())
+            .await
+    }
+
     /// Get the table metadata.
     pub fn metadata(&self) -> &Metadata {
         self.snapshot.metadata()
@@ -176,6 +208,12 @@ impl BlindDeltaTable {
     /// This commits the provided Add actions as an append operation to the Delta table
     /// using the Kernel Transaction API directly. Statistics are projected to the
     /// transaction statistics schema and parsed using the kernel JSON conversion rules.
+    /// Invalid date, timestamp, and decimal values become null within the statistics.
+    ///
+    /// # Errors
+    ///
+    /// Malformed statistics JSON or fields that cannot be decoded cause an error before
+    /// any commit is written.
     ///
     /// # Arguments
     ///
@@ -185,6 +223,34 @@ impl BlindDeltaTable {
     ///
     /// The new version number after the commit.
     pub async fn commit(&mut self, adds: Vec<Add>) -> DeltaResult<u64> {
+        self.commit_with(adds, BlindCommitOptions::default()).await
+    }
+
+    /// Commit file additions and application transaction identifiers atomically.
+    ///
+    /// Statistics follow the same conversion rules as [`Self::commit`]. Application
+    /// identifiers are retained across retryable commit attempts. A conflicting commit
+    /// returns [`crate::DeltaTableError::VersionAlreadyExists`]; callers must reopen the
+    /// table and check [`Self::transaction_version`] before retrying their batch.
+    ///
+    /// Returns the committed table version and updates this handle to that version.
+    ///
+    /// # Example
+    ///
+    /// ```no_run
+    /// # async fn append(table: &mut deltalake_core::BlindDeltaTable,
+    /// #     adds: Vec<deltalake_core::kernel::Add>) -> deltalake_core::DeltaResult<u64> {
+    /// use deltalake_core::BlindCommitOptions;
+    ///
+    /// let options = BlindCommitOptions::default().with_transaction_id("stream", 42);
+    /// table.commit_with(adds, options).await
+    /// # }
+    /// ```
+    pub async fn commit_with(
+        &mut self,
+        adds: Vec<Add>,
+        options: BlindCommitOptions,
+    ) -> DeltaResult<u64> {
         use crate::DeltaTableError;
         use crate::kernel::spawn_blocking_with_span;
 
@@ -201,6 +267,10 @@ impl BlindDeltaTable {
                 )
                 .build(engine.as_ref(), committer)
                 .map_err(DeltaTableError::from)?;
+
+            for (app_id, version) in options.transaction_ids {
+                txn = txn.with_transaction_id(app_id, version);
+            }
 
             let add_files_batch = adds_to_record_batch(&adds, txn.stats_schema()?)?;
             txn.add_files(Box::new(ArrowEngineData::new(add_files_batch)));
@@ -690,6 +760,203 @@ mod tests {
             };
             assert!(adds_to_record_batch(&[add], schema.clone()).is_err());
         }
+    }
+
+    async fn table_for_application_transactions() -> BlindDeltaTable {
+        let table = CreateBuilder::new()
+            .with_location("memory:///")
+            .with_columns(vec![StructField::new("id", DataType::LONG, true)])
+            .await
+            .unwrap();
+
+        BlindDeltaTable::try_new_with_log_store(table.log_store())
+            .await
+            .unwrap()
+    }
+
+    fn application_transaction_add(path: &str) -> Add {
+        Add {
+            path: path.to_string(),
+            size: 10,
+            modification_time: 1,
+            data_change: true,
+            stats: Some(
+                r#"{"numRecords":1,"minValues":{"id":1},"maxValues":{"id":1},"nullCount":{"id":0}}"#
+                    .to_string(),
+            ),
+            ..Default::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn test_blind_commit_application_transactions_atomically() {
+        let mut table = table_for_application_transactions().await;
+        let log_store = table.log_store();
+        let options = BlindCommitOptions::default()
+            .with_transaction_id("consumer-a", 42)
+            .with_transaction_id("consumer-b", -7);
+
+        let version = table
+            .commit_with(vec![application_transaction_add("part-1.parquet")], options)
+            .await
+            .unwrap();
+        assert_eq!(version, 1);
+        assert_eq!(table.version(), version);
+
+        let bytes = log_store.read_commit_entry(version).await.unwrap().unwrap();
+        let actions: Vec<serde_json::Value> = serde_json::Deserializer::from_slice(&bytes)
+            .into_iter()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        let adds: Vec<_> = actions
+            .iter()
+            .filter_map(|action| action.get("add"))
+            .collect();
+        assert_eq!(adds.len(), 1);
+        assert_eq!(adds[0]["path"], "part-1.parquet");
+        assert_eq!(adds[0]["dataChange"], true);
+
+        let transactions: Vec<_> = actions
+            .iter()
+            .filter_map(|action| action.get("txn"))
+            .collect();
+        assert_eq!(transactions.len(), 2);
+        let versions: HashMap<_, _> = transactions
+            .iter()
+            .map(|txn| {
+                (
+                    txn["appId"].as_str().unwrap(),
+                    txn["version"].as_i64().unwrap(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            versions,
+            HashMap::from([("consumer-a", 42), ("consumer-b", -7)])
+        );
+
+        let commit_info = actions
+            .iter()
+            .find_map(|action| action.get("commitInfo"))
+            .unwrap();
+        let timestamp = commit_info["timestamp"].as_i64().unwrap();
+        for transaction in transactions {
+            assert_eq!(transaction["lastUpdated"].as_i64(), Some(timestamp));
+        }
+
+        let reopened = BlindDeltaTable::try_new_with_log_store(log_store.clone())
+            .await
+            .unwrap();
+        assert_eq!(reopened.version(), version);
+        for current in [&table, &reopened] {
+            for (app_id, expected) in [
+                ("consumer-a", Some(42)),
+                ("consumer-b", Some(-7)),
+                ("unknown-consumer", None),
+            ] {
+                assert_eq!(
+                    current.transaction_version(app_id).await.unwrap(),
+                    expected,
+                    "application {app_id}"
+                );
+            }
+        }
+        assert!(
+            log_store
+                .read_commit_entry(version + 1)
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn test_blind_commit_rejects_duplicate_application_ids() {
+        let mut table = table_for_application_transactions().await;
+        let options = BlindCommitOptions::default()
+            .with_transaction_id("duplicated-app", 1)
+            .with_transaction_id("duplicated-app", 2);
+
+        let error = table
+            .commit_with(vec![application_transaction_add("part-1.parquet")], options)
+            .await
+            .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("app_id duplicated-app already exists in transaction"),
+            "unexpected error: {error}"
+        );
+        assert_eq!(table.version(), 0);
+        assert!(
+            table
+                .log_store()
+                .read_commit_entry(1)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(
+            table.transaction_version("duplicated-app").await.unwrap(),
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn test_blind_application_transaction_conflict_preserves_winner() {
+        let mut winner = table_for_application_transactions().await;
+        let log_store = winner.log_store();
+        let mut stale = BlindDeltaTable::try_new_with_log_store(log_store.clone())
+            .await
+            .unwrap();
+
+        let version = winner
+            .commit_with(
+                vec![application_transaction_add("winner.parquet")],
+                BlindCommitOptions::default().with_transaction_id("winner-app", 1),
+            )
+            .await
+            .unwrap();
+        assert_eq!(version, 1);
+        let winning_commit = log_store.read_commit_entry(version).await.unwrap().unwrap();
+        assert_eq!(stale.transaction_version("winner-app").await.unwrap(), None);
+
+        let error = stale
+            .commit_with(
+                vec![application_transaction_add("loser.parquet")],
+                BlindCommitOptions::default().with_transaction_id("loser-app", 2),
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(error, crate::DeltaTableError::VersionAlreadyExists(1)),
+            "unexpected error: {error}"
+        );
+        assert_eq!(stale.version(), 0);
+        assert_eq!(
+            log_store.read_commit_entry(version).await.unwrap().unwrap(),
+            winning_commit
+        );
+        assert!(
+            log_store
+                .read_commit_entry(version + 1)
+                .await
+                .unwrap()
+                .is_none()
+        );
+
+        let reopened = BlindDeltaTable::try_new_with_log_store(log_store)
+            .await
+            .unwrap();
+        assert_eq!(reopened.version(), version);
+        assert_eq!(
+            reopened.transaction_version("winner-app").await.unwrap(),
+            Some(1)
+        );
+        assert_eq!(
+            reopened.transaction_version("loser-app").await.unwrap(),
+            None
+        );
     }
 
     #[tokio::test]
