@@ -1,0 +1,182 @@
+import json
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
+from pathlib import Path
+from threading import Barrier
+
+import pytest
+from arro3.core import Array, DataType, Table
+from arro3.io import write_parquet
+
+from deltalake import BlindDeltaTable, DeltaTable, QueryBuilder
+from deltalake.exceptions import CommitFailedError, TableNotFoundError
+from deltalake.schema import Field, Schema, StructType
+from deltalake.transaction import AddAction
+
+
+def _write_add(
+    table_path: Path,
+    path: str,
+    ids: list[int],
+    partition_values: dict[str, str | None] | None = None,
+) -> AddAction:
+    file_path = table_path / path
+    file_path.parent.mkdir(parents=True, exist_ok=True)
+    write_parquet(Table.from_pydict({"id": Array(ids, DataType.int64())}), file_path)
+    return AddAction(
+        path=path,
+        size=file_path.stat().st_size,
+        partition_values=partition_values or {},
+        modification_time=1_700_000_000_000,
+        data_change=True,
+        stats=json.dumps({"numRecords": len(ids)}),
+    )
+
+
+def _read_ids(table_path: Path) -> list[int]:
+    data = (
+        QueryBuilder()
+        .register("tbl", DeltaTable(table_path))
+        .execute("SELECT id FROM tbl ORDER BY id")
+        .read_all()
+    )
+    return data["id"].to_pylist()
+
+
+@pytest.mark.parametrize("as_uri", [False, True], ids=["path", "uri"])
+def test_open_schema_and_version(tmp_path: Path, as_uri: bool):
+    schema = Schema(
+        [
+            Field("id", "long"),
+            Field("details", StructType([Field("name", "string")])),
+        ]
+    )
+    DeltaTable.create(tmp_path, schema)
+
+    table = BlindDeltaTable(
+        tmp_path.as_uri() if as_uri else tmp_path, storage_options={}
+    )
+
+    assert table.version() == 0
+    assert isinstance(table.schema(), Schema)
+    assert table.schema() == schema
+
+
+@pytest.mark.parametrize("partition", ["west", None], ids=["value", "null"])
+def test_commit_prewritten_partitioned_file(tmp_path: Path, partition: str | None):
+    schema = Schema([Field("id", "long"), Field("region", "string")])
+    DeltaTable.create(tmp_path, schema, partition_by=["region"])
+    table = BlindDeltaTable(tmp_path)
+    directory = partition if partition is not None else "__HIVE_DEFAULT_PARTITION__"
+    adds = [
+        _write_add(
+            tmp_path,
+            f"region={directory}/part-{value}.parquet",
+            [value],
+            {"region": partition},
+        )
+        for value in [10, 20]
+    ]
+
+    version = table.commit(adds)
+
+    assert version == 1
+    assert table.version() == version
+    actions = [
+        json.loads(line)
+        for line in (tmp_path / "_delta_log" / f"{version:020}.json")
+        .read_text()
+        .splitlines()
+    ]
+    committed = {
+        action["add"]["path"]: action["add"] for action in actions if "add" in action
+    }
+    assert set(committed) == {add.path for add in adds}
+    for add in adds:
+        actual = committed[add.path]
+        assert actual["size"] == add.size
+        assert actual["partitionValues"] == add.partition_values
+        assert actual["modificationTime"] == add.modification_time
+        assert actual["dataChange"] is True
+        assert json.loads(actual["stats"])["numRecords"] == 1
+    result = (
+        QueryBuilder()
+        .register("tbl", DeltaTable(tmp_path))
+        .execute("SELECT id, region FROM tbl ORDER BY id")
+        .read_all()
+    )
+    assert result["id"].to_pylist() == [10, 20]
+    assert result["region"].to_pylist() == [partition, partition]
+
+
+def test_conflict_then_reopen_and_retry(tmp_path: Path):
+    DeltaTable.create(tmp_path, Schema([Field("id", "long")]))
+    winner = BlindDeltaTable(tmp_path)
+    stale = BlindDeltaTable(tmp_path)
+    first = _write_add(tmp_path, "first.parquet", [1])
+    second = _write_add(tmp_path, "second.parquet", [2])
+    assert winner.commit([first]) == 1
+    winning_commit = (tmp_path / "_delta_log" / f"{1:020}.json").read_bytes()
+
+    with pytest.raises(CommitFailedError):
+        stale.commit([second])
+
+    assert stale.version() == 0
+    assert (tmp_path / "_delta_log" / f"{1:020}.json").read_bytes() == winning_commit
+    assert not (tmp_path / "_delta_log" / f"{2:020}.json").exists()
+    assert _read_ids(tmp_path) == [1]
+
+    reopened = BlindDeltaTable(tmp_path)
+    assert reopened.commit([second]) == 2
+    assert reopened.version() == 2
+    assert _read_ids(tmp_path) == [1, 2]
+
+
+def test_missing_table(tmp_path: Path):
+    with pytest.raises(TableNotFoundError):
+        BlindDeltaTable(tmp_path / "missing")
+
+
+@pytest.mark.parametrize(
+    "changes, error, message",
+    [
+        pytest.param({"size": "invalid"}, TypeError, None, id="invalid-size"),
+        pytest.param(
+            {"data_change": False}, ValueError, "data_change=True", id="no-data-change"
+        ),
+    ],
+)
+def test_invalid_add_action_does_not_commit(tmp_path: Path, changes, error, message):
+    DeltaTable.create(tmp_path, Schema([Field("id", "long")]))
+    table = BlindDeltaTable(tmp_path)
+    add = _write_add(tmp_path, "part.parquet", [1])
+
+    with pytest.raises(error, match=message):
+        table.commit([replace(add, **changes)])
+
+    assert table.version() == 0
+    assert not (tmp_path / "_delta_log" / f"{1:020}.json").exists()
+    assert table.commit([add]) == 1
+
+
+@pytest.mark.timeout(timeout=20, method="thread")
+def test_shared_handle_serializes_commits(tmp_path: Path):
+    schema = Schema([Field("id", "long")])
+    DeltaTable.create(tmp_path, schema)
+    table = BlindDeltaTable(tmp_path)
+    adds = [_write_add(tmp_path, f"part-{value}.parquet", [value]) for value in [1, 2]]
+    barrier = Barrier(2, timeout=5)
+
+    def commit(add: AddAction) -> int:
+        barrier.wait()
+        assert table.schema() == schema
+        version = table.commit([add])
+        assert table.version() >= version
+        return version
+
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        versions = list(executor.map(commit, adds))
+
+    assert sorted(versions) == [1, 2]
+    assert table.version() == 2
+    assert _read_ids(tmp_path) == [1, 2]
