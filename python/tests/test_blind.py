@@ -62,6 +62,22 @@ def test_open_schema_and_version(tmp_path: Path, as_uri: bool):
     assert table.schema() == schema
 
 
+def test_storage_options_select_local_backend_root(tmp_path: Path):
+    table_path = tmp_path / "table"
+    schema = Schema([Field("id", "long")])
+    DeltaTable.create(table_path, schema)
+
+    table = BlindDeltaTable(
+        "fs://localhost/table", storage_options={"opendal.root": str(tmp_path)}
+    )
+
+    assert table.schema() == schema
+    assert table.version() == 0
+    assert table.commit([_write_add(table_path, "part.parquet", [42])]) == 1
+    assert DeltaTable(table_path).version() == 1
+    assert _read_ids(table_path) == [42]
+
+
 @pytest.mark.parametrize("partition", ["west", None], ids=["value", "null"])
 def test_commit_prewritten_partitioned_file(tmp_path: Path, partition: str | None):
     schema = Schema([Field("id", "long"), Field("region", "string")])

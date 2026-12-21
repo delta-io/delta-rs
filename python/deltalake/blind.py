@@ -15,6 +15,9 @@ class BlindDeltaTable:
 
     This limited handle supports schema/version access and append commits.
     Open a new handle to observe commits made by other writers.
+
+    Operations on the same handle are serialized: schema and version access
+    wait for an ongoing commit. Waiting releases the Python GIL.
     """
 
     def __init__(
@@ -76,6 +79,8 @@ class BlindDeltaTable:
         Notes
         -----
         Currently only ``numRecords`` is retained from ``AddAction.stats``.
+        The Rust commit loop allows up to 15 attempts for retryable I/O errors.
+        This limit is fixed; commit conflicts return immediately.
         Repeated calls do not deduplicate files. Other errors can occur after
         log publication; reconcile the commit outcome before retrying.
         """
