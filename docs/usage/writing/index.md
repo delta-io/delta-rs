@@ -78,6 +78,10 @@ protocol; the commit does not read Parquet to validate them. Currently only
 own commits; open a new handle to see changes from other writers. See the API
 reference for conflict and retry behavior.
 
+Pass `max_commit_retries=0` when opening a `BlindDeltaTable` to disable its commit
+I/O retries. The default is 14 retries after the initial attempt. Version conflicts
+return immediately regardless of this setting; storage-client retries are separate.
+
 ## Generated column expressions
 
 delta-rs evaluates generated column expressions using

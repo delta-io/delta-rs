@@ -20,11 +20,12 @@ pub(crate) struct RawBlindDeltaTable {
 #[pymethods]
 impl RawBlindDeltaTable {
     #[new]
-    #[pyo3(signature = (table_uri, storage_options=None))]
+    #[pyo3(signature = (table_uri, storage_options=None, max_commit_retries=None))]
     fn new(
         py: Python<'_>,
         table_uri: String,
         storage_options: Option<HashMap<String, String>>,
+        max_commit_retries: Option<usize>,
     ) -> PyResult<Self> {
         let table = py
             .detach(|| {
@@ -34,6 +35,10 @@ impl RawBlindDeltaTable {
                 ))
             })
             .map_err(PythonError::from)?;
+        let table = match max_commit_retries {
+            Some(max_commit_retries) => table.with_max_commit_retries(max_commit_retries),
+            None => table,
+        };
         Ok(Self {
             table: Mutex::new(table),
         })

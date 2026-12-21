@@ -25,6 +25,7 @@ class BlindDeltaTable:
         table_uri: str | os.PathLike[str],
         *,
         storage_options: dict[str, str] | None = None,
+        max_commit_retries: int | None = None,
     ) -> None:
         """Open an existing Delta table.
 
@@ -34,6 +35,11 @@ class BlindDeltaTable:
             Table location.
         storage_options : dict[str, str], optional
             Options for the storage backend.
+        max_commit_retries : int, optional
+            Retries after the initial commit attempt for retryable I/O errors.
+            Applies to every commit on this handle. Defaults to 14 (15 total
+            attempts); 0 disables retries. Version conflicts return immediately.
+            Storage-client retries are configured separately.
 
         Raises
         ------
@@ -41,7 +47,9 @@ class BlindDeltaTable:
             No Delta table exists at the location.
         """
         self._table = RawBlindDeltaTable(
-            os.fspath(table_uri), storage_options=storage_options
+            os.fspath(table_uri),
+            storage_options=storage_options,
+            max_commit_retries=max_commit_retries,
         )
 
     def schema(self) -> Schema:
@@ -79,8 +87,8 @@ class BlindDeltaTable:
         Notes
         -----
         Currently only ``numRecords`` is retained from ``AddAction.stats``.
-        The Rust commit loop allows up to 15 attempts for retryable I/O errors.
-        This limit is fixed; commit conflicts return immediately.
+        ``max_commit_retries`` controls retryable I/O errors; commit conflicts
+        return immediately.
         Repeated calls do not deduplicate files. Other errors can occur after
         log publication; reconcile the commit outcome before retrying.
         """
