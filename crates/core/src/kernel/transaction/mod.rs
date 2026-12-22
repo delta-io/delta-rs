@@ -1651,6 +1651,35 @@ mod tests {
         assert!(!info.info.contains_key("isBlindAppend"));
     }
 
+    #[cfg(feature = "datafusion")]
+    #[tokio::test]
+    async fn concurrent_create_recognizes_its_own_lost_commit_response() {
+        let store = Arc::new(LostResponseStore::default());
+        let url = Url::parse("memory:///lost_create").unwrap();
+        let table = crate::DeltaTableBuilder::from_url(url.clone())
+            .unwrap()
+            .with_storage_backend(store.clone(), url)
+            .build()
+            .unwrap();
+        store
+            .lose_next_create
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+
+        let table = table
+            .write(vec![get_record_batch(None, false)])
+            .await
+            .unwrap();
+        assert_eq!(table.version(), Some(0));
+        assert!(
+            table
+                .log_store()
+                .read_commit_entry(1)
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
+
     /// Creates a table on a store that loses the response of the next commit put.
     #[cfg(feature = "datafusion")]
     async fn table_losing_next_commit_response() -> crate::DeltaTable {
