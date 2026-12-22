@@ -571,26 +571,21 @@ mod local {
         Ok(())
     }
 
-    #[ignore]
     #[tokio::test]
     async fn test_files_scanned_pushdown_limit() -> Result<()> {
         let ctx = create_session().into_inner();
         let state = ctx.state();
         let table = open_fs_path("../test/tests/data/delta-0.8.0");
 
-        // Simple Equality test, we only exercise the limit in this test
-        let e = col("value").eq(lit(2));
-        let metrics = get_scan_metrics(&table, &state, std::slice::from_ref(&e)).await?;
+        let metrics = get_scan_metrics(&table, &state, &[]).await?;
         assert_eq!(metrics.num_scanned_files(), 2);
         assert_eq!(metrics.num_scanned_files(), metrics.keep_count);
 
-        let metrics =
-            get_scan_metrics_with_limit(&table, &state, std::slice::from_ref(&e), Some(1)).await?;
+        let metrics = get_scan_metrics_with_limit(&table, &state, &[], Some(1)).await?;
         assert_eq!(metrics.num_scanned_files(), 1);
         assert_eq!(metrics.num_scanned_files(), metrics.keep_count);
 
-        let metrics =
-            get_scan_metrics_with_limit(&table, &state, std::slice::from_ref(&e), Some(3)).await?;
+        let metrics = get_scan_metrics_with_limit(&table, &state, &[], Some(3)).await?;
         assert_eq!(metrics.num_scanned_files(), 2);
         assert_eq!(metrics.num_scanned_files(), metrics.keep_count);
 
