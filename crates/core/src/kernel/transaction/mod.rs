@@ -865,7 +865,19 @@ impl<'a> IntoFuture for PreparedCommit<'a> {
                     table_data.eager_snapshot().clone()
                 } else {
                     debug!("committing initial table version 0");
-                    match committer.commit(0, commit_or_bytes.clone()).await {
+                    let mut response = committer.commit(0, commit_or_bytes.clone()).await;
+                    // A conditional put may have succeeded before its response was lost.
+                    // Check for our own commit before handling a competing creator.
+                    if matches!(
+                        response,
+                        Ok(CommitResponse::Conflict { .. })
+                            | Err(TransactionError::VersionAlreadyExists(_))
+                    ) && let CommitOrBytes::LogBytes(bytes) = &commit_or_bytes
+                        && log_store.read_commit_entry(0).await?.as_ref() == Some(bytes)
+                    {
+                        response = Ok(CommitResponse::Committed);
+                    }
+                    match response {
                         Ok(CommitResponse::Committed) => {
                             return Ok(PostCommit {
                                 version: 0,
