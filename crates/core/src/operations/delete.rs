@@ -847,6 +847,41 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn delete_preserves_legacy_spaces_in_remove_paths() -> DeltaResult<()> {
+        let add = metadata_only_add("part=A B/file.parquet", "A B", 1, Some(1), None);
+        let modern = metadata_only_add("part=C D/file.parquet", "C D", 1, Some(1), None);
+        let store = setup_metadata_only_partition_table(vec![add, modern], false)
+            .await?
+            .log_store();
+        // Simulate a pre-#4624 log, where a literal space was left unescaped.
+        let bytes = store.read_commit_entry(0).await?.unwrap();
+        let encoded = std::str::from_utf8(&bytes).unwrap();
+        assert!(encoded.contains("part=A%20B/file.parquet"));
+        let legacy = encoded.replace("part=A%20B/", "part=A B/");
+        store
+            .object_store()
+            .put(
+                &object_store::path::Path::from("_delta_log/00000000000000000000.json"),
+                legacy.into(),
+            )
+            .await?;
+
+        let mut table = DeltaTable::new(store.clone());
+        table.load().await?;
+        let (_, metrics) = table.delete().await?;
+        assert_eq!(metrics.num_removed_files, 2);
+        let commit = store.read_commit_entry(1).await?.unwrap();
+        let log = std::str::from_utf8(&commit).unwrap();
+        assert!(log.contains("part=A B/file.parquet"));
+        assert!(log.contains("part=C%20D/file.parquet"));
+
+        let mut reloaded = DeltaTable::new(store);
+        reloaded.load().await?;
+        assert_eq!(reloaded.snapshot()?.log_data().num_files(), 0);
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn test_delete_on_empty_table() -> DeltaResult<()> {
         let table = setup_table(None).await;
         let batch = get_record_batch(None, false);
