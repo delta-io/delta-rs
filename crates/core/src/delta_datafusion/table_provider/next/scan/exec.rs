@@ -688,7 +688,11 @@ impl ExecutionPlan for DeltaScanExec {
         parent_filters: Vec<Arc<dyn PhysicalExpr>>,
         _config: &ConfigOptions,
     ) -> Result<FilterDescription> {
-        if self.has_deletion_vectors() {
+        // Parent filters would drop rows inside the Parquet reader too: before deletion vectors
+        // are applied, and before retained ordinals are assigned.
+        if self.has_deletion_vectors()
+            || self.scan_plan.contract.retained_row_index_field().is_some()
+        {
             return Ok(FilterDescription::all_unsupported(
                 &parent_filters,
                 &self.children(),
@@ -1331,6 +1335,44 @@ mod tests {
         assert!(data[0].schema().column_with_name("id").is_some());
         assert!(data[0].schema().column_with_name("file_id").is_none());
 
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_gather_filters_for_pushdown_keeps_filters_above_retained_ordinals() -> TestResult
+    {
+        // Parent filters, such as a join's dynamic filter, would drop rows in the Parquet reader
+        // before ordinals are assigned. The simple table has no deletion vectors.
+        let table = TestTables::Simple.table_builder()?.load().await?;
+        let session = Arc::new(create_session().into_inner());
+        for retain in [false, true] {
+            let provider = table.table_provider();
+            let provider = if retain {
+                provider.with_row_index_column("row_ordinal").await?
+            } else {
+                provider.await?
+            };
+            let scan = provider.scan(&session.state(), None, &[], None).await?;
+            let exec = scan
+                .downcast_ref::<DeltaScanExec>()
+                .expect("planner must return DeltaScanExec");
+            assert!(!exec.has_deletion_vectors());
+            let filter = session.state().create_physical_expr(
+                col("id").gt_eq(lit(3i64)),
+                &exec.schema().clone().to_dfschema()?,
+            )?;
+            let description = exec.gather_filters_for_pushdown(
+                FilterPushdownPhase::Post,
+                vec![filter],
+                session.state().config().options(),
+            )?;
+            let pushed = &description.parent_filters()[0][0].discriminant;
+            assert_eq!(
+                matches!(pushed, PushedDown::Yes),
+                !retain,
+                "retain ordinals={retain}"
+            );
+        }
         Ok(())
     }
 
@@ -2508,6 +2550,12 @@ mod tests {
     const DV_TABLE_PATH: &str = "../test/tests/data/deletion_vectors";
 
     fn physical_dv_fixture() -> TestResult<tempfile::TempDir> {
+        physical_dv_fixture_with_stats(false)
+    }
+
+    /// With `min_max`, file stats include `id` bounds, so data skipping can drop part-0 (the
+    /// only file with a deletion vector) and leave a scan of files without one.
+    fn physical_dv_fixture_with_stats(min_max: bool) -> TestResult<tempfile::TempDir> {
         use delta_kernel::actions::deletion_vector_writer::{
             KernelDeletionVector, StreamingDeletionVectorWriter,
         };
@@ -2536,7 +2584,17 @@ mod tests {
                 "size": std::fs::metadata(dir.path().join(&path))?.len(),
                 "modificationTime": 0,
                 "dataChange": true,
-                "stats": json!({"numRecords": ids.len()}).to_string(),
+                "stats": if min_max {
+                    json!({
+                        "numRecords": ids.len(),
+                        "minValues": {"id": ids.first()},
+                        "maxValues": {"id": ids.last()},
+                        "nullCount": {"id": 0},
+                    })
+                } else {
+                    json!({"numRecords": ids.len()})
+                }
+                .to_string(),
             });
             if file_index == 0 {
                 let dv_path = dir.path().join("dv-0.bin");
@@ -3146,6 +3204,44 @@ mod tests {
             ],
             &batches
         );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_scan_with_row_ordinals_keeps_filters_above_files_without_dvs() -> TestResult {
+        // `id >= 7` skips part-0, the only file with a deletion vector, so the scan reads part-1
+        // (ids 6 and 7) alone. 7 is still the second row of its file.
+        let fixture = physical_dv_fixture_with_stats(true)?;
+        for pushdown in [true, false] {
+            let session = dv_session(pushdown);
+            let table =
+                crate::open_table(url::Url::from_directory_path(fixture.path()).unwrap()).await?;
+            let provider = table
+                .table_provider()
+                .with_session(Arc::new(session.state()))
+                .with_row_index_column("row_ordinal")
+                .await?;
+            session.register_table("t", provider)?;
+            let plan = session
+                .sql("select id, row_ordinal from t where id >= 7")
+                .await?
+                .create_physical_plan()
+                .await?;
+            let exec = find_delta_scan(&plan).expect("plan must contain DeltaScanExec");
+            assert!(!exec.has_deletion_vectors(), "part-0 must be skipped");
+            assert_eq!(parquet_predicates(&plan), Vec::<String>::new());
+            let batches = collect(plan, session.task_ctx()).await?;
+            assert_batches_sorted_eq!(
+                [
+                    "+----+-------------+",
+                    "| id | row_ordinal |",
+                    "+----+-------------+",
+                    "| 7  | 2           |",
+                    "+----+-------------+",
+                ],
+                &batches
+            );
+        }
         Ok(())
     }
 

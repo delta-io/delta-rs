@@ -20,6 +20,7 @@ use arrow_schema::{DataType, Field, FieldRef, SchemaBuilder};
 use datafusion::common::error::Result;
 use datafusion::common::tree_node::{Transformed, TreeNode};
 use datafusion::common::{DataFusionError, HashMap, HashSet, plan_err};
+use datafusion::functions::core::getfield::GetFieldFunc;
 use datafusion::logical_expr::utils::conjunction;
 use datafusion::logical_expr::{BinaryExpr, Operator, TableProviderFilterPushDown};
 use datafusion::prelude::Expr;
@@ -715,8 +716,10 @@ fn cannot_fail(expr: &Expr) -> bool {
         }
         Expr::InList(in_list) => cannot_fail(&in_list.expr) && in_list.list.iter().all(cannot_fail),
         Expr::TryCast(try_cast) => cannot_fail(&try_cast.expr),
+        // Match the built-in implementation, not the name: a registered UDF can be named
+        // `get_field` too.
         Expr::ScalarFunction(function) => {
-            function.name() == "get_field"
+            function.func.inner().is::<GetFieldFunc>()
                 && function
                     .args
                     .iter()
@@ -868,6 +871,39 @@ mod tests {
             | DataType::FixedSizeList(inner, _) => data_type_has_view_types(inner.data_type()),
             _ => false,
         }
+    }
+
+    #[test]
+    fn test_cannot_fail_matches_get_field_by_implementation() {
+        use datafusion::logical_expr::{
+            ColumnarValue, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, Volatility,
+        };
+
+        /// A user function that shares the built-in's name and can fail.
+        #[derive(Debug, PartialEq, Eq, Hash)]
+        struct NamedGetField(Signature);
+
+        impl ScalarUDFImpl for NamedGetField {
+            fn name(&self) -> &str {
+                "get_field"
+            }
+            fn signature(&self) -> &Signature {
+                &self.0
+            }
+            fn return_type(&self, _arg_types: &[DataType]) -> Result<DataType> {
+                Ok(DataType::Int64)
+            }
+            fn invoke_with_args(&self, _args: ScalarFunctionArgs) -> Result<ColumnarValue> {
+                plan_err!("fails on some rows")
+            }
+        }
+
+        let builtin = datafusion::functions::core::expr_fn::get_field(col("s"), "a").eq(lit(1));
+        assert!(cannot_fail(&builtin));
+
+        let udf = ScalarUDF::new_from_impl(NamedGetField(Signature::any(2, Volatility::Immutable)));
+        let named = udf.call(vec![col("s"), lit("a")]).eq(lit(1));
+        assert!(!cannot_fail(&named));
     }
 
     #[tokio::test]
