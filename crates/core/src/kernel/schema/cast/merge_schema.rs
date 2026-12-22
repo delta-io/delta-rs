@@ -298,7 +298,11 @@ pub(crate) fn merge_arrow_field(
                     // the left table field.
                 }
             };
-            Ok(new_field)
+            // try_merge ORs nullability, so a nullable batch field would
+            // silently drop NOT NULL from a pre-existing column. Pre-existing
+            // columns keep their own nullability; dropping NOT NULL should be
+            // an explicit ALTER, not a side effect of a write.
+            Ok(new_field.with_nullable(left.is_nullable())))
         }
     }
 }
@@ -623,5 +627,26 @@ mod tests {
             new_child.is_nullable(),
             "newly merged nested columns must be nullable"
         );
+    }
+
+        #[test]
+        fn merge_arrow_schema_existing_not_null_survives_nullable_batch() {
+        use super::merge_arrow_schema;
+        use arrow_schema::Schema as ArrowSchema;
+        use std::sync::Arc;
+
+        let table_schema = Arc::new(ArrowSchema::new(vec![ArrowField::new(
+            "id",
+            DataType::Int32,
+            false,
+        )]));
+        let batch_schema = Arc::new(ArrowSchema::new(vec![
+            ArrowField::new("id", DataType::Int32, true),
+            ArrowField::new("extra", DataType::Utf8, true),
+        ]));
+
+        let merged = merge_arrow_schema(table_schema, batch_schema, true).unwrap();
+
+        assert!(!merged.field_with_name("id").unwrap().is_nullable());
     }
 }
