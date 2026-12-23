@@ -145,7 +145,7 @@ struct RawDeltaTable {
 
 type CommitInfo = deltalake::kernel::models::CommitInfo;
 
-/// Iterator over a table's commit infos, newest first, yielded as JSON strings.
+/// Iterator over a table's commit infos, newest first, yielded as `(version, JSON or None)`.
 ///
 /// A background task owns a clone of the table and pushes commit infos through a
 /// bounded channel, so commit files are only read as Python consumes the iterator.
@@ -155,8 +155,8 @@ struct CommitInfoIterator {
 }
 
 struct CommitInfoIteratorState {
-    first: Option<(Version, CommitInfo)>,
-    rx: Option<tokio::sync::mpsc::Receiver<DeltaResult<(Version, CommitInfo)>>>,
+    first: Option<(Version, Option<CommitInfo>)>,
+    rx: Option<tokio::sync::mpsc::Receiver<DeltaResult<(Version, Option<CommitInfo>)>>>,
 }
 
 #[pymethods]
@@ -165,8 +165,8 @@ impl CommitInfoIterator {
         slf
     }
 
-    fn __next__(&self, py: Python<'_>) -> PyResult<Option<(Version, String)>> {
-        let commit = py.detach(|| -> PyResult<Option<(Version, CommitInfo)>> {
+    fn __next__(&self, py: Python<'_>) -> PyResult<Option<(Version, Option<String>)>> {
+        let commit = py.detach(|| -> PyResult<Option<(Version, Option<CommitInfo>)>> {
             let mut state = self.state.lock().map_err(to_rt_err)?;
             if let Some(commit) = state.first.take() {
                 return Ok(Some(commit));
@@ -188,9 +188,10 @@ impl CommitInfoIterator {
         })?;
         commit
             .map(|(version, commit)| {
-                serde_json::to_string(&commit)
+                commit
+                    .map(|commit| serde_json::to_string(&commit).map_err(to_rt_err))
+                    .transpose()
                     .map(|commit| (version, commit))
-                    .map_err(to_rt_err)
             })
             .transpose()
     }
@@ -1438,8 +1439,8 @@ impl RawDeltaTable {
     /// Run the History command on the Delta Table: Returns provenance information,
     /// including the operation, user, and so on, for each write to a table.
     ///
-    /// Returns a lazy [CommitInfoIterator] yielding `(version, commit info JSON)` pairs,
-    /// where the version comes from the commit file name. The table clone is taken
+    /// Returns a lazy [CommitInfoIterator] yielding `(version, commit info JSON or None)`
+    /// pairs, where the version comes from the commit file name. The table clone is taken
     /// under the same lock as the snapshot, and the listing is bounded at the
     /// snapshot's version, so concurrent writes cannot change the result.
     /// See https://github.com/delta-io/delta-rs/issues/4488.

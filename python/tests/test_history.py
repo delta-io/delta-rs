@@ -171,7 +171,10 @@ def test_history_versions_follow_commit_files_without_commit_info(
     commit_path.write_text("".join(x for x in lines if '"commitInfo"' not in x))
     dt = DeltaTable(tmp_path)
 
-    assert [c["version"] for c in dt.history()] == [2, 0]
+    entries = list(dt.history())
+    assert [c["version"] for c in entries] == [2, 1, 0]
+    assert entries[1] == {"version": 1}
+    assert [c["version"] for c in dt.history(2)] == [2, 1]
 
 
 def test_history_limit_zero_is_empty(tmp_path: pathlib.Path, sample_table: Table):

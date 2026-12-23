@@ -262,11 +262,12 @@ impl DeltaTable {
     ///
     /// Unlike [`DeltaTable::history`], the stream is bounded at the version of the loaded table,
     /// so it never yields more than `limit` entries and never yields commits newer than the
-    /// loaded table. Commits without a `commitInfo` action are skipped.
+    /// loaded table. Commits without a `commitInfo` action are still yielded, with `None` for
+    /// the commit info.
     pub fn history_with_versions(
         &self,
         limit: Option<usize>,
-    ) -> BoxStream<'_, DeltaResult<(Version, CommitInfo)>> {
+    ) -> BoxStream<'_, DeltaResult<(Version, Option<CommitInfo>)>> {
         let Some(state) = self.state.as_ref() else {
             return Box::pin(once(ready(Err(DeltaTableError::NotInitialized))));
         };
@@ -279,8 +280,7 @@ impl DeltaTable {
                     .commit_infos(&log_store, limit, true)
                     .await
             })
-            .try_flatten()
-            .try_filter_map(|(version, info)| ready(Ok(info.map(|info| (version, info))))),
+            .try_flatten(),
         )
     }
 
@@ -655,7 +655,7 @@ mod tests {
         .unwrap();
         let table_dir = temp_dir.path().join("simple_table_with_cdc");
         let table_url = Url::from_directory_path(table_dir.canonicalize().unwrap()).unwrap();
-        let versions = |history: Vec<(Version, CommitInfo)>| -> Vec<Version> {
+        let versions = |history: Vec<(Version, Option<CommitInfo>)>| -> Vec<Version> {
             history.into_iter().map(|(version, _)| version).collect()
         };
 
@@ -681,7 +681,11 @@ mod tests {
 
         let table = crate::open_table(table_url).await?;
         let history = table.history_with_versions(None).try_collect().await?;
-        assert_eq!(versions(history), vec![2, 0]);
+        assert_eq!(versions(history), vec![2, 1, 0]);
+        let history: Vec<(Version, Option<CommitInfo>)> =
+            table.history_with_versions(Some(2)).try_collect().await?;
+        assert!(history[1].1.is_none());
+        assert_eq!(versions(history), vec![2, 1]);
         Ok(())
     }
 
