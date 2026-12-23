@@ -146,12 +146,14 @@ async fn plan_restore_file_changes(
     target: &Snapshot,
     deletion_timestamp: i64,
 ) -> DeltaResult<(Vec<Add>, Vec<Remove>)> {
+    // The restored files are committed as new add actions, so they need their full stats.
+    // A checkpoint can hold the stats only in their parsed form, which a raw JSON read misses.
     let target_files: Vec<_> = target
         .active_adds(
             log_store,
             ActiveAddOptions {
                 predicate: None,
-                stats: AddStatsPolicy::RawJson,
+                stats: AddStatsPolicy::Parsed,
             },
         )
         .try_collect()
@@ -611,6 +613,58 @@ mod tests {
         assert_eq!(removes[0].deletion_timestamp, Some(123));
         assert!(!current.has_materialized_files_for_test());
         assert!(!target.has_materialized_files_for_test());
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn restore_keeps_stats_from_a_checkpoint_with_only_struct_stats() -> DeltaResult<()> {
+        // The checkpoint at version 10 of this table holds the stats only as `stats_parsed`.
+        let table_name = "delta-1.2.1-only-struct-stats";
+        let file = "part-00000-7a509247-4f58-4453-9202-51d75dee59af-c000.snappy.parquet";
+        let tmp_dir = tempfile::TempDir::new().unwrap();
+        fs_extra::dir::copy(
+            format!("../test/tests/data/{table_name}"),
+            tmp_dir.path(),
+            &Default::default(),
+        )
+        .unwrap();
+        let table_uri = crate::ensure_table_uri(tmp_dir.path().join(table_name).to_str().unwrap())?;
+        let mut table = crate::open_table(table_uri).await?;
+
+        // Remove a file of the checkpoint from the table and keep its Parquet file, so the
+        // restore has to add the file back.
+        let remove = Remove {
+            path: file.to_string(),
+            data_change: true,
+            deletion_timestamp: Some(1_725_000_000_000),
+            ..Default::default()
+        };
+        commit_actions(&table, vec![Action::Remove(remove)]).await?;
+        table.load().await?;
+
+        let (table, metrics) = table.restore().with_version_to_restore(10).await?;
+        assert_eq!(metrics.num_restored_file, 1);
+
+        let version = table.version().unwrap();
+        let commit = table
+            .log_store()
+            .read_commit_entry(version)
+            .await?
+            .expect("the restore commit exists");
+        let restored = crate::logstore::get_actions(version, &commit)?
+            .into_iter()
+            .find_map(|action| match action {
+                Action::Add(add) if add.path == file => Some(add),
+                _ => None,
+            })
+            .expect("the restore adds the removed file back");
+        let stats: serde_json::Value =
+            serde_json::from_str(restored.stats.as_deref().expect("the add has stats"))?;
+        assert_eq!(stats["numRecords"], 1);
+        assert_eq!(stats["minValues"]["integer"], 0);
+        assert_eq!(stats["maxValues"]["integer"], 0);
+        assert_eq!(stats["nullCount"]["integer"], 0);
 
         Ok(())
     }

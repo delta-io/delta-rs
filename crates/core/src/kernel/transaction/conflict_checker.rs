@@ -1459,8 +1459,9 @@ mod tests {
                 bytes: Bytes::new(),
             };
             let needed = ConflictChecker::needs_active_files(&summary, false, false);
+            // `try_new` exists with and without the datafusion feature, `new` does not.
             let transaction_info =
-                TransactionInfo::new(state.snapshot(), None, None, &actions, false);
+                TransactionInfo::try_new(state.snapshot(), None, None, &actions, false).unwrap();
             let result = ConflictChecker::new(transaction_info, summary, None).check_conflicts();
             (needed, result)
         };
