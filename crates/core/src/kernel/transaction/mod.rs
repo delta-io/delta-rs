@@ -1681,6 +1681,12 @@ mod tests {
             .write(vec![get_record_batch(None, false)])
             .await
             .unwrap();
+        assert_eq!(
+            store.lost_responses(),
+            vec![Path::from(
+                "lost_create/_delta_log/00000000000000000000.json"
+            )]
+        );
         assert_eq!(table.version(), Some(0));
         assert!(
             table
