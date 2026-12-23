@@ -186,7 +186,7 @@ pub struct WriteMetrics {
     pub num_partitions: usize,
     /// Number of rows added
     pub num_added_rows: usize,
-    /// Time taken to execute the entire operation
+    /// Time taken by the write up to the commit, which is not included
     pub execution_time_ms: u64,
     /// Number of retries before successful commit
     #[serde(default)]
@@ -549,11 +549,14 @@ fn timestamp_ntz_into_timestamp_mismatch(
     })
 }
 
-impl std::future::IntoFuture for WriteBuilder {
-    type Output = DeltaResult<DeltaTable>;
-    type IntoFuture = BoxFuture<'static, Self::Output>;
-
-    fn into_future(self) -> Self::IntoFuture {
+impl WriteBuilder {
+    /// Execute the write and return the updated table along with the [`WriteMetrics`].
+    ///
+    /// Awaiting the builder runs the same write and returns only the table. The metrics are the
+    /// ones recorded as `operationMetrics` in the commit.
+    pub fn execute_with_metrics(
+        self,
+    ) -> BoxFuture<'static, DeltaResult<(DeltaTable, WriteMetrics)>> {
         let mut this = self;
         let table_uri = this.log_store.root_url().clone();
         let mode = this.mode;
@@ -574,7 +577,7 @@ impl std::future::IntoFuture for WriteBuilder {
                 };
 
                 let parent = this.log_store.clone();
-                let state = with_operation(&parent, |log_store| async move {
+                let (state, metrics) = with_operation(&parent, |log_store| async move {
                     // Sets the internal marker column of this write apart from input columns.
                     let write_id = Uuid::new_v4();
                     let (session, _) = resolve_session_state(
@@ -706,11 +709,13 @@ impl std::future::IntoFuture for WriteBuilder {
                         )
                         .await?;
 
-                    Ok(commit.snapshot)
+                    metrics.num_retries = commit.metrics.num_retries;
+
+                    Ok((commit.snapshot, metrics))
                 })
                 .await?;
 
-                Ok(DeltaTable::new_with_state(parent, state))
+                Ok((DeltaTable::new_with_state(parent, state), metrics))
             }
             .instrument(tracing::info_span!(
                 "write_operation",
@@ -722,16 +727,30 @@ impl std::future::IntoFuture for WriteBuilder {
     }
 }
 
+impl std::future::IntoFuture for WriteBuilder {
+    type Output = DeltaResult<DeltaTable>;
+    type IntoFuture = BoxFuture<'static, Self::Output>;
+
+    fn into_future(self) -> Self::IntoFuture {
+        Box::pin(async move {
+            let (table, _) = self.execute_with_metrics().await?;
+            Ok(table)
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::DeltaTableBuilder;
     use crate::TableProperty;
     use crate::ensure_table_uri;
     use crate::kernel::CommitInfo;
     use crate::kernel::transaction::{CommitConflictError, TransactionError};
-    use crate::logstore::get_actions;
+    use crate::logstore::{commit_uri_from_version, get_actions};
     use crate::operations::collect_sendable_stream;
     use crate::protocol::SaveMode;
+    use crate::test_utils::lost_response_store::LostResponseStore;
     use crate::test_utils::{TestResult, TestSchemas};
     use crate::writer::test_utils::datafusion::{get_data, get_data_sorted, write_batch};
     use crate::writer::test_utils::{
@@ -749,6 +768,7 @@ mod tests {
     use delta_kernel::schema::MetadataValue;
     use futures::TryStreamExt;
     use itertools::Itertools;
+    use object_store::ObjectStoreExt as _;
     use serde_json::{Value, json};
 
     async fn get_write_metrics(table: &DeltaTable) -> WriteMetrics {
@@ -760,6 +780,14 @@ mod tests {
             .remove("operationMetrics")
             .unwrap();
         serde_json::from_value(metrics).unwrap()
+    }
+
+    async fn assert_metrics_match_commit(table: &DeltaTable, metrics: &WriteMetrics) -> TestResult {
+        assert_eq!(
+            serde_json::to_value(metrics)?,
+            serde_json::to_value(get_write_metrics(table).await)?
+        );
+        Ok(())
     }
 
     async fn query_table(table: &DeltaTable, sql: &str) -> TestResult<Vec<RecordBatch>> {
@@ -1229,6 +1257,60 @@ mod tests {
         let table = DeltaTable::new_in_memory().write(vec![batch]).await?;
         assert_eq!(get_write_metrics(&table).await.num_partitions, 0);
         Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_execute_with_metrics_returns_committed_metrics() -> TestResult {
+        let batch = get_record_batch(None, false);
+        let (table, metrics) = DeltaTable::new_in_memory()
+            .write(vec![batch.clone()])
+            .with_partition_columns(["modified"])
+            .execute_with_metrics()
+            .await?;
+        assert_eq!(table.version(), Some(0));
+        assert_eq!(metrics.num_added_rows, batch.num_rows());
+        assert_eq!(metrics.num_added_files, 2);
+        assert_eq!(metrics.num_removed_files, 0);
+        assert_eq!(metrics.num_partitions, 2);
+        assert_metrics_match_commit(&table, &metrics).await?;
+
+        let (table, metrics) = table
+            .write(vec![batch])
+            .with_save_mode(SaveMode::Overwrite)
+            .execute_with_metrics()
+            .await?;
+        assert_eq!(table.version(), Some(1));
+        assert_eq!(metrics.num_removed_files, 2);
+        assert_metrics_match_commit(&table, &metrics).await
+    }
+
+    #[tokio::test]
+    async fn test_execute_with_metrics_reports_retries() -> TestResult {
+        let batch = get_record_batch(None, false);
+        let store = Arc::new(LostResponseStore::default());
+        let url = Url::parse("memory:///retries")?;
+        let table = DeltaTableBuilder::from_url(url.clone())?
+            .with_storage_backend(store.clone(), url)
+            .build()?
+            .write(vec![batch.clone()])
+            .await?;
+
+        // Take the commit of another append out of the log. The store puts it back when the
+        // write below commits, so that write loses version 1 and has to retry.
+        let log_store = table.log_store();
+        table.clone().write(vec![batch.clone()]).await?;
+        let competing = log_store.read_commit_entry(1).await?.unwrap();
+        log_store
+            .object_store()
+            .delete(&commit_uri_from_version(Some(1)))
+            .await?;
+        *store.competing_create.lock().unwrap() = Some(competing.into());
+
+        let (table, metrics) = table.write(vec![batch]).execute_with_metrics().await?;
+        assert_eq!(table.version(), Some(2));
+        assert_eq!(table.snapshot()?.log_data().num_files(), 3);
+        assert_eq!(metrics.num_retries, 1);
+        assert_metrics_match_commit(&table, &metrics).await
     }
 
     #[tokio::test]
