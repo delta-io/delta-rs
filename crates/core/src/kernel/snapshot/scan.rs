@@ -490,23 +490,25 @@ impl Scan {
         builder.build()
     }
 
-    /// `seed_rows` keeps only the materialized files at these (batch, row) positions.
+    /// Replay the files of this scan from rows that are already in memory.
+    ///
+    /// With `seed_rows` the scan returns only the files of these log replay rows, which were
+    /// read at the given version. Without them it starts from the materialized files of the
+    /// snapshot, and reads the log when there are none.
     #[cfg(feature = "datafusion")]
     pub(crate) fn scan_metadata_seeded(
         &self,
         engine: Arc<dyn Engine>,
         materialized_files: Option<&Arc<MaterializedFiles>>,
-        seed_rows: Option<&[(usize, usize)]>,
+        seed_rows: Option<&(Version, RecordBatch)>,
     ) -> SendableScanMetadataStream {
-        let materialized_seed = materialized_files
-            .and_then(|materialized_files| materialized_files.full_table_seed())
-            .map(|seed| match seed_rows {
-                Some(seed_rows) => seed.retain_rows(seed_rows),
-                None => Ok(seed),
-            })
-            .transpose();
-        match materialized_seed {
-            Ok(Some(materialized_seed)) => {
+        if let Some((version, rows)) = seed_rows {
+            let rows = Box::new(std::iter::once(rows.clone()));
+            return self.scan_metadata_from(engine, *version, rows, None);
+        }
+        match materialized_files.and_then(|materialized_files| materialized_files.full_table_seed())
+        {
+            Some(materialized_seed) => {
                 let (existing_version, existing_data, existing_predicate) =
                     materialized_seed.into_parts();
                 self.scan_metadata_from(
@@ -516,8 +518,7 @@ impl Scan {
                     existing_predicate,
                 )
             }
-            Ok(None) => self.scan_metadata(engine),
-            Err(err) => Box::pin(futures::stream::once(async { Err(err) })),
+            None => self.scan_metadata(engine),
         }
     }
 

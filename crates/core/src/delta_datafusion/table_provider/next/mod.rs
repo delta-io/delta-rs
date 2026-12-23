@@ -28,6 +28,7 @@
 use std::collections::HashSet;
 use std::{borrow::Cow, fmt, sync::Arc};
 
+use arrow::array::RecordBatch;
 use arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use datafusion::common::{DataFusionError, Result};
 use datafusion::datasource::{TableType, sink::DataSinkExec};
@@ -52,7 +53,7 @@ use crate::delta_datafusion::DeltaScanConfig;
 use crate::delta_datafusion::engine::DataFusionEngine;
 use crate::delta_datafusion::table_provider::TableProviderBuilder;
 use crate::kernel::transaction::{PROTOCOL, TransactionError};
-use crate::kernel::{Add, EagerSnapshot, SendableScanMetadataStream, Snapshot};
+use crate::kernel::{Add, EagerSnapshot, SendableScanMetadataStream, Snapshot, Version};
 use crate::logstore::LogStoreRef;
 use crate::protocol::SaveMode;
 use crate::table::normalize_table_url;
@@ -501,7 +502,7 @@ pub struct DeltaScan {
     #[serde(skip)]
     runtime_file_filter: Option<RuntimeFileFilter>,
     #[serde(skip)]
-    seed_rows: Option<Arc<[(usize, usize)]>>,
+    seed_rows: Option<(Version, RecordBatch)>,
 }
 
 /// Deletion vector selection for one data file.
@@ -564,10 +565,11 @@ impl DeltaScan {
         self
     }
 
-    /// Replay only the materialized files at these (batch, row) positions.
-    /// The positions must cover the file selection.
-    pub(crate) fn with_seed_rows(mut self, seed_rows: Vec<(usize, usize)>) -> Self {
-        self.seed_rows = Some(seed_rows.into());
+    /// Replay only the files of these log replay rows, which were read at `version`,
+    /// without reading the log for them. See [`crate::kernel::LogicalFileView::scan_rows`].
+    /// The rows must cover the file selection.
+    pub(crate) fn with_seed_rows(mut self, version: Version, rows: RecordBatch) -> Self {
+        self.seed_rows = Some((version, rows));
         self
     }
 
@@ -704,7 +706,7 @@ impl DeltaScan {
         scan_plan.scan.scan_metadata_seeded(
             engine,
             self.snapshot.snapshot().materialized_files(),
-            self.seed_rows.as_deref(),
+            self.seed_rows.as_ref(),
         )
     }
 
@@ -1504,7 +1506,10 @@ mod tests {
                     .clone()
                     .with_runtime_file_filter(RuntimeFileFilter::default()),
             ),
-            ("seed rows", provider.with_seed_rows(vec![(0, 0)])),
+            (
+                "seed rows",
+                provider.with_seed_rows(0, RecordBatch::new_empty(Arc::new(Schema::empty()))),
+            ),
         ] {
             let result = target
                 .insert_into(&state, input.clone(), InsertOp::Overwrite)

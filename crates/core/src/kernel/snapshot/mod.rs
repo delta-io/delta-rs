@@ -82,6 +82,8 @@ pub(crate) enum AddStatsPolicy {
     /// Compatible full table caches may include stats.
     None,
     /// Request available raw JSON stats and row counts without parsed stats.
+    // Only the DataFusion operations read files this way.
+    #[cfg_attr(not(feature = "datafusion"), allow(dead_code))]
     RawJson,
     /// Request stats that support parsed access.
     Parsed,
@@ -1308,26 +1310,6 @@ impl MaterializedFilesSeed {
             SharedRecordBatchIter::new(self.batches),
             self.existing_predicate,
         )
-    }
-
-    /// Keep only the files at these (batch, row) positions. At the seed's version each kept
-    /// file replays from its own row, as in a full replay.
-    #[cfg(feature = "datafusion")]
-    fn retain_rows(self, rows: &[(usize, usize)]) -> DeltaResult<Self> {
-        let mut keep_by_batch = std::collections::BTreeMap::new();
-        for &(batch, row) in rows {
-            keep_by_batch
-                .entry(batch)
-                .or_insert_with(|| vec![false; self.batches[batch].num_rows()])[row] = true;
-        }
-        let batches = keep_by_batch
-            .into_iter()
-            .map(|(batch, keep)| filter_record_batch(&self.batches[batch], &keep.into()))
-            .collect::<Result<Vec<_>, _>>()?;
-        Ok(Self {
-            batches: batches.into(),
-            ..self
-        })
     }
 }
 
