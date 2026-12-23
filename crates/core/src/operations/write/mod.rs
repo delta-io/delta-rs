@@ -1196,6 +1196,25 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_write_metrics_count_distinct_partitions() -> TestResult {
+        let batch = get_record_batch(None, false);
+
+        // Rolling to a new file after every batch gives each partition several files.
+        let table = DeltaTable::new_in_memory()
+            .write(vec![batch.clone(), batch.clone()])
+            .with_partition_columns(["modified"])
+            .with_target_file_size(NonZeroU64::new(1))
+            .await?;
+        let write_metrics = get_write_metrics(&table).await;
+        assert!(write_metrics.num_added_files > 2);
+        assert_eq!(write_metrics.num_partitions, 2);
+
+        let table = DeltaTable::new_in_memory().write(vec![batch]).await?;
+        assert_eq!(get_write_metrics(&table).await.num_partitions, 0);
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn test_write_partitioned_parallel_writers() {
         let batch = get_record_batch(None, false);
 
@@ -3186,6 +3205,12 @@ mod tests {
             .filter(|action| matches!(action, &&Action::Cdc(_)))
             .collect_vec();
         assert!(!cdc_actions.is_empty());
+
+        let add_count = version_actions
+            .iter()
+            .filter(|action| matches!(action, Action::Add(_)))
+            .count();
+        assert_eq!(get_write_metrics(&table).await.num_added_files, add_count);
         Ok(())
     }
 
