@@ -88,6 +88,10 @@ class Encoding(Enum):
 class BloomFilterProperties:
     """The Bloom Filter Properties instance for the Rust parquet writer."""
 
+    set_bloom_filter_enabled: bool | None
+    fpp: float | None
+    ndv: int | None
+
     def __init__(
         self,
         set_bloom_filter_enabled: bool | None,
@@ -111,24 +115,31 @@ class BloomFilterProperties:
         return f"set_bloom_filter_enabled: {self.set_bloom_filter_enabled}, fpp: {self.fpp}, ndv: {self.ndv}"
 
 
+_ColumnEncoding = Literal[
+    "PLAIN",
+    "RLE",
+    "DELTA_BINARY_PACKED",
+    "DELTA_LENGTH_BYTE_ARRAY",
+    "DELTA_BYTE_ARRAY",
+    "BYTE_STREAM_SPLIT",
+]
+
+
 @dataclass(init=True)
 class ColumnProperties:
     """The Column Properties instance for the Rust parquet writer."""
+
+    dictionary_enabled: bool | None
+    statistics_enabled: Literal["NONE", "CHUNK", "PAGE"] | None
+    bloom_filter_properties: BloomFilterProperties | None
+    encoding: _ColumnEncoding | None
 
     def __init__(
         self,
         dictionary_enabled: bool | None = None,
         statistics_enabled: Literal["NONE", "CHUNK", "PAGE"] | None = None,
         bloom_filter_properties: BloomFilterProperties | None = None,
-        encoding: Literal[
-            "PLAIN",
-            "RLE",
-            "DELTA_BINARY_PACKED",
-            "DELTA_LENGTH_BYTE_ARRAY",
-            "DELTA_BYTE_ARRAY",
-            "BYTE_STREAM_SPLIT",
-        ]
-        | None = None,
+        encoding: _ColumnEncoding | None = None,
     ) -> None:
         """Create a Column Properties instance for the Rust parquet writer:
 
@@ -155,7 +166,23 @@ class ColumnProperties:
 
 @dataclass(init=True)
 class WriterProperties:
-    """A Writer Properties instance for the Rust parquet writer."""
+    """Settings for the Rust Parquet writer.
+
+    Equality compares the effective settings, including normalized compression
+    levels and nested column properties.
+    """
+
+    data_page_size_limit: int | None
+    dictionary_page_size_limit: int | None
+    data_page_row_count_limit: int | None
+    write_batch_size: int | None
+    max_row_group_size: int | None
+    compression: str | None
+    statistics_truncate_length: int | None
+    default_column_properties: ColumnProperties | None
+    column_properties: dict[str, ColumnProperties] | None
+    writer_version: Literal["PARQUET_1_0", "PARQUET_2_0"] | None
+    max_row_group_bytes: int | None
 
     def __init__(
         self,
