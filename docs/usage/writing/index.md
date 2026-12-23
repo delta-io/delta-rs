@@ -114,3 +114,24 @@ write_deltalake(table_path, data, writer_properties=wp)
 
 Writer memory and concurrency can be tuned with `DELTARS_*` environment
 variables; see [Environment variables](../environment-variables.md).
+
+## Configuring the DataFusion session
+
+`write_deltalake` and the other operations that run on the built-in DataFusion
+engine (`merge`, `update`, `delete`, `optimize`, `add_constraint`, `scan`,
+`load_cdf` and `QueryBuilder`) take a `session_config` argument. Pass a
+[`SessionConfig`][deltalake.SessionConfig], or a dict of
+[DataFusion configuration settings](https://datafusion.apache.org/user-guide/configs.html).
+The settings are applied on top of the deltalake defaults.
+
+```python
+from deltalake import SessionConfig, write_deltalake
+
+config = (
+    SessionConfig()
+    .with_target_partitions(1)  # no repartitioning: keeps the input row order
+    .with_memory_limit(2 * 1024**3)
+    .set("datafusion.execution.batch_size", 4096)
+)
+write_deltalake(table_path, data, mode="append", session_config=config)
+```

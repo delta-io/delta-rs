@@ -19,6 +19,7 @@ from arro3.core.types import ArrowSchemaExportable
 if TYPE_CHECKING:
     import pyarrow.fs as fs
 
+    from deltalake.session import SessionConfig
     from deltalake.transaction import (
         AddAction,
         CommitProperties,
@@ -133,8 +134,7 @@ class RawDeltaTable:
         partition_filters: PartitionFilterType | None,
         target_size: int | None,
         max_concurrent_tasks: int | None,
-        max_spill_size: int | None,
-        max_temp_directory_size: int | None,
+        session_config: SessionConfig | None,
         min_commit_interval: int | None,
         writer_properties: WriterProperties | None,
         commit_properties: CommitProperties | None,
@@ -147,8 +147,7 @@ class RawDeltaTable:
         partition_filters: PartitionFilterType | None,
         target_size: int | None,
         max_concurrent_tasks: int | None,
-        max_spill_size: int | None,
-        max_temp_directory_size: int | None,
+        session_config: SessionConfig | None,
         min_commit_interval: int | None,
         writer_properties: WriterProperties | None,
         commit_properties: CommitProperties | None,
@@ -173,6 +172,7 @@ class RawDeltaTable:
         constraints: dict[str, str],
         commit_properties: CommitProperties | None,
         post_commithook_properties: PostCommitHookProperties | None,
+        session_config: SessionConfig | None = None,
     ) -> None: ...
     def drop_constraints(
         self,
@@ -230,6 +230,7 @@ class RawDeltaTable:
         writer_properties: WriterProperties | None,
         commit_properties: CommitProperties | None,
         post_commithook_properties: PostCommitHookProperties | None,
+        session_config: SessionConfig | None = None,
     ) -> str: ...
     def repair(
         self,
@@ -245,6 +246,7 @@ class RawDeltaTable:
         safe_cast: bool,
         commit_properties: CommitProperties | None,
         post_commithook_properties: PostCommitHookProperties | None,
+        session_config: SessionConfig | None = None,
     ) -> str: ...
     def create_merge_builder(
         self,
@@ -259,8 +261,7 @@ class RawDeltaTable:
         post_commithook_properties: PostCommitHookProperties | None,
         safe_cast: bool,
         streamed_exec: bool,
-        max_spill_size: int | None,
-        max_temp_directory_size: int | None,
+        session_config: SessionConfig | None = None,
     ) -> PyMergeBuilder: ...
     def merge_execute(self, merge_builder: PyMergeBuilder) -> str: ...
     def get_active_partitions(
@@ -287,11 +288,13 @@ class RawDeltaTable:
         starting_timestamp: str | None = None,
         ending_timestamp: str | None = None,
         allow_out_of_range: bool = False,
+        session_config: SessionConfig | None = None,
     ) -> RecordBatchReader: ...
     def scan(
         self,
         columns: list[str] | None = None,
         predicate: str | None = None,
+        session_config: SessionConfig | None = None,
     ) -> RecordBatchReader: ...
     def deletion_vectors(self) -> RecordBatchReader: ...
     def transaction_version(self, app_id: str) -> int | None: ...
@@ -319,6 +322,7 @@ class RawDeltaTable:
         writer_properties: WriterProperties | None,
         commit_properties: CommitProperties | None,
         post_commithook_properties: PostCommitHookProperties | None,
+        session_config: SessionConfig | None = None,
     ) -> None: ...
 
 def rust_core_version() -> str: ...
@@ -354,6 +358,7 @@ def write_to_deltalake(
     writer_properties: WriterProperties | None,
     commit_properties: CommitProperties | None,
     post_commithook_properties: PostCommitHookProperties | None,
+    session_config: SessionConfig | None = None,
 ) -> None: ...
 def convert_to_deltalake(
     uri: str,
@@ -1062,7 +1067,7 @@ class DeltaFileSystemHandler:
         """Open an output stream for sequential writing."""
 
 class PyQueryBuilder:
-    def __init__(self, session_config: dict[str, str] | None = None) -> None: ...
+    def __init__(self, session_config: SessionConfig | None = None) -> None: ...
     def register(self, table_name: str, delta_table: RawDeltaTable) -> None: ...
     def execute(self, sql: str) -> RecordBatchReader: ...
 

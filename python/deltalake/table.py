@@ -34,6 +34,7 @@ from deltalake._util import deprecate_positional_commit_args, encode_partition_v
 from deltalake.exceptions import DeltaProtocolError
 from deltalake.schema import Field as DeltaField
 from deltalake.schema import Schema as DeltaSchema
+from deltalake.session import _resolve_session_config
 from deltalake.writer._conversion import _convert_arro3_schema_to_delta
 
 if TYPE_CHECKING:
@@ -47,6 +48,7 @@ if TYPE_CHECKING:
         ParquetReadOptions,
     )
 
+    from deltalake.session import SessionConfig, SessionConfigValue
     from deltalake.transaction import (
         AddAction,
         CommitProperties,
@@ -734,6 +736,7 @@ class DeltaTable:
         columns: list[str] | None = None,
         predicate: str | None = None,
         allow_out_of_range: bool = False,
+        session_config: SessionConfig | Mapping[str, SessionConfigValue] | None = None,
     ) -> RecordBatchReader:
         """
         Load the Change Data Feed (CDF) from the Delta table as a stream of record batches.
@@ -746,6 +749,7 @@ class DeltaTable:
             columns (list[str] | None): A list of column names to include in the output. If None, all columns are included.
             predicate (str | None): An optional SQL predicate to filter the output rows.
             allow_out_of_range (bool): If True, does not raise an error when specified versions or timestamps are outside the table's history.
+            session_config (SessionConfig | Mapping | None): DataFusion session settings the read runs with, applied on top of DataFusion's defaults.
 
         Returns:
             RecordBatchReader: An Arrow RecordBatchReader that streams the resulting change data.
@@ -761,12 +765,14 @@ class DeltaTable:
             starting_timestamp=starting_timestamp,
             ending_timestamp=ending_timestamp,
             allow_out_of_range=allow_out_of_range,
+            session_config=_resolve_session_config(session_config),
         )
 
     def scan(
         self,
         columns: list[str] | None = None,
         predicate: str | None = None,
+        session_config: SessionConfig | Mapping[str, SessionConfigValue] | None = None,
     ) -> RecordBatchReader:
         """
         Lazily read the table with the built-in DataFusion engine.
@@ -784,6 +790,9 @@ class DeltaTable:
                 skips whole files. DataFusion SQL, parsed with the generic
                 dialect and identifier normalization disabled, so unquoted
                 column names match case sensitively.
+            session_config: DataFusion session settings the read runs with,
+                as a `SessionConfig` or a mapping of DataFusion configuration
+                settings. They are applied on top of the deltalake defaults.
 
         Returns:
             RecordBatchReader: A lazy stream of record batches.
@@ -798,7 +807,11 @@ class DeltaTable:
                 ...
             ```
         """
-        return self._table.scan(columns=columns, predicate=predicate)
+        return self._table.scan(
+            columns=columns,
+            predicate=predicate,
+            session_config=_resolve_session_config(session_config),
+        )
 
     def deletion_vectors(self) -> RecordBatchReader:
         """
@@ -1032,6 +1045,7 @@ class DeltaTable:
         *args: Any,
         commit_properties: CommitProperties | None = None,
         post_commithook_properties: PostCommitHookProperties | None = None,
+        session_config: SessionConfig | Mapping[str, SessionConfigValue] | None = None,
     ) -> dict[str, Any]:
         """`UPDATE` records in the Delta Table that matches an optional predicate. Either updates or new_values needs
         to be passed for it to execute.
@@ -1046,6 +1060,9 @@ class DeltaTable:
             error_on_type_mismatch: specify if update returns an error when update expressions fail to cast to target column types :default = True
             commit_properties: properties of the transaction commit. If None, default values are used.
             post_commithook_properties: properties for the post commit hook. If None, default values are used.
+            session_config: DataFusion session settings the operation runs with, as a `SessionConfig` or a mapping of
+                [DataFusion configuration settings](https://datafusion.apache.org/user-guide/configs.html). They are applied
+                on top of the deltalake defaults.
         Returns:
             the metrics from update
 
@@ -1136,6 +1153,7 @@ class DeltaTable:
             safe_cast=not error_on_type_mismatch,
             commit_properties=commit_properties,
             post_commithook_properties=post_commithook_properties,
+            session_config=_resolve_session_config(session_config),
         )
         return json.loads(metrics)
 
@@ -1176,6 +1194,7 @@ class DeltaTable:
         *args: Any,
         commit_properties: CommitProperties | None = None,
         post_commithook_properties: PostCommitHookProperties | None = None,
+        session_config: SessionConfig | Mapping[str, SessionConfigValue] | None = None,
     ) -> TableMerger:
         """Pass the source data which you want to merge on the target delta table, providing a
         predicate in SQL query like format.
@@ -1196,12 +1215,16 @@ class DeltaTable:
             streamed_exec: Will execute MERGE using a LazyMemoryExec plan, this improves memory pressure for large source tables. With streamed_exec,
                 the source is read once. The source statistics that skip target files are collected while the source is read, and are applied
                 before the target is read.
-            max_spill_size: The maximum number of bytes allowed in memory before spilling to disk.
-                If not specified, uses DataFusion's default.
-                Set this to avoid OOM when merging into large tables with a source table which touches a large number of files.
-            max_temp_directory_size: The maximum disk space for temporary spill files. If not specified, uses DataFusion's default.
+            max_spill_size: Deprecated, use `session_config=SessionConfig().with_memory_limit(...)`.
+                The maximum number of bytes allowed in memory before spilling to disk.
+            max_temp_directory_size: Deprecated, use `session_config=SessionConfig().with_max_temp_directory_size(...)`.
+                The maximum disk space for temporary spill files.
             commit_properties: properties for the commit. If None, default values are used.
             post_commithook_properties: properties for the post commit hook. If None, default values are used.
+            session_config: DataFusion session settings the operation runs with, as a `SessionConfig` or a mapping of
+                [DataFusion configuration settings](https://datafusion.apache.org/user-guide/configs.html). They are applied
+                on top of the deltalake defaults.
+                Set a memory limit to avoid OOM when merging into large tables with a source table which touches a large number of files.
 
         Returns:
             TableMerger: TableMerger Object
@@ -1216,6 +1239,12 @@ class DeltaTable:
             )
         )
 
+        session_config = _resolve_session_config(
+            session_config,
+            max_spill_size=max_spill_size,
+            max_temp_directory_size=max_temp_directory_size,
+        )
+
         source = RecordBatchReader.from_arrow(source)
         compatible_delta_schema = _convert_arro3_schema_to_delta(source.schema)
 
@@ -1228,8 +1257,7 @@ class DeltaTable:
             merge_schema=merge_schema,
             safe_cast=not error_on_type_mismatch,
             streamed_exec=streamed_exec,
-            max_spill_size=max_spill_size,
-            max_temp_directory_size=max_temp_directory_size,
+            session_config=session_config,
             writer_properties=writer_properties,
             commit_properties=commit_properties,
             post_commithook_properties=post_commithook_properties,
@@ -1780,6 +1808,7 @@ class DeltaTable:
         *args: Any,
         commit_properties: CommitProperties | None = None,
         post_commithook_properties: PostCommitHookProperties | None = None,
+        session_config: SessionConfig | Mapping[str, SessionConfigValue] | None = None,
     ) -> dict[str, Any]:
         """Delete records from a Delta Table that satisfy a predicate.
 
@@ -1793,6 +1822,9 @@ class DeltaTable:
             writer_properties: Pass writer properties to the Rust parquet writer.
             commit_properties: properties of the transaction commit. If None, default values are used.
             post_commithook_properties: properties for the post commit hook. If None, default values are used.
+            session_config: DataFusion session settings the operation runs with, as a `SessionConfig` or a mapping of
+                [DataFusion configuration settings](https://datafusion.apache.org/user-guide/configs.html). They are applied
+                on top of the deltalake defaults.
 
         Returns:
             A metrics dict. The ``num_deleted_rows`` key is omitted when this library cannot determine the deleted row count without scanning data files.
@@ -1817,6 +1849,7 @@ class DeltaTable:
             writer_properties,
             commit_properties,
             post_commithook_properties,
+            _resolve_session_config(session_config),
         )
         return json.loads(metrics)
 
@@ -2519,6 +2552,7 @@ class TableAlterer:
         *args: Any,
         commit_properties: CommitProperties | None = None,
         post_commithook_properties: PostCommitHookProperties | None = None,
+        session_config: SessionConfig | Mapping[str, SessionConfigValue] | None = None,
     ) -> None:
         """
         Add constraints to the table. Limited to `single constraint` at once.
@@ -2527,6 +2561,9 @@ class TableAlterer:
             constraints: mapping of constraint name to SQL-expression to evaluate on write
             commit_properties: properties of the transaction commit. If None, default values are used.
             post_commithook_properties: properties for the post commit hook. If None, default values are used.
+            session_config: DataFusion session settings the check of the existing rows runs with, as a `SessionConfig` or
+                a mapping of [DataFusion configuration settings](https://datafusion.apache.org/user-guide/configs.html).
+                They are applied on top of the deltalake defaults.
 
         Example:
             ```python
@@ -2556,6 +2593,7 @@ class TableAlterer:
             constraints,
             commit_properties,
             post_commithook_properties,
+            _resolve_session_config(session_config),
         )
 
     def drop_constraint(
@@ -2803,6 +2841,7 @@ class TableOptimizer:
         commit_properties: CommitProperties | None = None,
         post_commithook_properties: PostCommitHookProperties | None = None,
         max_deleted_rows_ratio: float | None = None,
+        session_config: SessionConfig | Mapping[str, SessionConfigValue] | None = None,
     ) -> dict[str, Any]:
         """
         Compacts small files to reduce read overhead.
@@ -2824,8 +2863,10 @@ class TableOptimizer:
             max_concurrent_tasks: the maximum number of concurrent tasks to use for
                                     file compaction. Defaults to number of CPUs. More concurrent tasks can make compaction
                                     faster, but will also use more memory.
-            max_spill_size: the maximum number of bytes allowed in memory before spilling to disk. If not specified, uses DataFusion's default.
-            max_temp_directory_size: the maximum disk space for temporary spill files. If not specified, uses DataFusion's default.
+            max_spill_size: Deprecated, use `session_config=SessionConfig().with_memory_limit(...)`.
+                                    The maximum number of bytes allowed in memory before spilling to disk.
+            max_temp_directory_size: Deprecated, use `session_config=SessionConfig().with_max_temp_directory_size(...)`.
+                                    The maximum disk space for temporary spill files.
             min_commit_interval: minimum interval in seconds or as timedeltas before a new commit is
                                     created. Interval is useful for long running executions. Set to 0 or timedelta(0), if you
                                     want a commit per partition.
@@ -2835,6 +2876,9 @@ class TableOptimizer:
             max_deleted_rows_ratio: rewrite files when more than this share of their rows is marked
                                     deleted by a deletion vector, even if they are already large. Must be
                                     between 0.0 and 1.0; 1.0 turns this off. Defaults to 0.05, the same as Spark.
+            session_config: DataFusion session settings the operation runs with, as a `SessionConfig` or a mapping of
+                [DataFusion configuration settings](https://datafusion.apache.org/user-guide/configs.html). They are applied
+                on top of the deltalake defaults.
 
         Returns:
             optimize metrics
@@ -2866,6 +2910,11 @@ class TableOptimizer:
         )
         if isinstance(min_commit_interval, timedelta):
             min_commit_interval = int(min_commit_interval.total_seconds())
+        session_config = _resolve_session_config(
+            session_config,
+            max_spill_size=max_spill_size,
+            max_temp_directory_size=max_temp_directory_size,
+        )
 
         metrics = self.table._table.compact_optimize(
             _encode_filter_conjunction(partition_filters)
@@ -2873,8 +2922,7 @@ class TableOptimizer:
             else None,
             target_size,
             max_concurrent_tasks,
-            max_spill_size,
-            max_temp_directory_size,
+            session_config,
             min_commit_interval,
             writer_properties,
             commit_properties,
@@ -2898,6 +2946,7 @@ class TableOptimizer:
         commit_properties: CommitProperties | None = None,
         post_commithook_properties: PostCommitHookProperties | None = None,
         max_input_bytes_per_bin: int | None = None,
+        session_config: SessionConfig | Mapping[str, SessionConfigValue] | None = None,
     ) -> dict[str, Any]:
         """
         Reorders the data using a Z-order curve to improve data skipping.
@@ -2913,8 +2962,10 @@ class TableOptimizer:
             max_concurrent_tasks: the maximum number of concurrent tasks to use for
                                     file compaction. Defaults to number of CPUs. More concurrent tasks can make compaction
                                     faster, but will also use more memory.
-            max_spill_size: the maximum number of bytes allowed in memory before spilling to disk. If not specified, uses DataFusion's default.
-            max_temp_directory_size: the maximum disk space for temporary spill files. If not specified, uses DataFusion's default.
+            max_spill_size: Deprecated, use `session_config=SessionConfig().with_memory_limit(...)`.
+                                    The maximum number of bytes allowed in memory before spilling to disk.
+            max_temp_directory_size: Deprecated, use `session_config=SessionConfig().with_max_temp_directory_size(...)`.
+                                    The maximum disk space for temporary spill files.
             min_commit_interval: minimum interval in seconds or as timedeltas before a new commit is
                                     created. Interval is useful for long running executions. Set to 0 or timedelta(0), if you
                                     want a commit per partition, or per bin when ``max_input_bytes_per_bin`` is set.
@@ -2932,6 +2983,9 @@ class TableOptimizer:
                                     size and sorted data can compress differently. A later run with the same
                                     limit can then fail on that file, including a retry after a bin failed with
                                     ``min_commit_interval`` set, so recovering can require raising the limit.
+            session_config: DataFusion session settings the operation runs with, as a `SessionConfig` or a mapping of
+                [DataFusion configuration settings](https://datafusion.apache.org/user-guide/configs.html). They are applied
+                on top of the deltalake defaults.
 
         Returns:
             optimize metrics
@@ -2963,6 +3017,11 @@ class TableOptimizer:
         )
         if isinstance(min_commit_interval, timedelta):
             min_commit_interval = int(min_commit_interval.total_seconds())
+        session_config = _resolve_session_config(
+            session_config,
+            max_spill_size=max_spill_size,
+            max_temp_directory_size=max_temp_directory_size,
+        )
 
         metrics = self.table._table.z_order_optimize(
             list(columns),
@@ -2971,8 +3030,7 @@ class TableOptimizer:
             else None,
             target_size,
             max_concurrent_tasks,
-            max_spill_size,
-            max_temp_directory_size,
+            session_config,
             min_commit_interval,
             writer_properties,
             commit_properties,
