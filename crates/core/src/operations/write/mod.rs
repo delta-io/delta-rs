@@ -25,7 +25,7 @@
 //! let table = table.write(vec![batch]).await?;
 //! ````
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::num::NonZeroU64;
 use std::str::FromStr;
 use std::sync::Arc;
@@ -182,7 +182,7 @@ pub struct WriteMetrics {
     pub num_added_files: usize,
     /// Number of files removed
     pub num_removed_files: usize,
-    /// Number of partitions
+    /// Number of distinct partitions the added files belong to, 0 if the table is not partitioned
     pub num_partitions: usize,
     /// Number of rows added
     pub num_added_rows: usize,
@@ -516,6 +516,22 @@ impl WriteBuilder {
     }
 }
 
+/// Counts the data files added to the table and the distinct partitions they belong to.
+/// Change data files are not part of the table, so they are left out.
+fn count_added_files(actions: &[Action]) -> (usize, usize) {
+    let mut num_files = 0;
+    let mut partitions = HashSet::new();
+    for action in actions {
+        if let Action::Add(add) = action {
+            num_files += 1;
+            if !add.partition_values.is_empty() {
+                partitions.insert(add.partition_values.iter().collect::<BTreeMap<_, _>>());
+            }
+        }
+    }
+    (num_files, partitions.len())
+}
+
 fn timestamp_ntz_into_timestamp_mismatch(
     input: &StructType,
     table: &StructType,
@@ -658,7 +674,8 @@ impl std::future::IntoFuture for WriteBuilder {
                     let num_added_rows = get_metric(&source_count_metrics, SOURCE_COUNT_METRIC);
                     metrics.num_added_rows = num_added_rows;
 
-                    metrics.num_added_files = add_actions.len();
+                    (metrics.num_added_files, metrics.num_partitions) =
+                        count_added_files(&add_actions);
                     actions.extend(add_actions);
 
                     metrics.execution_time_ms =
