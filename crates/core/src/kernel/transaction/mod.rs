@@ -225,16 +225,16 @@ pub enum TransactionError {
         source: Box<dyn std::error::Error + Send + Sync + 'static>,
     },
 
-    /// The commit has two txn actions with the same appId but different versions
+    /// The application transactions of one commit have the same appId with two versions
     #[error(
-        "Two txn actions in one commit have appId {app_id} with different versions {first} and {second}"
+        "Application transactions for one commit have appId {app_id} with two versions {first} and {second}"
     )]
     ConflictingAppTransactions {
-        /// The appId both txn actions share.
+        /// The appId the conflicting application transactions share.
         app_id: String,
-        /// The version of the first txn action.
+        /// The version of the earlier application transaction.
         first: i64,
-        /// The version of the later txn action.
+        /// The version of the later application transaction.
         second: i64,
     },
 }
@@ -551,34 +551,6 @@ impl CommitData {
         Ok(bytes::Bytes::from(jsons.join("\n")))
     }
 
-    /// A log entry must not contain two txn actions with the same appId. Drops a txn action that
-    /// repeats an earlier one, and fails when one appId has two versions.
-    fn dedup_app_transactions(&mut self) -> Result<(), TransactionError> {
-        let mut versions = HashMap::new();
-        let mut conflict = None;
-        self.actions.retain(|action| {
-            let Action::Txn(txn) = action else {
-                return true;
-            };
-            match versions.get(&txn.app_id) {
-                None => {
-                    versions.insert(txn.app_id.clone(), txn.version);
-                    true
-                }
-                Some(&first) if first == txn.version => false,
-                Some(&first) => {
-                    conflict.get_or_insert(TransactionError::ConflictingAppTransactions {
-                        app_id: txn.app_id.clone(),
-                        first,
-                        second: txn.version,
-                    });
-                    true
-                }
-            }
-        });
-        conflict.map_or(Ok(()), Err)
-    }
-
     #[cfg(test)]
     fn commit_info(&self) -> Option<&CommitInfo> {
         self.actions.iter().find_map(|action| match action {
@@ -649,6 +621,24 @@ impl Default for CommitProperties {
     }
 }
 
+/// Fails when one appId appears with two versions. Exact repeats are not an error here.
+fn check_app_transactions(txns: &[Transaction]) -> Result<(), TransactionError> {
+    for (i, txn) in txns.iter().enumerate() {
+        let earlier = txns
+            .iter()
+            .take(i)
+            .find(|earlier| earlier.app_id == txn.app_id && earlier.version != txn.version);
+        if let Some(earlier) = earlier {
+            return Err(TransactionError::ConflictingAppTransactions {
+                app_id: txn.app_id.clone(),
+                first: earlier.version,
+                second: txn.version,
+            });
+        }
+    }
+    Ok(())
+}
+
 impl CommitProperties {
     /// Specify metadata the be committed
     pub fn with_metadata(
@@ -671,16 +661,30 @@ impl CommitProperties {
         self
     }
 
-    /// Add an additional application transaction to the commit
-    pub fn with_application_transaction(mut self, txn: Transaction) -> Self {
-        self.app_transaction.push(txn);
-        self
+    /// Add an application transaction to the commit. An exact repeat is dropped; the same appId
+    /// with another version is an error.
+    pub fn with_application_transaction(mut self, txn: Transaction) -> DeltaResult<Self> {
+        let mut txns = std::mem::take(&mut self.app_transaction);
+        txns.push(txn);
+        self.set_app_transactions(txns)
     }
 
-    /// Override application transactions for the commit
-    pub fn with_application_transactions(mut self, txn: Vec<Transaction>) -> Self {
-        self.app_transaction = txn;
-        self
+    /// Replace the application transactions of the commit. Exact repeats are dropped; one appId
+    /// with two versions is an error.
+    pub fn with_application_transactions(self, txns: Vec<Transaction>) -> DeltaResult<Self> {
+        self.set_app_transactions(txns)
+    }
+
+    fn set_app_transactions(mut self, txns: Vec<Transaction>) -> DeltaResult<Self> {
+        check_app_transactions(&txns)?;
+        let mut kept: Vec<Transaction> = Vec::with_capacity(txns.len());
+        for txn in txns {
+            if !kept.iter().any(|k| k.app_id == txn.app_id) {
+                kept.push(txn);
+            }
+        }
+        self.app_transaction = kept;
+        Ok(self)
     }
 
     /// Specify if it should clean up the logs when the logRetentionDuration interval is met
@@ -814,7 +818,7 @@ impl<'a> IntoFuture for PreCommit<'a> {
 impl<'a> PreCommit<'a> {
     /// Prepare the commit but do not finalize it
     pub fn into_prepared_commit_future(self) -> BoxFuture<'a, DeltaResult<PreparedCommit<'a>>> {
-        let mut this = self;
+        let this = self;
 
         // Write delta log entry as temporary file to storage. For the actual commit,
         // the temporary file is moved (atomic rename) to the delta log folder within `commit` function.
@@ -829,7 +833,7 @@ impl<'a> PreCommit<'a> {
         }
 
         Box::pin(async move {
-            this.data.dedup_app_transactions()?;
+            check_app_transactions(&this.data.app_transactions)?;
             if let Some(table_reference) = this.table_data {
                 PROTOCOL.can_commit(table_reference, &this.data.actions, &this.data.operation)?;
             }
@@ -1413,9 +1417,9 @@ mod tests {
         );
     }
 
-    /// Prepares an append commit with `txns` and returns the txn actions in its log entry.
-    async fn prepare_commit_with_app_transactions(
-        txns: Vec<Transaction>,
+    /// Prepares an append commit with `props` and returns the txn actions in its log entry.
+    async fn prepare_commit_with_properties(
+        props: CommitProperties,
     ) -> DeltaResult<Vec<Transaction>> {
         let store = Arc::new(InMemory::new());
         let url = Url::parse("mem://app_transactions").unwrap();
@@ -1424,11 +1428,10 @@ mod tests {
             store,
             crate::logstore::LogStoreConfig::new(&url, StorageConfig::default()),
         ));
-        let prepared =
-            CommitBuilder::from(CommitProperties::default().with_application_transactions(txns))
-                .build(None, log_store, append())
-                .into_prepared_commit_future()
-                .await?;
+        let prepared = CommitBuilder::from(props)
+            .build(None, log_store, append())
+            .into_prepared_commit_future()
+            .await?;
         let CommitOrBytes::LogBytes(bytes) = prepared.commit_or_bytes else {
             panic!("the default log store prepares the commit as bytes");
         };
@@ -1442,28 +1445,75 @@ mod tests {
             .collect())
     }
 
-    #[tokio::test]
-    async fn prepared_commit_drops_repeated_app_transaction() {
-        let txns = prepare_commit_with_app_transactions(vec![
-            Transaction::new("app-a", 1),
-            Transaction::new("app-a", 1),
-        ])
-        .await
-        .unwrap();
-        assert_eq!(txns, vec![Transaction::new("app-a", 1)]);
+    #[test]
+    fn commit_properties_drop_repeated_app_transaction() {
+        let props = CommitProperties::default()
+            .with_application_transactions(vec![
+                Transaction::new("app-a", 1),
+                Transaction::new("app-b", 1),
+                Transaction::new("app-a", 1),
+            ])
+            .unwrap();
+        assert_eq!(
+            props.app_transaction,
+            vec![Transaction::new("app-a", 1), Transaction::new("app-b", 1)]
+        );
+
+        let props = CommitProperties::default()
+            .with_application_transaction(Transaction::new("app-a", 1))
+            .unwrap()
+            .with_application_transaction(Transaction::new("app-a", 1))
+            .unwrap();
+        assert_eq!(props.app_transaction, vec![Transaction::new("app-a", 1)]);
+
+        let props = CommitProperties::default()
+            .with_application_transactions(vec![
+                Transaction::new_with_last_update("app-a", 1, Some(1)),
+                Transaction::new_with_last_update("app-a", 1, Some(2)),
+            ])
+            .unwrap();
+        assert_eq!(
+            props.app_transaction,
+            vec![Transaction::new_with_last_update("app-a", 1, Some(1))]
+        );
+    }
+
+    #[test]
+    fn commit_properties_reject_app_id_with_two_versions() {
+        let err = CommitProperties::default()
+            .with_application_transactions(vec![
+                Transaction::new("app-a", 1),
+                Transaction::new("app-a", 2),
+            ])
+            .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("appId app-a with two versions 1 and 2"),
+            "{err}"
+        );
+
+        let err = CommitProperties::default()
+            .with_application_transaction(Transaction::new("app-a", 1))
+            .unwrap()
+            .with_application_transaction(Transaction::new("app-a", 2))
+            .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("appId app-a with two versions 1 and 2"),
+            "{err}"
+        );
     }
 
     #[tokio::test]
     async fn prepared_commit_rejects_app_id_with_two_versions() {
-        let err = prepare_commit_with_app_transactions(vec![
-            Transaction::new("app-a", 1),
-            Transaction::new("app-a", 2),
-        ])
-        .await
-        .unwrap_err();
+        let props = CommitProperties {
+            app_transaction: vec![Transaction::new("app-a", 1), Transaction::new("app-a", 2)],
+            ..Default::default()
+        };
+        let err = prepare_commit_with_properties(props).await.unwrap_err();
         assert!(
             err.to_string()
-                .contains("appId app-a with different versions 1 and 2"),
+                .contains("appId app-a with two versions 1 and 2"),
             "{err}"
         );
     }

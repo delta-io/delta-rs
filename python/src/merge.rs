@@ -6,6 +6,7 @@ use deltalake::datafusion::physical_plan::memory::LazyBatchGenerator;
 use deltalake::delta_datafusion::create_session;
 use deltalake::delta_datafusion::create_session_state_with_spill_config;
 use deltalake::kernel::EagerSnapshot;
+use deltalake::kernel::transaction::CommitProperties;
 use deltalake::logstore::LogStoreRef;
 use deltalake::operations::merge::MergeBuilder;
 use deltalake::{DeltaResult, DeltaTable, DeltaTableError};
@@ -20,10 +21,7 @@ use crate::datafusion::LazyTableProvider;
 use crate::error::PythonError;
 use crate::utils::rt;
 use crate::writer::{ArrowStreamBatchGenerator, maybe_lazy_cast_reader};
-use crate::{
-    PyCommitProperties, PyPostCommitHookProperties, PyWriterProperties,
-    maybe_create_commit_properties, set_writer_properties,
-};
+use crate::{PyWriterProperties, set_writer_properties};
 
 #[pyclass(module = "deltalake._internal")]
 pub(crate) struct PyMergeBuilder {
@@ -53,8 +51,7 @@ impl PyMergeBuilder {
         max_spill_size: Option<usize>,
         max_temp_directory_size: Option<u64>,
         writer_properties: Option<PyWriterProperties>,
-        post_commithook_properties: Option<PyPostCommitHookProperties>,
-        commit_properties: Option<PyCommitProperties>,
+        commit_properties: Option<CommitProperties>,
     ) -> DeltaResult<Self> {
         let ctx = create_session().into_inner();
 
@@ -108,9 +105,7 @@ impl PyMergeBuilder {
             )?);
         }
 
-        if let Some(commit_properties) =
-            maybe_create_commit_properties(commit_properties, post_commithook_properties)
-        {
+        if let Some(commit_properties) = commit_properties {
             cmd = cmd.with_commit_properties(commit_properties);
         }
 
