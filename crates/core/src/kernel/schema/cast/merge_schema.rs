@@ -302,7 +302,7 @@ pub(crate) fn merge_arrow_field(
             // silently drop NOT NULL from a pre-existing column. Pre-existing
             // columns keep their own nullability; dropping NOT NULL should be
             // an explicit ALTER, not a side effect of a write.
-            Ok(new_field.with_nullable(left.is_nullable())))
+            Ok(new_field.with_nullable(left.is_nullable()))
         }
     }
 }
