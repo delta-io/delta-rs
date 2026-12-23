@@ -898,7 +898,9 @@ class DeltaTable:
 
         def _iter() -> Iterator[dict[str, Any]]:
             for version, commit_info_raw in commits:
-                commit = json.loads(commit_info_raw) if commit_info_raw is not None else {}
+                commit = (
+                    json.loads(commit_info_raw) if commit_info_raw is not None else {}
+                )
                 commit["version"] = version
                 yield commit
 
