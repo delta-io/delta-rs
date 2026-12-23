@@ -101,7 +101,7 @@ def test_writer_properties_invalid_stored_compression(compression):
 
 
 def test_writer_properties_lower_case_compression():
-    wp = WriterProperties(compression="snappy")  # type: ignore
+    wp = WriterProperties(compression="snappy")
     assert wp.compression == "SNAPPY"
 
 
