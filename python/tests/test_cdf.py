@@ -1,5 +1,5 @@
 import os
-from datetime import date, datetime
+from datetime import date, datetime, timedelta, timezone
 from typing import TYPE_CHECKING
 
 import pytest
@@ -824,6 +824,21 @@ def test_read_timestamp_cdf_out_of_range():
     assert "is greater than latest commit timestamp" in str(e).lower()
 
 
+def test_read_timestamp_cdf_out_of_range_reports_starting_timestamp():
+    dt = DeltaTable("../crates/test/tests/data/cdf-table/")
+    start = (datetime.now(timezone.utc) + timedelta(days=5 * 365)).replace(
+        microsecond=0
+    )
+
+    with pytest.raises(DeltaError) as e:
+        dt.load_cdf(starting_timestamp=start.strftime("%Y-%m-%dT%H:%M:%SZ")).read_all()
+
+    assert (
+        f"Starting timestamp {start:%Y-%m-%d %H:%M:%S} UTC is greater than latest commit timestamp"
+        in str(e.value)
+    )
+
+
 def test_read_timestamp_cdf_out_of_range_with_flag():
     dt = DeltaTable("../crates/test/tests/data/cdf-table/")
 
@@ -847,7 +862,7 @@ def test_read_cdf_last_version(tmp_path):
             ),
             "_commit_version": Array(
                 [0, 0, 0],
-                type=Field("_commit_version", DataType.uint64(), nullable=True),
+                type=Field("_commit_version", DataType.int64(), nullable=True),
             ),
         }
     )
@@ -877,3 +892,21 @@ def test_read_cdf_write_stream(tmp_path):
     data = dt.load_cdf(0, 3, predicate="birthday = '2023-12-25'")
 
     write_deltalake(tmp_path, data)
+
+
+@pytest.mark.pyarrow
+def test_load_cdf_raises_when_cdf_not_enabled_at_start_version(tmp_path):
+    """https://github.com/delta-io/delta-rs/issues/4991
+
+    load_cdf must raise when change data feed was not enabled at the starting
+    version, not only when the start version happens to carry a metaData
+    action. Reading a rewritten file's remove and add as a delete and insert
+    of every row reports unchanged rows as changed.
+    """
+    import pyarrow as pa
+
+    write_deltalake(tmp_path, pa.table({"x": [1, 2]}))
+    DeltaTable(tmp_path).update({"x": "x + 10"}, predicate="x = 1")
+
+    with pytest.raises(DeltaError):
+        DeltaTable(tmp_path).load_cdf(starting_version=1).read_all()

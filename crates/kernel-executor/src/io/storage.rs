@@ -9,7 +9,8 @@ use datafusion::execution::TaskContext;
 use datafusion::execution::object_store::{ObjectStoreRegistry, ObjectStoreUrl};
 use delta_kernel::plans::ir::nodes::ScanFile;
 use delta_kernel::{
-    FileMeta, FileSlice, KernelError as DeltaError, KernelResult as DeltaResult, StorageHandler,
+    FileMeta, FileSlice, KernelError as DeltaError, KernelResult as DeltaResult,
+    KernelResultIterator as DeltaResultIterator, StorageHandler,
 };
 use delta_kernel_default_engine::executor::tokio::{
     TokioBackgroundExecutor, TokioMultiThreadExecutor,
@@ -81,15 +82,16 @@ impl StorageHandler for DataFusionStorageHandler {
     fn list_from(
         &self,
         path: &Url,
-    ) -> DeltaResult<Box<dyn Iterator<Item = DeltaResult<FileMeta>> + Send>> {
+        end: Option<&Url>,
+    ) -> DeltaResult<Box<dyn DeltaResultIterator<FileMeta>>> {
         self.handler_for(path.as_object_store_url())?
-            .list_from(path)
+            .list_from(path, end)
     }
 
     fn read_files(
         &self,
         files: Vec<FileSlice>,
-    ) -> DeltaResult<Box<dyn Iterator<Item = DeltaResult<Bytes>> + Send>> {
+    ) -> DeltaResult<Box<dyn DeltaResultIterator<Bytes>>> {
         // Results must come back in input order, so only consecutive files of one store share a
         // call. A single-store input is still one call.
         let runs = files
@@ -377,7 +379,7 @@ mod tests {
         let url = Url::from_directory_path(tmp.path()).unwrap();
         let storage = get_handler();
         let files = storage
-            .list_from(&url.join("_delta_log").unwrap().join("0").unwrap())
+            .list_from(&url.join("_delta_log").unwrap().join("0").unwrap(), None)
             .unwrap();
         let mut len = 0;
         for (file, expected) in files.zip(expected_names.iter()) {

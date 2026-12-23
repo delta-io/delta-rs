@@ -320,19 +320,64 @@ async fn column_mapping_merge_roundtrip() -> TestResult {
     Ok(())
 }
 
-/// OPTIMIZE is still rejected on column-mapped tables (handled in a follow-up).
+/// OPTIMIZE compacts and Z-orders a column-mapped table: the rewritten files carry the physical
+/// column names and partition keys, and the data reads back unchanged.
 #[cfg(feature = "datafusion")]
 #[tokio::test]
-async fn column_mapping_optimize_still_rejected() -> TestResult {
-    let (_temp_dir, table_path, table) = copied_column_mapping_table().await?;
-    let before = collect_data_files(&table_path)?;
+async fn column_mapping_optimize_roundtrip() -> TestResult {
+    use deltalake_core::operations::optimize::OptimizeType;
+    use deltalake_core::parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 
-    let err = table
-        .optimize()
-        .await
-        .expect_err("optimize should still reject column-mapped tables");
-    assert_unsupported_column_mapping_write(&err, "OPTIMIZE");
-    assert_eq!(before, collect_data_files(&table_path)?);
+    for optimize_type in [
+        OptimizeType::Compact,
+        OptimizeType::ZOrder(vec!["Super Name".to_string()]),
+    ] {
+        let (_temp_dir, table_path, table) = copied_column_mapping_table().await?;
+        let table = table.write(vec![column_mapping_batch()]).await?;
+        let table = table.write(vec![column_mapping_batch()]).await?;
+        let expected = read_all(&table).await?;
+        let before = collect_data_files(&table_path)?;
+
+        let (table, metrics) = table.optimize().with_type(optimize_type).await?;
+        assert!(metrics.num_files_added > 0 && metrics.num_files_removed > 1);
+
+        // The rewritten files hold the physical column names, and their partition values too
+        let after = collect_data_files(&table_path)?;
+        let new_files: Vec<_> = after
+            .difference(&before)
+            .filter(|p| p.extension().is_some_and(|ext| ext == "parquet"))
+            .collect();
+        assert!(!new_files.is_empty());
+        for file in new_files {
+            let reader = ParquetRecordBatchReaderBuilder::try_new(std::fs::File::open(
+                table_path.join(file),
+            )?)?;
+            for field in reader.schema().fields() {
+                assert!(
+                    field.name().starts_with("col-"),
+                    "expected a physical column name, got {}",
+                    field.name()
+                );
+            }
+        }
+        let commit =
+            std::fs::read_to_string(table_path.join("_delta_log/00000000000000000003.json"))?;
+        assert!(commit.contains(PHYSICAL_PARTITION_NAME), "commit: {commit}");
+
+        // The rows are the same, whatever their order
+        let rows = |batches: &[arrow_array::RecordBatch]| {
+            let mut rows: Vec<String> =
+                datafusion::arrow::util::pretty::pretty_format_batches(batches)
+                    .unwrap()
+                    .to_string()
+                    .lines()
+                    .map(str::to_string)
+                    .collect();
+            rows.sort();
+            rows
+        };
+        assert_eq!(rows(&expected), rows(&read_all(&table).await?));
+    }
 
     Ok(())
 }

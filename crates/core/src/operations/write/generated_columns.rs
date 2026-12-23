@@ -1,10 +1,8 @@
 use arrow_schema::Schema;
 use datafusion::catalog::Session;
 use datafusion::common::{Result, ScalarValue};
-use datafusion::logical_expr::{ExprSchemable, LogicalPlan, LogicalPlanBuilder, ident, when};
-use datafusion::prelude::DataFrame;
+use datafusion::logical_expr::{Expr, LogicalPlan, LogicalPlanBuilder, ident, when};
 use datafusion::prelude::{cast, lit};
-use delta_kernel::engine::arrow_conversion::TryIntoArrow as _;
 use delta_kernel::table_features::TableFeature;
 use tracing::debug;
 
@@ -25,9 +23,9 @@ pub fn gc_is_enabled(snapshot: &EagerSnapshot) -> bool {
 
 /// Returns `true` when the error indicates that a referenced column is
 /// missing from the current plan schema.
-/// This occurs during `SchemaMode::Merge` when the input batch omits
-/// nullable columns added later by schema evolution. Other errors, such as
-/// SQL syntax errors or type mismatches, are still returned.
+/// This occurs during a schema overwrite when the input batch omits a column
+/// the expression references. Other errors, such as SQL syntax errors or type
+/// mismatches, are still returned.
 fn is_column_resolution_error(err: &crate::DeltaTableError) -> bool {
     let msg = err.to_string();
     // DataFusion emits "No field named ..." for unresolved column references
@@ -46,7 +44,6 @@ pub fn with_generated_columns(
     }
 
     // Preserve the full input projection.
-    // Missing base columns are handled later by schema evolution in `SchemaMode::Merge`.
     let mut projection: Vec<_> = plan
         .schema()
         .fields()
@@ -62,18 +59,16 @@ pub fn with_generated_columns(
 
         debug!("Adding missing generated column {}.", name);
         // Try to resolve the generation expression against the current plan schema.
-        // In `SchemaMode::Merge`, the input batch may omit nullable columns
-        // referenced by the expression. In that case,
-        // parse_generated_column_expression fails because the column is not present yet.
-        // A typed NULL placeholder keeps the pipeline moving. Schema evolution adds
-        // the missing base columns as NULL later, and DataValidationExec evaluates
-        // NULL IS NOT DISTINCT FROM NULL as true.
+        // The caller casts the plan to the table schema first, which adds any missing
+        // table columns as NULL. A schema overwrite has no such cast, so the input may
+        // still omit columns referenced by the expression, and the generated column
+        // is then a typed NULL.
         let expr = match parse_generated_column_expression(plan.schema(), generated_col, session) {
             Ok(resolved) => resolved.alias(name),
             Err(ref err) if is_column_resolution_error(err) => {
                 debug!(
                     "Could not resolve generation expression for column {} ({}), \
-                     inserting NULL placeholder; schema evolution resolves it later.",
+                     inserting NULL placeholder.",
                     name, err
                 );
                 // Use the target data type from the table schema if available,
@@ -92,60 +87,37 @@ pub fn with_generated_columns(
     LogicalPlanBuilder::new(plan).project(projection)?.build()
 }
 
-/// Add generated column expressions to a dataframe
-pub fn add_missing_generated_columns(
-    mut df: DataFrame,
-    generated_cols: &Vec<GeneratedColumn>,
-) -> DeltaResult<(DataFrame, Vec<String>)> {
-    let mut missing_cols = vec![];
-    for generated_col in generated_cols {
-        let col_name = generated_col.get_name();
-
-        if df
-            .clone()
-            .schema()
-            .field_with_unqualified_name(col_name)
-            .is_err()
-        // implies it doesn't exist
-        {
-            debug!("Adding missing generated column {col_name} in source as placeholder");
-            // If column doesn't exist, we add a null column, later we will generate the values after
-            // all the merge is projected.
-            // Other generated columns that were provided upon the start we only validate during write
-            missing_cols.push(col_name.to_string());
-            df = df.clone().with_column(col_name, lit(ScalarValue::Null))?;
-        }
-    }
-    Ok((df, missing_cols))
-}
-
-/// Add generated column expressions to a dataframe
-pub fn add_generated_columns(
-    mut df: DataFrame,
-    generated_cols: &Vec<GeneratedColumn>,
-    generated_cols_missing_in_source: &[String],
+/// Computes `generated_cols` again from the other columns of `plan` in the rows where
+/// `condition` is true. The other rows keep their values.
+pub fn recompute_generated_columns(
     session: &dyn Session,
-) -> DeltaResult<DataFrame> {
-    debug!("Generating columns in dataframe");
-    for generated_col in generated_cols {
-        // We only validate columns that were missing from the start. We don't update
-        // update generated columns that were provided during runtime
-        if !generated_cols_missing_in_source.contains(&generated_col.name) {
-            continue;
-        }
-
-        let generation_expr =
-            parse_generated_column_expression(df.schema(), generated_col, session)?;
-        let col_name = generated_col.get_name();
-
-        df = df.clone().with_column(
-            generated_col.get_name(),
-            when(ident(col_name).is_null(), generation_expr)
-                .otherwise(ident(col_name))?
-                .cast_to(&((&generated_col.data_type).try_into_arrow()?), df.schema())?,
-        )?
+    plan: LogicalPlan,
+    generated_cols: &[GeneratedColumn],
+    condition: Expr,
+) -> DeltaResult<LogicalPlan> {
+    if generated_cols.is_empty() {
+        return Ok(plan);
     }
-    Ok(df)
+
+    let mut projection = Vec::with_capacity(plan.schema().fields().len());
+    for field in plan.schema().fields() {
+        let name = field.name();
+        let Some(generated_col) = generated_cols.iter().find(|gc| gc.get_name() == name) else {
+            projection.push(ident(name));
+            continue;
+        };
+        debug!("Recomputing generated column {name} in updated rows");
+        let generation_expr =
+            parse_generated_column_expression(plan.schema(), generated_col, session)?;
+        let generated = cast(generation_expr, field.data_type().clone());
+        projection.push(
+            when(condition.clone(), generated)
+                .otherwise(ident(name))?
+                .alias(name),
+        );
+    }
+
+    Ok(LogicalPlanBuilder::new(plan).project(projection)?.build()?)
 }
 
 #[cfg(test)]
@@ -205,10 +177,14 @@ mod tests {
             &Int32Array::from(vec![2, 3])
         );
 
-        let (df, missing) = add_missing_generated_columns(df, &generated_cols)?;
-        let batches = add_generated_columns(df, &generated_cols, &missing, &ctx.state())?
-            .collect()
-            .await?;
+        let df = df.with_column(generated_name, lit(ScalarValue::Int32(None)))?;
+        let plan = recompute_generated_columns(
+            &ctx.state(),
+            df.into_unoptimized_plan(),
+            &generated_cols,
+            lit(true),
+        )?;
+        let batches = ctx.execute_logical_plan(plan).await?.collect().await?;
         assert_eq!(
             batches[0].column_by_name(generated_name).unwrap().as_ref(),
             &Int32Array::from(vec![2, 3])

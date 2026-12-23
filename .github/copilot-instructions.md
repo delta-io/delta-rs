@@ -24,6 +24,17 @@ These reflect the feedback maintainers actually give on this repository.
 - Tests: new behavior, new public functions, and new branches need tests
   that fail when the new code path is disabled; a test that passes either
   way does not cover it.
+- Bug-fix commit structure: bug-fix PRs should contain a reproduction-test
+  commit (`test(...)`, expected to fail on the parent commit) followed by a
+  fix commit (`fix(...)`) that makes that test pass without modifying it.
+  Flag bug-fix PRs where the test and fix are squashed together or where
+  the reproduction test does not fail without the fix. See CONTRIBUTING.md.
+- Lowest test level: reproduction and regression tests should be the
+  lowest level that can show the behavior: a `#[test]` unit test before a
+  `crates/core/tests/` integration test, a Rust test before a Python test,
+  and no PySpark or cloud-backed test unless the bug needs that system.
+  Flag tests that use `#[tokio::test]`, tables on disk, or Python where a
+  lighter test would show the same failure.
 - Public API docs: new public structs, enums, functions, and non-obvious
   members need documentation in the crate's style, and names should be
   self-explanatory without abbreviations.

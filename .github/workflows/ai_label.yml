@@ -2,7 +2,8 @@ name: ai_label
 
 # Add the "ai" label when any commit in the PR is co-authored by an AI assistant
 on:
-  pull_request_target:
+  # Labels only; never checks out or runs PR code.
+  pull_request_target: # zizmor: ignore[dangerous-triggers]
     types:
       - opened
       - synchronize

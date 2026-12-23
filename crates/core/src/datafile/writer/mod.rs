@@ -85,9 +85,9 @@ mod parallel;
 mod partition;
 mod upload_budget;
 
-#[cfg(feature = "datafusion")]
-pub(crate) use dataset::write_batches_timed;
 pub use dataset::{DeltaWriter, WriterConfig};
+#[cfg(feature = "datafusion")]
+pub(crate) use dataset::{random_prefix, write_batches_timed};
 pub use parallel::ArrowWriterOptions;
 pub use partition::{PartitionWriter, PartitionWriterConfig};
 pub(crate) use upload_budget::UploadBudget;

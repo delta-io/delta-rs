@@ -7,12 +7,12 @@
 
 use delta_kernel::schema::StructType;
 use futures::future::BoxFuture;
+use std::sync::Arc;
 
 use crate::DeltaTable;
 use crate::kernel::transaction::CommitProperties;
 use crate::kernel::{
-    Action, EagerSnapshot, MetadataExt as _, ProtocolExt as _, SnapshotMetadataRef,
-    resolve_snapshot,
+    Action, EagerSnapshot, ProtocolExt as _, SnapshotMetadataRef, resolve_snapshot,
 };
 use crate::logstore::LogStoreRef;
 use crate::operations::commit_actions_in_scope;
@@ -104,7 +104,7 @@ fn plan_drop_column_not_null_actions(
         column: updated_field.clone(),
     };
 
-    metadata = metadata.with_schema(&updated_table_schema)?;
+    metadata = metadata.with_schema(Arc::new(updated_table_schema))?;
 
     let mut actions = vec![metadata.into()];
 

@@ -303,3 +303,104 @@ def test_enable_column_mapping_on_existing_table(tmp_path: pathlib.Path):
     configuration = DeltaTable(table_uri).metadata().configuration
     assert configuration["delta.columnMapping.mode"] == "name"
     assert configuration["delta.columnMapping.maxColumnId"] == "2"
+
+
+@pytest.mark.parametrize("z_order", [False, True])
+def test_column_mapping_optimize_partitioned(tmp_path: pathlib.Path, z_order: bool):
+    """Compact and Z-order rewrite the files of a partitioned column-mapped table: the rows read
+    back unchanged and fewer files remain."""
+    table_uri = _column_mapping_table(tmp_path)
+    write_deltalake(table_uri, _cm_data(["BMS"], ["New Customer"]), mode="append")
+    write_deltalake(table_uri, _cm_data(["BMS"], ["Newer Customer"]), mode="append")
+    expected = _cm_read(table_uri, '"Company Very Short", "Super Name"')
+    files_before = len(DeltaTable(table_uri).file_uris())
+
+    table = DeltaTable(table_uri)
+    if z_order:
+        metrics = table.optimize.z_order(["Super Name"])
+    else:
+        metrics = table.optimize.compact()
+
+    assert metrics["numFilesRemoved"] > metrics["numFilesAdded"] > 0
+    assert len(DeltaTable(table_uri).file_uris()) < files_before
+    assert _cm_read(table_uri, '"Company Very Short", "Super Name"') == expected
+
+
+def test_column_mapping_optimize_enabled_on_existing_table(tmp_path: pathlib.Path):
+    """Appends made before and after enabling column mapping are compacted together."""
+
+    def data(ids: list[int], names: list[str]) -> Table:
+        return Table(
+            {
+                "id": Array(
+                    ids, ArrowField("id", type=DataType.int64(), nullable=True)
+                ),
+                "name": Array(
+                    names, ArrowField("name", type=DataType.string(), nullable=True)
+                ),
+            }
+        )
+
+    table_uri = str(tmp_path / "optimize_column_mapping")
+    write_deltalake(table_uri, data([1, 2], ["a", "b"]))
+    DeltaTable(table_uri).alter.set_table_properties(
+        {"delta.columnMapping.mode": "name"}
+    )
+    write_deltalake(table_uri, data([3], ["c"]), mode="append")
+    write_deltalake(table_uri, data([4], ["d"]), mode="append")
+
+    metrics = DeltaTable(table_uri).optimize.compact()
+
+    assert metrics["numFilesRemoved"] == 3
+    assert metrics["numFilesAdded"] == 1
+    result = (
+        QueryBuilder()
+        .register("tbl", DeltaTable(table_uri))
+        .execute("select id, name from tbl order by id")
+        .read_all()
+    )
+    assert result.to_struct_array().to_pylist() == [
+        {"id": 1, "name": "a"},
+        {"id": 2, "name": "b"},
+        {"id": 3, "name": "c"},
+        {"id": 4, "name": "d"},
+    ]
+
+
+@pytest.mark.pyarrow
+def test_conflict_check_partition_predicate_with_column_mapping(
+    tmp_path: pathlib.Path,
+):
+    """https://github.com/delta-io/delta-rs/issues/4979
+
+    A delete predicated on a partition column must not panic when another
+    writer appended a file after the table was loaded: the conflict checker
+    looks up partition values by logical name while a column-mapped table
+    keys them by physical name.
+    """
+    import pyarrow as pa
+
+    table_path = tmp_path / "t"
+    data = pa.table({"k": [1, 2], "p": ["a", "b"]})
+    write_deltalake(
+        table_path,
+        data,
+        partition_by=["p"],
+        configuration={"delta.columnMapping.mode": "name"},
+    )
+
+    dt = DeltaTable(table_path)
+    write_deltalake(table_path, pa.table({"k": [3], "p": ["b"]}), mode="append")
+
+    # PanicException: called `Option::unwrap()` on a `None` value
+    dt.delete("p = 'a'")
+
+    rows = (
+        QueryBuilder()
+        .register("tbl", DeltaTable(table_path))
+        .execute("select k, p from tbl order by k")
+        .read_all()
+        .to_struct_array()
+        .to_pylist()
+    )
+    assert rows == [{"k": 2, "p": "b"}, {"k": 3, "p": "b"}]

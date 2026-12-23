@@ -854,7 +854,6 @@ async fn test_optimize_with_partitions() -> Result<(), Box<dyn Error>> {
     let partition_values = partition_adds[0].partition_values().unwrap();
     let data_idx = partition_values
         .fields()
-        .iter()
         .position(|field| field.name() == "date");
     assert_eq!(
         data_idx.map(|idx| &partition_values.values()[idx]),
@@ -2258,6 +2257,249 @@ async fn test_zorder_respects_target_size() -> Result<(), Box<dyn Error>> {
 }
 
 #[tokio::test]
+async fn test_zorder_max_input_bytes_per_bin() -> Result<(), Box<dyn Error>> {
+    let context = setup_test(true).await?;
+    let mut dt = context.table;
+    let mut writer = RecordBatchWriter::for_table(&dt)?;
+
+    write(
+        &mut writer,
+        &mut dt,
+        tuples_to_batch(vec![(1, 4), (1, 2), (1, 1)], "2022-05-22")?,
+    )
+    .await?;
+    write(
+        &mut writer,
+        &mut dt,
+        tuples_to_batch(vec![(2, 4), (2, 2), (2, 1)], "2022-05-22")?,
+    )
+    .await?;
+    let version = dt.version();
+
+    // Each file fits under the limit on its own, but the two together do not
+    let largest_file = dt
+        .get_active_add_actions_by_partitions(&[])
+        .map_ok(|file| file.size() as u64)
+        .try_collect::<Vec<_>>()
+        .await?
+        .into_iter()
+        .max()
+        .ok_or("no files")?;
+
+    let (dt, metrics) = dt
+        .optimize()
+        .with_type(OptimizeType::ZOrder(vec!["x".to_string(), "y".to_string()]))
+        .with_z_order_max_input_bytes_per_bin(NonZeroU64::new(largest_file).ok_or("empty file")?)
+        .await?;
+
+    assert_eq!(metrics.num_files_added, 2);
+    assert_eq!(metrics.num_files_removed, 2);
+    assert_eq!(metrics.partitions_optimized, 1);
+    assert_eq!(metrics.max_bin_span_files, 1);
+    assert_eq!(dt.version(), version.map(|v| v + 1));
+
+    let mut files = Vec::new();
+    for path in dt.get_files_by_partitions(&[]).await? {
+        let batch = read_parquet_file(&path, dt.object_store()).await?;
+        let x = batch
+            .column(0)
+            .as_any()
+            .downcast_ref::<Int32Array>()
+            .ok_or("x")?;
+        let y = batch
+            .column(1)
+            .as_any()
+            .downcast_ref::<Int32Array>()
+            .ok_or("y")?;
+        files.push(
+            x.values()
+                .iter()
+                .copied()
+                .zip(y.values().iter().copied())
+                .collect::<Vec<_>>(),
+        );
+    }
+    files.sort();
+    assert_eq!(
+        files,
+        vec![vec![(1, 1), (1, 2), (1, 4)], vec![(2, 1), (2, 2), (2, 4)]]
+    );
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_zorder_max_input_bytes_per_bin_keeps_partitions_apart() -> Result<(), Box<dyn Error>>
+{
+    let context = setup_test(true).await?;
+    let mut dt = context.table;
+    let mut writer = RecordBatchWriter::for_table(&dt)?;
+
+    write(
+        &mut writer,
+        &mut dt,
+        tuples_to_batch(vec![(1, 4), (1, 2), (1, 1)], "2022-05-22")?,
+    )
+    .await?;
+    write(
+        &mut writer,
+        &mut dt,
+        tuples_to_batch(vec![(2, 4), (2, 2), (2, 1)], "2022-05-23")?,
+    )
+    .await?;
+
+    // Both files fit under the limit together, so only the partition boundary keeps them apart
+    let total_size = dt
+        .get_active_add_actions_by_partitions(&[])
+        .map_ok(|file| file.size() as u64)
+        .try_collect::<Vec<_>>()
+        .await?
+        .into_iter()
+        .sum();
+
+    let (dt, metrics) = dt
+        .optimize()
+        .with_type(OptimizeType::ZOrder(vec!["x".to_string(), "y".to_string()]))
+        .with_z_order_max_input_bytes_per_bin(NonZeroU64::new(total_size).ok_or("empty files")?)
+        .await?;
+
+    assert_eq!(metrics.num_files_added, 2);
+    assert_eq!(metrics.partitions_optimized, 2);
+    assert_eq!(metrics.max_bin_span_files, 1);
+
+    let mut files = Vec::new();
+    for path in dt.get_files_by_partitions(&[]).await? {
+        let batch = read_parquet_file(&path, dt.object_store()).await?;
+        let x = batch
+            .column(0)
+            .as_any()
+            .downcast_ref::<Int32Array>()
+            .ok_or("x")?;
+        let partition = path.as_ref().split('/').next().ok_or("partition")?;
+        files.push((partition.to_string(), x.values().to_vec()));
+    }
+    files.sort();
+    assert_eq!(
+        files,
+        vec![
+            ("date=2022-05-22".to_string(), vec![1, 1, 1]),
+            ("date=2022-05-23".to_string(), vec![2, 2, 2]),
+        ]
+    );
+
+    Ok(())
+}
+
+/// A bin's output is written to the target file size, not to the input limit, so it can be
+/// larger than the limit. With `min_commit_interval` set, such a file can be committed before a
+/// later bin fails. A retry with the same limit is then rejected on that file, and raising the
+/// limit recovers.
+#[tokio::test]
+async fn test_zorder_retry_after_partial_commit_needs_larger_input_limit()
+-> Result<(), Box<dyn Error>> {
+    let context = setup_test(true).await?;
+    let mut dt = context.table;
+    let mut writer = RecordBatchWriter::for_table(&dt)?;
+    for value in 1..=3 {
+        write(
+            &mut writer,
+            &mut dt,
+            generate_constant_batch(1_000, value, "2022-05-22")?,
+        )
+        .await?;
+    }
+    let version = dt.version().ok_or("no version")?;
+
+    async fn active_files(dt: &DeltaTable) -> Result<Vec<(String, Path, u64)>, DeltaTableError> {
+        dt.get_active_add_actions_by_partitions(&[])
+            .map_ok(|file| {
+                (
+                    file.path().to_string(),
+                    file.object_store_path(),
+                    file.size() as u64,
+                )
+            })
+            .try_collect()
+            .await
+    }
+
+    // The planner walks files in this order: the first two fill one bin, the third gets its own
+    let inputs = active_files(&dt).await?;
+    assert_eq!(inputs.len(), 3);
+    let limit = inputs[0].2 + inputs[1].2;
+    assert!(inputs[2].2 <= limit);
+    let limit = NonZeroU64::new(limit).ok_or("empty files")?;
+    let zorder = || OptimizeType::ZOrder(vec!["x".to_string(), "y".to_string()]);
+
+    // Make the second bin fail by removing its input before the run, keeping the bytes to put
+    // back for the retry. One task at a time, so the first bin is committed before the second
+    // bin starts.
+    let store = dt.object_store();
+    let failing_input = &inputs[2].1;
+    let failing_bytes = store.get(failing_input).await?.bytes().await?;
+    store.delete(failing_input).await?;
+
+    // Without dictionary encoding or compression the first bin's output is larger than its
+    // inputs, standing in for sorted data that compresses worse than it did before
+    let result = dt
+        .clone()
+        .optimize()
+        .with_type(zorder())
+        .with_z_order_max_input_bytes_per_bin(limit)
+        .with_min_commit_interval(Duration::ZERO)
+        .with_max_concurrent_tasks(1)
+        .with_writer_properties(
+            WriterProperties::builder()
+                .set_dictionary_enabled(false)
+                .set_compression(Compression::UNCOMPRESSED)
+                .build(),
+        )
+        .await;
+    assert!(result.is_err(), "the second bin should fail");
+
+    // The first bin was committed and its output is larger than the limit
+    dt.update_state().await?;
+    assert_eq!(dt.version(), Some(version + 1));
+    let files = active_files(&dt).await?;
+    assert_eq!(files.len(), 2);
+    assert!(files.iter().any(|(path, _, _)| *path == inputs[2].0));
+    let (written_path, _, written_size) = files
+        .iter()
+        .find(|(path, _, _)| inputs.iter().all(|(input, _, _)| input != path))
+        .ok_or("no rewritten file")?;
+    assert!(*written_size > limit.get());
+
+    // With the input back in place, a retry with the same limit is still rejected
+    store.put(failing_input, failing_bytes.into()).await?;
+    let err = dt
+        .clone()
+        .optimize()
+        .with_type(zorder())
+        .with_z_order_max_input_bytes_per_bin(limit)
+        .await
+        .expect_err("the rewritten file is larger than the limit");
+    assert!(
+        err.to_string().contains(&format!(
+            "Z-order input file {written_path} is {written_size} bytes, larger than the limit of {limit} bytes per bin"
+        )),
+        "unexpected error: {err}"
+    );
+    dt.update_state().await?;
+    assert_eq!(dt.version(), Some(version + 1));
+
+    // Raising the limit to the rewritten file's size lets the retry finish
+    let (dt, metrics) = dt
+        .optimize()
+        .with_type(zorder())
+        .with_z_order_max_input_bytes_per_bin(NonZeroU64::new(*written_size).ok_or("empty file")?)
+        .await?;
+    assert_eq!(metrics.num_files_removed, 2);
+    assert_eq!(dt.version(), Some(version + 2));
+
+    Ok(())
+}
+
+#[tokio::test]
 async fn test_zorder_nested_columns() -> Result<(), Box<dyn Error>> {
     let schema = Arc::new(ArrowSchema::new(vec![
         Field::new(
@@ -2561,4 +2803,153 @@ async fn read_parquet_metadata(
         ParquetObjectReader::new(object_store, path.clone()).with_file_size(file.size);
     let builder = ParquetRecordBatchStreamBuilder::new(file_reader).await?;
     Ok(builder.metadata().as_ref().clone())
+}
+
+/// Copies a checked-in test table into a temporary directory and opens it.
+async fn open_test_table_copy(
+    test_table: TestTables,
+) -> Result<(TempDir, DeltaTable), Box<dyn Error>> {
+    let tmp_dir = tempfile::tempdir()?;
+    fs_extra::dir::copy(test_table.as_path(), tmp_dir.path(), &Default::default())?;
+    let table_dir = tmp_dir.path().join(test_table.as_name());
+    let table_url = url::Url::from_directory_path(table_dir.canonicalize()?).unwrap();
+    let table = open_table(table_url).await?;
+    Ok((tmp_dir, table))
+}
+
+/// Returns the size and whether a deletion vector is attached for each active file.
+async fn active_file_sizes_and_dvs(table: &DeltaTable) -> Result<Vec<(i64, bool)>, Box<dyn Error>> {
+    Ok(table
+        .get_active_add_actions_by_partitions(&[])
+        .map_ok(|file| (file.size(), file.deletion_vector_descriptor().is_some()))
+        .try_collect::<Vec<_>>()
+        .await?)
+}
+
+#[tokio::test]
+async fn test_optimize_compaction_rewrites_lone_file_with_many_deleted_rows()
+-> Result<(), Box<dyn Error>> {
+    let (_tmp_dir, table) = open_test_table_copy(TestTables::WithDvSmall).await?;
+    let expected_values = sorted_int_values(&table).await?;
+    assert_eq!(active_file_sizes_and_dvs(&table).await?.len(), 1);
+
+    let (optimized, metrics) = table.optimize().await?;
+
+    assert_eq!(metrics.num_files_removed, 1);
+    assert_eq!(metrics.num_files_added, 1);
+    assert_eq!(sorted_int_values(&optimized).await?, expected_values);
+    assert_eq!(active_file_sizes_and_dvs(&optimized).await?.len(), 1);
+    assert!(
+        active_file_sizes_and_dvs(&optimized)
+            .await?
+            .iter()
+            .all(|(_, has_dv)| !has_dv)
+    );
+
+    let version = optimized.version();
+    let (optimized_again, metrics) = optimized.optimize().await?;
+    assert_eq!(metrics.num_files_removed, 0);
+    assert_eq!(optimized_again.version(), version);
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_optimize_compaction_rewrites_large_file_with_many_deleted_rows()
+-> Result<(), Box<dyn Error>> {
+    let (_tmp_dir, table) = open_test_table_copy(TestTables::WithDvSmall).await?;
+    let expected_values = sorted_int_values(&table).await?;
+    let file_size = active_file_sizes_and_dvs(&table).await?[0].0 as u64;
+
+    let (optimized, metrics) = table
+        .optimize()
+        .with_target_size(NonZeroU64::new(file_size - 1).unwrap())
+        .await?;
+
+    assert_eq!(metrics.num_files_removed, 1);
+    assert_eq!(sorted_int_values(&optimized).await?, expected_values);
+    assert!(
+        active_file_sizes_and_dvs(&optimized)
+            .await?
+            .iter()
+            .all(|(_, has_dv)| !has_dv)
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_optimize_compaction_keeps_files_at_or_below_deleted_rows_ratio()
+-> Result<(), Box<dyn Error>> {
+    for ratio in [0.2, 0.5, 1.0] {
+        let (_tmp_dir, table) = open_test_table_copy(TestTables::WithDvSmall).await?;
+        let version = table.version();
+
+        let (optimized, metrics) = table.optimize().with_max_deleted_rows_ratio(ratio).await?;
+
+        assert_eq!(metrics.num_files_removed, 0, "ratio {ratio}");
+        assert_eq!(optimized.version(), version, "ratio {ratio}");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_optimize_compaction_keeps_lone_file_without_deletion_vector()
+-> Result<(), Box<dyn Error>> {
+    let tmp_dir = tempfile::tempdir()?;
+    let table_url = url::Url::from_directory_path(tmp_dir.path()).unwrap();
+    let table = DeltaTable::try_from_url(table_url)
+        .await?
+        .write(vec![single_int_batch(vec![1, 2, 3])?])
+        .await?;
+    let version = table.version();
+
+    let (optimized, metrics) = table.optimize().with_max_deleted_rows_ratio(0.0).await?;
+
+    assert_eq!(metrics.num_files_removed, 0);
+    assert_eq!(optimized.version(), version);
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_optimize_rejects_deleted_rows_ratio_outside_zero_to_one() -> Result<(), Box<dyn Error>>
+{
+    for ratio in [-0.1, 1.5, f64::NAN, f64::INFINITY] {
+        let (_tmp_dir, table) = open_test_table_copy(TestTables::WithDvSmall).await?;
+        let result = table.optimize().with_max_deleted_rows_ratio(ratio).await;
+        assert!(result.is_err(), "ratio {ratio} was accepted");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_optimize_compaction_rewrites_deletion_vector_file_without_row_count()
+-> Result<(), Box<dyn Error>> {
+    let tmp_dir = tempfile::tempdir()?;
+    fs_extra::dir::copy(
+        TestTables::WithDvSmall.as_path(),
+        tmp_dir.path(),
+        &Default::default(),
+    )?;
+    let table_dir = tmp_dir.path().join(TestTables::WithDvSmall.as_name());
+    let commit_path = table_dir.join("_delta_log/00000000000000000001.json");
+    let mut lines = Vec::new();
+    for line in std::fs::read_to_string(&commit_path)?.lines() {
+        let mut action: serde_json::Value = serde_json::from_str(line)?;
+        if let Some(add) = action.get_mut("add").and_then(|add| add.as_object_mut()) {
+            add.remove("stats");
+        }
+        lines.push(action.to_string());
+    }
+    std::fs::write(&commit_path, lines.join("\n"))?;
+    let table_url = url::Url::from_directory_path(table_dir.canonicalize()?).unwrap();
+    let table = open_table(table_url).await?;
+    let expected_values = sorted_int_values(&table).await?;
+
+    let (table, metrics) = table.optimize().with_max_deleted_rows_ratio(1.0).await?;
+    assert_eq!(metrics.num_files_removed, 0);
+
+    let (optimized, metrics) = table.optimize().await?;
+
+    assert_eq!(metrics.num_files_removed, 1);
+    assert_eq!(sorted_int_values(&optimized).await?, expected_values);
+    Ok(())
 }

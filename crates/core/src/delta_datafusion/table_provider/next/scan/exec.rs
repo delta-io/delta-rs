@@ -22,15 +22,15 @@ use datafusion::common::{
 use datafusion::execution::{RecordBatchStream, SendableRecordBatchStream, TaskContext};
 use datafusion::physical_expr::expressions::Column;
 use datafusion::physical_expr::utils::collect_columns;
-use datafusion::physical_expr::{Distribution, EquivalenceProperties};
+use datafusion::physical_expr::{Distribution, EquivalenceProperties, PhysicalSortExpr};
 use datafusion::physical_plan::execution_plan::{CardinalityEffect, PlanProperties};
 use datafusion::physical_plan::filter_pushdown::{FilterDescription, FilterPushdownPhase};
 use datafusion::physical_plan::metrics::{BaselineMetrics, ExecutionPlanMetricsSet, MetricsSet};
 use datafusion::physical_plan::statistics::{ChildStats, StatisticsArgs};
 use datafusion::physical_plan::{
     ChildrenPropertiesMode, DisplayAs, DisplayFormatType, ExecutionPlan,
-    InputDistributionRequirements, PhysicalExpr, ReplaceChildrenOptions, Statistics,
-    coalesce_partitions::CoalescePartitionsExec, stream::RecordBatchStreamAdapter,
+    InputDistributionRequirements, PhysicalExpr, ReplaceChildrenOptions, SortOrderPushdownResult,
+    Statistics, coalesce_partitions::CoalescePartitionsExec, stream::RecordBatchStreamAdapter,
     union::UnionExec,
 };
 use datafusion::scalar::ScalarValue;
@@ -692,6 +692,61 @@ impl ExecutionPlan for DeltaScanExec {
                 &self.children(),
             )),
         }
+    }
+
+    fn try_pushdown_sort(
+        &self,
+        order: &[PhysicalSortExpr],
+    ) -> Result<SortOrderPushdownResult<Arc<dyn ExecutionPlan>>> {
+        // Reordering or reversing physical row groups breaks positional DV masks and sequential
+        // per-file row ordinals. Column-mapped tables use physical Parquet column names that
+        // differ from the logical output schema.
+        if order.is_empty()
+            || self.has_deletion_vectors()
+            || self.scan_plan.contract.retained_row_index_field().is_some()
+            || self
+                .scan_plan
+                .table_configuration()
+                .is_feature_enabled(&TableFeature::ColumnMapping)
+        {
+            return Ok(SortOrderPushdownResult::Unsupported);
+        }
+
+        let result_schema = &self.scan_plan.contract.result_schema;
+        let has_unpushable_column = order.iter().any(|sort_expr| {
+            self.references_delta_materialized_column(&sort_expr.expr)
+                || collect_columns(&sort_expr.expr)
+                    .iter()
+                    .any(|column| result_schema.field_with_name(column.name()).is_err())
+        });
+        if has_unpushable_column {
+            return Ok(SortOrderPushdownResult::Unsupported);
+        }
+
+        let adapter_factory = DeltaPhysicalExprAdapterFactory;
+        let Ok(adapted_order) = adapter_factory
+            .create(Arc::clone(result_schema), self.input.schema())
+            .and_then(|adapter| {
+                order
+                    .iter()
+                    .map(|sort_expr| {
+                        let adapted_expr = adapter.rewrite(Arc::clone(&sort_expr.expr))?;
+                        Ok(PhysicalSortExpr::new(adapted_expr, sort_expr.options))
+                    })
+                    .collect::<Result<Vec<_>>>()
+            })
+        else {
+            return Ok(SortOrderPushdownResult::Unsupported);
+        };
+
+        // Always downgrade to `Inexact` because DeltaScanExec does not advertise child output
+        // orderings and applies per-file transforms/casts above the Parquet reader. Keeping the
+        // outer SortExec preserves exact semantics while still enabling file/row-group reordering
+        // and TopK dynamic-filter pruning.
+        let result = self.input.try_pushdown_sort(&adapted_order)?;
+        Ok(result
+            .into_inexact()
+            .map(|new_input| Arc::new(self.with_new_input(new_input)) as Arc<dyn ExecutionPlan>))
     }
 
     fn apply_expressions(
@@ -3616,6 +3671,466 @@ mod tests {
             .unwrap();
         let batches = datafusion::physical_plan::collect(scan, session.task_ctx()).await?;
         assert_eq!(batches.iter().map(RecordBatch::num_rows).sum::<usize>(), 0);
+        Ok(())
+    }
+
+    fn sort_expr_for_column(schema: &SchemaRef, name: &str, descending: bool) -> PhysicalSortExpr {
+        let idx = schema.index_of(name).expect("column in schema");
+        let expr: Arc<dyn PhysicalExpr> = Arc::new(Column::new(name, idx));
+        let options = arrow::compute::SortOptions {
+            descending,
+            nulls_first: false,
+        };
+        PhysicalSortExpr::new(expr, options)
+    }
+
+    #[derive(Debug)]
+    struct ExactSortStubExec {
+        inner: Arc<dyn ExecutionPlan>,
+        pushed_orders: Arc<std::sync::Mutex<Vec<Vec<PhysicalSortExpr>>>>,
+    }
+
+    impl DisplayAs for ExactSortStubExec {
+        fn fmt_as(&self, _t: DisplayFormatType, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+            write!(f, "ExactSortStubExec")
+        }
+    }
+
+    impl ExecutionPlan for ExactSortStubExec {
+        fn name(&self) -> &'static str {
+            "ExactSortStubExec"
+        }
+
+        fn properties(&self) -> &Arc<PlanProperties> {
+            self.inner.properties()
+        }
+
+        fn children(&self) -> Vec<&Arc<dyn ExecutionPlan>> {
+            vec![&self.inner]
+        }
+
+        fn with_new_children(
+            self: Arc<Self>,
+            mut children: Vec<Arc<dyn ExecutionPlan>>,
+        ) -> Result<Arc<dyn ExecutionPlan>> {
+            Ok(Arc::new(Self {
+                inner: children.remove(0),
+                pushed_orders: Arc::clone(&self.pushed_orders),
+            }))
+        }
+
+        fn execute(
+            &self,
+            partition: usize,
+            context: Arc<TaskContext>,
+        ) -> Result<SendableRecordBatchStream> {
+            self.inner.execute(partition, context)
+        }
+
+        fn try_pushdown_sort(
+            &self,
+            order: &[PhysicalSortExpr],
+        ) -> Result<SortOrderPushdownResult<Arc<dyn ExecutionPlan>>> {
+            self.pushed_orders.lock().unwrap().push(order.to_vec());
+            Ok(SortOrderPushdownResult::Exact {
+                inner: Arc::clone(&self.inner),
+            })
+        }
+
+        fn apply_expressions(
+            &self,
+            _expr_rewriter: &mut dyn FnMut(
+                &Arc<dyn PhysicalExpr>,
+            )
+                -> Result<TreeNodeRecursion, DataFusionError>,
+        ) -> Result<TreeNodeRecursion, DataFusionError> {
+            Ok(TreeNodeRecursion::Continue)
+        }
+    }
+
+    #[tokio::test]
+    async fn test_try_pushdown_sort_pushes_data_column_as_inexact() -> TestResult {
+        let table = TestTables::Simple.table_builder()?.load().await?;
+        let provider = table.table_provider().await?;
+        let session = Arc::new(create_session().into_inner());
+        let scan = provider.scan(&session.state(), None, &[], None).await?;
+        let exec = scan
+            .downcast_ref::<DeltaScanExec>()
+            .expect("expected DeltaScanExec");
+
+        assert!(matches!(
+            exec.try_pushdown_sort(&[])?,
+            SortOrderPushdownResult::Unsupported
+        ));
+
+        let baseline_batches = collect(Arc::clone(&scan), session.task_ctx()).await?;
+        for descending in [false, true] {
+            let order = vec![sort_expr_for_column(&exec.schema(), "id", descending)];
+            let pushed = exec.try_pushdown_sort(&order)?;
+            let SortOrderPushdownResult::Inexact { inner } = pushed else {
+                panic!(
+                    "expected Inexact sort pushdown for descending={descending}, got {pushed:?}"
+                );
+            };
+            let pushed_exec = inner
+                .downcast_ref::<DeltaScanExec>()
+                .expect("pushed plan must remain DeltaScanExec");
+            if descending {
+                let display = datafusion::physical_plan::displayable(pushed_exec.input.as_ref())
+                    .indent(true)
+                    .to_string();
+                assert!(
+                    display.contains("reverse_row_groups=true"),
+                    "expected reverse_row_groups=true in pushed input display:\n{display}"
+                );
+            }
+            let pushed_batches = collect(inner, session.task_ctx()).await?;
+            let baseline_rows: usize = baseline_batches.iter().map(RecordBatch::num_rows).sum();
+            let pushed_rows: usize = pushed_batches.iter().map(RecordBatch::num_rows).sum();
+            assert_eq!(pushed_rows, baseline_rows);
+        }
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_try_pushdown_sort_adapts_column_index_and_downgrades_exact_child() -> TestResult {
+        let table = open_fs_path("../test/tests/data/multi_partitioned");
+        let provider = table.table_provider().await?;
+        let session = Arc::new(create_session().into_inner());
+        let scan = provider.scan(&session.state(), None, &[], None).await?;
+        let exec = scan
+            .downcast_ref::<DeltaScanExec>()
+            .expect("expected DeltaScanExec");
+
+        // `number` has a different column index in the logical output schema vs the Parquet input.
+        let output_idx = exec.schema().index_of("number")?;
+        let input_idx = exec.input.schema().index_of("number")?;
+        assert_ne!(output_idx, input_idx);
+
+        let order = vec![sort_expr_for_column(&exec.schema(), "number", true)];
+        let pushed = exec.try_pushdown_sort(&order)?;
+        let SortOrderPushdownResult::Inexact { inner } = pushed else {
+            panic!("expected Inexact pushdown for partitioned table data column, got {pushed:?}");
+        };
+        let baseline_batches = collect(Arc::clone(&scan), session.task_ctx()).await?;
+        let pushed_batches = collect(inner, session.task_ctx()).await?;
+        let baseline_rows: usize = baseline_batches.iter().map(RecordBatch::num_rows).sum();
+        let pushed_rows: usize = pushed_batches.iter().map(RecordBatch::num_rows).sum();
+        assert_eq!(pushed_rows, baseline_rows);
+        assert!(pushed_rows > 0);
+
+        let pushed_orders = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let stub: Arc<dyn ExecutionPlan> = Arc::new(ExactSortStubExec {
+            inner: Arc::clone(&exec.input),
+            pushed_orders: Arc::clone(&pushed_orders),
+        });
+        let wrapped = exec.with_new_input(stub);
+
+        let result = wrapped.try_pushdown_sort(&order)?;
+        assert!(
+            matches!(result, SortOrderPushdownResult::Inexact { .. }),
+            "DeltaScanExec must downgrade child Exact result to Inexact"
+        );
+
+        let recorded = pushed_orders.lock().unwrap();
+        assert_eq!(recorded.len(), 1);
+        assert_eq!(recorded[0].len(), 1);
+        let adapted_col = recorded[0][0]
+            .expr
+            .downcast_ref::<Column>()
+            .expect("adapted sort expression must be Column");
+        assert_eq!(adapted_col.name(), "number");
+        assert_eq!(adapted_col.index(), input_idx);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_try_pushdown_sort_rejects_deletion_vectors() -> TestResult {
+        let table = open_fs_path(DV_TABLE_PATH);
+        let provider = table.table_provider().await?;
+        let session = Arc::new(create_session().into_inner());
+        let scan = provider.scan(&session.state(), None, &[], None).await?;
+        let exec = scan
+            .downcast_ref::<DeltaScanExec>()
+            .expect("expected DeltaScanExec");
+        assert!(exec.has_deletion_vectors());
+
+        let first_col = exec.schema().field(0).name().clone();
+        let order = vec![sort_expr_for_column(&exec.schema(), &first_col, true)];
+        let result = exec.try_pushdown_sort(&order)?;
+        assert!(matches!(result, SortOrderPushdownResult::Unsupported));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_try_pushdown_sort_rejects_retained_row_index() -> TestResult {
+        let table = TestTables::Simple.table_builder()?.load().await?;
+        let provider = crate::delta_datafusion::table_provider::next::DeltaScan::builder()
+            .with_log_store(table.log_store())
+            .with_row_index_column("row_ordinal")
+            .build()
+            .await?;
+        let session = Arc::new(create_session().into_inner());
+        let scan = provider.scan(&session.state(), None, &[], None).await?;
+        let exec = scan
+            .downcast_ref::<DeltaScanExec>()
+            .expect("expected DeltaScanExec");
+        assert!(exec.scan_plan.contract.retained_row_index_field().is_some());
+
+        let order = vec![sort_expr_for_column(&exec.schema(), "id", true)];
+        let result = exec.try_pushdown_sort(&order)?;
+        assert!(matches!(result, SortOrderPushdownResult::Unsupported));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_try_pushdown_sort_rejects_column_mapping() -> TestResult {
+        let mut table = open_fs_path("../test/tests/data/table_with_column_mapping");
+        table.load().await?;
+        let provider = table.table_provider().await?;
+        let session = Arc::new(create_session().into_inner());
+        let scan = provider.scan(&session.state(), None, &[], None).await?;
+        let exec = scan
+            .downcast_ref::<DeltaScanExec>()
+            .expect("expected DeltaScanExec");
+
+        let order = vec![sort_expr_for_column(&exec.schema(), "Super Name", false)];
+        let result = exec.try_pushdown_sort(&order)?;
+        assert!(matches!(result, SortOrderPushdownResult::Unsupported));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_try_pushdown_sort_rejects_partition_column_and_mixed_order() -> TestResult {
+        let table = open_fs_path("../test/tests/data/multi_partitioned");
+        let provider = table.table_provider().await?;
+        let session = Arc::new(create_session().into_inner());
+        let scan = provider.scan(&session.state(), None, &[], None).await?;
+        let exec = scan
+            .downcast_ref::<DeltaScanExec>()
+            .expect("expected DeltaScanExec");
+
+        let part_only = vec![sort_expr_for_column(&exec.schema(), "letter", false)];
+        assert!(matches!(
+            exec.try_pushdown_sort(&part_only)?,
+            SortOrderPushdownResult::Unsupported
+        ));
+
+        let mixed = vec![
+            sort_expr_for_column(&exec.schema(), "number", false),
+            sort_expr_for_column(&exec.schema(), "letter", false),
+        ];
+        assert!(matches!(
+            exec.try_pushdown_sort(&mixed)?,
+            SortOrderPushdownResult::Unsupported
+        ));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_try_pushdown_sort_rejects_file_id_and_allows_data_col_with_file_id() -> TestResult
+    {
+        let table = TestTables::Simple.table_builder()?.load().await?;
+        let provider = table.table_provider().with_file_column("file_id").await?;
+        let session = Arc::new(create_session().into_inner());
+        let scan = provider.scan(&session.state(), None, &[], None).await?;
+        let exec = scan
+            .downcast_ref::<DeltaScanExec>()
+            .expect("expected DeltaScanExec");
+
+        let file_id_order = vec![sort_expr_for_column(&exec.schema(), "file_id", false)];
+        assert!(matches!(
+            exec.try_pushdown_sort(&file_id_order)?,
+            SortOrderPushdownResult::Unsupported
+        ));
+
+        let data_order = vec![sort_expr_for_column(&exec.schema(), "id", true)];
+        let pushed = exec.try_pushdown_sort(&data_order)?;
+        let SortOrderPushdownResult::Inexact { inner } = pushed else {
+            panic!("expected Inexact pushdown for data col when file_id is retained");
+        };
+        let batches = collect(inner, session.task_ctx()).await?;
+        let total_rows: usize = batches.iter().map(RecordBatch::num_rows).sum();
+        assert!(total_rows > 0);
+        assert!(batches[0].column_by_name("file_id").is_some());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_try_pushdown_sort_rejects_unretained_internal_file_id_column() -> TestResult {
+        let table = TestTables::Simple.table_builder()?.load().await?;
+        let provider = table.table_provider().await?;
+        let session = Arc::new(create_session().into_inner());
+        let scan = provider.scan(&session.state(), None, &[], None).await?;
+        let exec = scan
+            .downcast_ref::<DeltaScanExec>()
+            .expect("expected DeltaScanExec");
+        assert!(exec.file_id_column.is_none());
+
+        let internal_idx = exec.input.schema().index_of(FILE_ID_COLUMN_DEFAULT)?;
+        let bogus_order = vec![PhysicalSortExpr::new(
+            Arc::new(Column::new(FILE_ID_COLUMN_DEFAULT, internal_idx)),
+            arrow::compute::SortOptions::default(),
+        )];
+        assert!(matches!(
+            exec.try_pushdown_sort(&bogus_order)?,
+            SortOrderPushdownResult::Unsupported
+        ));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_try_pushdown_sort_with_schema_override_falls_back_cleanly() -> TestResult {
+        let mut table = open_fs_path("../test/tests/data/multi_partitioned");
+        table.load().await?;
+        let provider = crate::delta_datafusion::table_provider::next::DeltaScan::new(
+            table.snapshot()?.snapshot().clone(),
+            DeltaScanConfig::default().with_schema(
+                crate::delta_datafusion::table_provider::next::test_multi_partitioned_override_schema(),
+            ),
+        )?
+        .with_log_store(table.log_store());
+        let session = Arc::new(create_session().into_inner());
+        let scan = provider.scan(&session.state(), None, &[], None).await?;
+        let exec = scan
+            .downcast_ref::<DeltaScanExec>()
+            .expect("expected DeltaScanExec");
+
+        // `number` is overridden to TimestampMillisecond vs Int64 in Parquet; adapter wraps it in
+        // CastExpr, so Parquet sort pushdown safely declines without error.
+        let order = vec![sort_expr_for_column(&exec.schema(), "number", true)];
+        let result = exec.try_pushdown_sort(&order)?;
+        assert!(matches!(result, SortOrderPushdownResult::Unsupported));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_try_pushdown_sort_sql_order_by_limit_end_to_end() -> TestResult {
+        use arrow_array::{Int64Array, StringArray};
+        use datafusion::prelude::SessionContext;
+
+        let tmp = tempfile::tempdir()?;
+        let table_url = url::Url::from_directory_path(tmp.path()).unwrap();
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("label", DataType::Utf8, false),
+        ]));
+
+        // Write multiple small row groups per file so `reverse_row_groups=true` actually reverses
+        // row-group access order during execution; assign `label` in reverse order of `id` so
+        // string sort pushdown produces a distinct result from `id`.
+        let writer_properties = parquet::file::properties::WriterProperties::builder()
+            .set_max_row_group_row_count(Some(2))
+            .build();
+        let mut table = crate::DeltaTable::try_from_url(table_url).await?;
+        for (start, end) in [(100i64, 110i64), (1i64, 11i64), (50i64, 60i64)] {
+            let ids: Vec<i64> = (start..end).collect();
+            let labels: Vec<String> = ids.iter().map(|i| format!("k_{:03}", 200 - i)).collect();
+            let batch = RecordBatch::try_new(
+                Arc::clone(&schema),
+                vec![
+                    Arc::new(Int64Array::from(ids)),
+                    Arc::new(StringArray::from(labels)),
+                ],
+            )?;
+            table = table
+                .write(vec![batch])
+                .with_save_mode(crate::protocol::SaveMode::Append)
+                .with_writer_properties(writer_properties.clone())
+                .await?;
+        }
+
+        let mut config = SessionConfig::new().with_target_partitions(1);
+        config.options_mut().optimizer.enable_sort_pushdown = true;
+        let ctx = SessionContext::new_with_config(config);
+        ctx.register_table("t", table.table_provider().await?)?;
+
+        // Verify DESC TopK: PushdownSort pushes into DataSourceExec (reverse_row_groups=true)
+        // while keeping SortExec because DeltaScanExec downgrades to Inexact.
+        let desc_df = ctx
+            .sql("SELECT id, label FROM t ORDER BY id DESC LIMIT 3")
+            .await?;
+        let desc_plan = desc_df.clone().create_physical_plan().await?;
+        let desc_plan_str = datafusion::physical_plan::displayable(desc_plan.as_ref())
+            .indent(true)
+            .to_string();
+        assert!(
+            desc_plan_str.contains("SortExec"),
+            "SortExec must be retained:\n{desc_plan_str}"
+        );
+        assert!(
+            desc_plan_str.contains("DeltaScanExec"),
+            "DeltaScanExec must be present:\n{desc_plan_str}"
+        );
+        assert!(
+            desc_plan_str.contains("reverse_row_groups=true"),
+            "expected PushdownSort to propagate reverse_row_groups=true into Parquet:\n{desc_plan_str}"
+        );
+        let desc_batches = desc_df.collect().await?;
+        let desc_ids: Vec<i64> = desc_batches
+            .iter()
+            .flat_map(|b| {
+                b.column(0)
+                    .as_any()
+                    .downcast_ref::<Int64Array>()
+                    .unwrap()
+                    .values()
+                    .iter()
+                    .copied()
+            })
+            .collect();
+        assert_eq!(desc_ids, vec![109, 108, 107]);
+
+        // Verify ASC TopK exact results.
+        let asc_batches = ctx
+            .sql("SELECT id, label FROM t ORDER BY id ASC LIMIT 3")
+            .await?
+            .collect()
+            .await?;
+        let asc_ids: Vec<i64> = asc_batches
+            .iter()
+            .flat_map(|b| {
+                b.column(0)
+                    .as_any()
+                    .downcast_ref::<Int64Array>()
+                    .unwrap()
+                    .values()
+                    .iter()
+                    .copied()
+            })
+            .collect();
+        assert_eq!(asc_ids, vec![1, 2, 3]);
+
+        // Verify DESC on string column (Utf8View) also pushes down and binds the right column.
+        let str_df = ctx
+            .sql("SELECT id FROM t ORDER BY label DESC LIMIT 3")
+            .await?;
+        let str_plan = str_df.clone().create_physical_plan().await?;
+        let str_plan_str = datafusion::physical_plan::displayable(str_plan.as_ref())
+            .indent(true)
+            .to_string();
+        assert!(
+            str_plan_str.contains("SortExec")
+                && str_plan_str.contains("DeltaScanExec")
+                && str_plan_str.contains("reverse_row_groups=true"),
+            "expected string DESC pushdown into Parquet while keeping SortExec:\n{str_plan_str}"
+        );
+        let str_batches = str_df.collect().await?;
+        let str_ids: Vec<i64> = str_batches
+            .iter()
+            .flat_map(|b| {
+                b.column(0)
+                    .as_any()
+                    .downcast_ref::<Int64Array>()
+                    .unwrap()
+                    .values()
+                    .iter()
+                    .copied()
+            })
+            .collect();
+        assert_eq!(str_ids, vec![1, 2, 3]);
+
         Ok(())
     }
 }

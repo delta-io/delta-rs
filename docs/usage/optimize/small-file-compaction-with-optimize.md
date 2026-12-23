@@ -167,12 +167,12 @@ Let’s write 100 hours worth of data to the Delta table.
     }
     ```
 
-This data was appended to the Delta table in 100 separate transactions, so the table will contain 100 transaction log entries and 100 data files.  You can see the number of files with the `files()` method.
+This data was appended to the Delta table in 100 separate transactions, so the table will contain 100 transaction log entries and 100 data files.  You can see the number of files with the `file_uris()` method.
 
 === "Python"
     ```python
     dt = DeltaTable("observation_data")
-    len(dt.files()) # 100
+    len(dt.file_uris()) # 100
     ```
 
 === "Rust"
@@ -433,6 +433,20 @@ The optimize command doesn’t physically delete the Parquet file from storage.
 Optimize performs a “logical remove” not a “physical remove”.
 
 Delta Lake uses logical operations so you can time travel back to earlier versions of your data.  You can vacuum your Delta table to physically remove Parquet files from storage if you don’t need to time travel and don’t want to pay to store the tombstoned files.
+
+## Files with deleted rows
+
+When a table uses deletion vectors, deleted rows stay in the Parquet file until it’s rewritten.  Compaction rewrites a file when more than 5% of its rows are deleted, even if the file is already large.  You can change the threshold, or set it to 1.0 to turn this off:
+
+=== "Python"
+    ```python
+    dt.optimize.compact(max_deleted_rows_ratio=0.2)
+    ```
+
+=== "Rust"
+    ```rust
+    let (table, metrics) = table.optimize().with_max_deleted_rows_ratio(0.2).await?;
+    ```
 
 ## Vacuuming after optimizing
 
