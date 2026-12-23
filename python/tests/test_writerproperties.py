@@ -52,6 +52,26 @@ def test_writer_properties_all_filled():
     assert wp.max_row_group_bytes == 1024
 
 
+def test_writer_properties_compare_normalized_compression():
+    gzip = WriterProperties(compression="GZIP")
+    assert gzip == WriterProperties(compression="GZIP", compression_level=6)
+    assert gzip != WriterProperties(compression="SNAPPY")
+
+
+def test_writer_properties_compare_nested_settings():
+    def properties(fpp: float) -> WriterProperties:
+        return WriterProperties(
+            column_properties={
+                "a": ColumnProperties(
+                    bloom_filter_properties=BloomFilterProperties(True, fpp=fpp)
+                )
+            }
+        )
+
+    assert properties(0.1) == properties(0.1)
+    assert properties(0.1) != properties(0.2)
+
+
 def test_writer_properties_lower_case_compression():
     wp = WriterProperties(compression="snappy")  # type: ignore
     assert wp.compression == "SNAPPY"
