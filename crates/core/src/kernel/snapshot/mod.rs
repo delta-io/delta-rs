@@ -1120,7 +1120,7 @@ impl Snapshot {
     /// Fetch the latest version of the provided application_id for this snapshot.
     ///
     /// Filters the txn based on the SetTransactionRetentionDuration property and lastUpdated
-    async fn application_transaction_version(
+    pub(crate) async fn application_transaction_version(
         &self,
         log_store: &dyn LogStore,
         app_id: String,
