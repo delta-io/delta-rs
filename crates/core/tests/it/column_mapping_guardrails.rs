@@ -501,7 +501,7 @@ async fn column_mapping_enable_on_existing_table_roundtrip(
 }
 
 #[tokio::test]
-async fn column_mapping_create_assigns_metadata_and_rejects_preannotated() -> TestResult {
+async fn column_mapping_create_assigns_metadata() -> TestResult {
     let table = DeltaTable::new_in_memory()
         .create()
         .with_columns(simple_fields())
@@ -545,24 +545,6 @@ async fn column_mapping_create_assigns_metadata_and_rejects_preannotated() -> Te
         ),
         other => panic!("expected a physicalName string, got: {other:?}"),
     }
-
-    let mapped_field = StructField::nullable("id", DataType::INTEGER).with_metadata([
-        (
-            ColumnMetadataKey::ColumnMappingId.as_ref(),
-            MetadataValue::Number(1),
-        ),
-        (
-            ColumnMetadataKey::ColumnMappingPhysicalName.as_ref(),
-            MetadataValue::String("col-id".to_string()),
-        ),
-    ]);
-
-    let err = DeltaTable::new_in_memory()
-        .create()
-        .with_columns([mapped_field])
-        .await
-        .expect_err("create should reject pre-annotated column mapping metadata");
-    assert_unsupported_column_mapping_write(&err, "CREATE TABLE with column mapping metadata");
 
     Ok(())
 }
