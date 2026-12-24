@@ -2244,12 +2244,13 @@ mod tests {
             writer.write(batch).await.unwrap();
             writer.flush_and_commit(&mut table).await.unwrap();
             if idx == 0 {
-                finite_uri = table.get_file_uris().unwrap().next().unwrap();
+                finite_uri = table.get_file_uris().await.unwrap().next().unwrap();
             }
         }
 
         let table = load_table(&table_uri, HashMap::new()).await.unwrap();
-        let log_data = table.snapshot().unwrap().snapshot.log_data();
+        let eager = table.eager_snapshot().await.unwrap();
+        let log_data = eager.log_data();
         let matched: Vec<_> = crate::delta_datafusion::files_matching_predicate(
             log_data,
             &[col("d").gt(lit(998.0_f64))],

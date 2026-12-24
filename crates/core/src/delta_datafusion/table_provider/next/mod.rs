@@ -28,6 +28,7 @@
 use std::collections::HashSet;
 use std::{borrow::Cow, fmt, sync::Arc};
 
+use arrow::array::RecordBatch;
 use arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use datafusion::common::{DataFusionError, Result};
 use datafusion::datasource::{TableType, sink::DataSinkExec};
@@ -52,7 +53,7 @@ use crate::delta_datafusion::DeltaScanConfig;
 use crate::delta_datafusion::engine::DataFusionEngine;
 use crate::delta_datafusion::table_provider::TableProviderBuilder;
 use crate::kernel::transaction::{PROTOCOL, TransactionError};
-use crate::kernel::{Add, EagerSnapshot, SendableScanMetadataStream, Snapshot};
+use crate::kernel::{Add, EagerSnapshot, SendableScanMetadataStream, Snapshot, Version};
 use crate::logstore::LogStoreRef;
 use crate::protocol::SaveMode;
 use crate::table::normalize_table_url;
@@ -501,7 +502,7 @@ pub struct DeltaScan {
     #[serde(skip)]
     runtime_file_filter: Option<RuntimeFileFilter>,
     #[serde(skip)]
-    seed_rows: Option<Arc<[(usize, usize)]>>,
+    seed_rows: Option<(Version, RecordBatch)>,
 }
 
 /// Deletion vector selection for one data file.
@@ -564,10 +565,11 @@ impl DeltaScan {
         self
     }
 
-    /// Replay only the materialized files at these (batch, row) positions.
-    /// The positions must cover the file selection.
-    pub(crate) fn with_seed_rows(mut self, seed_rows: Vec<(usize, usize)>) -> Self {
-        self.seed_rows = Some(seed_rows.into());
+    /// Replay only the files of these log replay rows, which were read at `version`,
+    /// without reading the log for them. See [`crate::kernel::LogicalFileView::scan_rows`].
+    /// The rows must cover the file selection.
+    pub(crate) fn with_seed_rows(mut self, version: Version, rows: RecordBatch) -> Self {
+        self.seed_rows = Some((version, rows));
         self
     }
 
@@ -704,7 +706,7 @@ impl DeltaScan {
         scan_plan.scan.scan_metadata_seeded(
             engine,
             self.snapshot.snapshot().materialized_files(),
-            self.seed_rows.as_deref(),
+            self.seed_rows.as_ref(),
         )
     }
 
@@ -823,10 +825,8 @@ impl TableProvider for DeltaScan {
         super::update_datafusion_session(state, log_store.as_ref())?;
 
         let snapshot = match &self.snapshot {
-            SnapshotWrapper::EagerSnapshot(esnap) => esnap.as_ref().clone(),
-            SnapshotWrapper::Snapshot(snap) => {
-                EagerSnapshot::try_new_with_snapshot(log_store.as_ref(), snap.clone()).await?
-            }
+            SnapshotWrapper::EagerSnapshot(esnap) => esnap.as_ref().clone().into_snapshot(),
+            SnapshotWrapper::Snapshot(snap) => snap.clone(),
         };
 
         let data_sink = DeltaDataSink::new(log_store, snapshot, save_mode);
@@ -1145,7 +1145,7 @@ mod tests {
     async fn test_direct_scan_rejects_unsupported_reader_protocol() -> TestResult {
         let table = create_in_memory_id_table_with_unsupported_reader_protocol().await?;
         let err = DeltaScan::new(
-            table.snapshot()?.snapshot().snapshot().clone(),
+            table.snapshot()?.snapshot().clone(),
             DeltaScanConfig::default(),
         )
         .unwrap_err();
@@ -1163,7 +1163,7 @@ mod tests {
     async fn test_builder_rejects_unsupported_reader_protocol() -> TestResult {
         let table = create_in_memory_id_table_with_unsupported_reader_protocol().await?;
         let err = DeltaScan::builder()
-            .with_snapshot(table.snapshot()?.snapshot().snapshot().clone())
+            .with_snapshot(table.snapshot()?.snapshot().clone())
             .build()
             .await
             .unwrap_err();
@@ -1369,7 +1369,7 @@ mod tests {
             .to_string();
         let table = table.write([id_batch(vec![2]).unwrap()]).await.unwrap();
         assert_eq!(table.version(), Some(2));
-        let files: BTreeSet<_> = table.get_file_uris().unwrap().collect();
+        let files: BTreeSet<_> = table.get_file_uris().await.unwrap().collect();
         assert_eq!(files.len(), 2);
 
         let session = create_session().into_inner();
@@ -1431,7 +1431,11 @@ mod tests {
         let reopened = crate::open_table(location.clone()).await.unwrap();
         assert_eq!(reopened.version(), table.version());
         assert_eq!(
-            reopened.get_file_uris().unwrap().collect::<BTreeSet<_>>(),
+            reopened
+                .get_file_uris()
+                .await
+                .unwrap()
+                .collect::<BTreeSet<_>>(),
             files
         );
         assert_eq!(
@@ -1502,7 +1506,10 @@ mod tests {
                     .clone()
                     .with_runtime_file_filter(RuntimeFileFilter::default()),
             ),
-            ("seed rows", provider.with_seed_rows(vec![(0, 0)])),
+            (
+                "seed rows",
+                provider.with_seed_rows(0, RecordBatch::new_empty(Arc::new(Schema::empty()))),
+            ),
         ] {
             let result = target
                 .insert_into(&state, input.clone(), InsertOp::Overwrite)
@@ -1603,7 +1610,7 @@ mod tests {
     #[tokio::test]
     async fn test_insert_into_requires_log_store() -> TestResult {
         let table = create_in_memory_id_table().await?;
-        let snapshot = table.snapshot()?.snapshot().snapshot().clone();
+        let snapshot = table.snapshot()?.snapshot().clone();
         let provider = DeltaScan::builder().with_snapshot(snapshot).build().await?;
 
         let session = Arc::new(create_session().into_inner());
@@ -1816,7 +1823,7 @@ mod tests {
             .with_save_mode(crate::protocol::SaveMode::Append)
             .await?;
         let provider = DeltaScan::new(
-            table.snapshot()?.snapshot().snapshot().clone(),
+            table.snapshot()?.snapshot().clone(),
             DeltaScanConfig::default(),
         )?
         .with_log_store(table.log_store());
@@ -1894,7 +1901,7 @@ mod tests {
             .with_partition_columns(["p", "q"])
             .await?;
         let provider = DeltaScan::new(
-            table.snapshot()?.snapshot().snapshot().clone(),
+            table.snapshot()?.snapshot().clone(),
             DeltaScanConfig::default(),
         )?
         .with_log_store(table.log_store());
@@ -1942,7 +1949,7 @@ mod tests {
             .with_save_mode(crate::protocol::SaveMode::Append)
             .await?;
         let provider = DeltaScan::new(
-            table.snapshot()?.snapshot().snapshot().clone(),
+            table.snapshot()?.snapshot().clone(),
             DeltaScanConfig::default(),
         )?
         .with_log_store(table.log_store());
@@ -2033,7 +2040,7 @@ mod tests {
     async fn test_direct_scan_with_log_store_registers_fresh_session() -> TestResult {
         let table = create_in_memory_id_table_with_rows(vec![11, 13]).await?;
         let provider = DeltaScan::new(
-            table.snapshot()?.snapshot().snapshot().clone(),
+            table.snapshot()?.snapshot().clone(),
             DeltaScanConfig::default(),
         )?
         .with_log_store(table.log_store());
@@ -2797,7 +2804,7 @@ mod tests {
         let table = create_in_memory_id_table_with_rows(vec![1, 2]).await?;
         let log_store = table.log_store();
         let old_version = table.version();
-        let old_snapshot = table.snapshot()?.snapshot().snapshot().clone();
+        let old_snapshot = table.snapshot()?.snapshot().clone();
         let selected_path = old_snapshot
             .file_views(log_store.as_ref(), None)
             .take(1)
@@ -2840,7 +2847,7 @@ mod tests {
         assert_batches_sorted_eq!(&expected, &old_batches);
 
         let latest_provider = DeltaScan::builder()
-            .with_snapshot(latest_table.snapshot()?.snapshot().snapshot().clone())
+            .with_snapshot(latest_table.snapshot()?.snapshot().clone())
             .with_log_store(log_store)
             .build()
             .await?
