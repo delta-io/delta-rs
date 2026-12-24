@@ -81,6 +81,9 @@ data classes.
 limits it by approximate uncompressed size in bytes. When both are set, the
 smaller limit closes the row group.
 
+`WriterProperties` accepts a codec name such as `"GZIP"` or its stored form,
+`"GZIP(6)"`. Copying settings with `dataclasses.replace` preserves the level
+unless you override it with `compression_level`.
 
 Here's how you can do it:
 ``` python
