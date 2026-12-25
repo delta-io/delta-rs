@@ -155,6 +155,104 @@ async fn column_mapping_append_roundtrip() -> TestResult {
     Ok(())
 }
 
+/// Dropping a column on a column-mapped table is a metadata-only operation: the field leaves
+/// the logical schema while every data file is left exactly as it was.
+#[cfg(feature = "datafusion")]
+#[tokio::test]
+async fn column_mapping_drop_column_is_metadata_only() -> TestResult {
+    let (_temp_dir, table_path, table) = copied_column_mapping_table().await?;
+    let before = collect_data_files(&table_path)?;
+    let max_column_id_before = table
+        .snapshot()?
+        .metadata()
+        .configuration()
+        .get("delta.columnMapping.maxColumnId")
+        .cloned();
+
+    let table = table.drop_columns().with_columns(["Super Name"]).await?;
+
+    // Nothing was rewritten, added, or removed on disk - this is the whole point of doing the
+    // drop on a column-mapped table.
+    assert_eq!(
+        collect_data_files(&table_path)?,
+        before,
+        "dropping a column must not touch any data file"
+    );
+
+    // The dropped field is gone and the survivor keeps its original physical name.
+    let schema = table.snapshot()?.schema();
+    assert!(
+        schema.field("Super Name").is_none(),
+        "dropped column should be absent from the logical schema"
+    );
+    let survivor = schema.field("Company Very Short").unwrap();
+    assert_eq!(
+        survivor
+            .metadata
+            .get(ColumnMetadataKey::ColumnMappingPhysicalName.as_ref()),
+        Some(&MetadataValue::String(PHYSICAL_PARTITION_NAME.to_string())),
+        "surviving columns must keep their physical name"
+    );
+
+    // Column id 2 is now unused, but the high-water mark must not be lowered or reused.
+    assert_eq!(
+        table
+            .snapshot()?
+            .metadata()
+            .configuration()
+            .get("delta.columnMapping.maxColumnId")
+            .cloned(),
+        max_column_id_before,
+        "maxColumnId must never be decremented or reused"
+    );
+
+    // The surviving column still resolves through column mapping and returns every row.
+    let batches = read_all(&table).await?;
+    assert_batches_sorted_eq! {
+        [
+            "+--------------------+",
+            "| Company Very Short |",
+            "+--------------------+",
+            "| BME                |",
+            "| BMS                |",
+            "| BMS                |",
+            "| BMS                |",
+            "| BMS                |",
+            "+--------------------+",
+        ],
+        &batches
+    };
+
+    Ok(())
+}
+
+/// A partition column is encoded in the data file layout, so it cannot be dropped even on a
+/// column-mapped table.
+#[cfg(feature = "datafusion")]
+#[tokio::test]
+async fn column_mapping_drop_partition_column_is_rejected() -> TestResult {
+    let (_temp_dir, table_path, table) = copied_column_mapping_table().await?;
+    let before = collect_data_files(&table_path)?;
+
+    let err = table
+        .drop_columns()
+        .with_columns(["Company Very Short"])
+        .await
+        .unwrap_err();
+
+    assert!(
+        err.to_string().contains("partition column"),
+        "expected a partition column rejection, got: {err}"
+    );
+    assert_eq!(
+        collect_data_files(&table_path)?,
+        before,
+        "a rejected drop must not touch any data file"
+    );
+
+    Ok(())
+}
+
 /// Schema evolution on a column-mapped table is rejected for now (handled in a follow-up).
 #[cfg(feature = "datafusion")]
 #[tokio::test]
@@ -382,18 +480,34 @@ async fn column_mapping_optimize_roundtrip() -> TestResult {
     Ok(())
 }
 
+/// ADD COLUMN only commits metadata: the existing files read back with the new column as null.
+#[cfg(feature = "datafusion")]
 #[tokio::test]
-async fn column_mapping_guardrails_metadata_operations() -> TestResult {
+async fn column_mapping_add_column_roundtrip() -> TestResult {
     let (_temp_dir, table_path, table) = copied_column_mapping_table().await?;
     let before = collect_data_files(&table_path)?;
 
-    let err = table
+    let table = table
         .add_columns()
         .with_fields([StructField::nullable("new_col", DataType::STRING)])
-        .await
-        .expect_err("add column should reject column-mapped tables");
-    assert_unsupported_column_mapping_write(&err, "ADD COLUMN");
+        .await?;
     assert_eq!(before, collect_data_files(&table_path)?);
+
+    let batches = read_all(&table).await?;
+    assert_batches_sorted_eq! {
+        [
+            "+--------------------+------------------------+---------+",
+            "| Company Very Short | Super Name             | new_col |",
+            "+--------------------+------------------------+---------+",
+            "| BME                | Timothy Lamb           |         |",
+            "| BMS                | Anthony Johnson        |         |",
+            "| BMS                | Mr. Daniel Ferguson MD |         |",
+            "| BMS                | Nathan Bennett         |         |",
+            "| BMS                | Stephanie Mcgrath      |         |",
+            "+--------------------+------------------------+---------+",
+        ],
+        &batches
+    };
 
     Ok(())
 }
@@ -501,7 +615,7 @@ async fn column_mapping_enable_on_existing_table_roundtrip(
 }
 
 #[tokio::test]
-async fn column_mapping_create_assigns_metadata_and_rejects_preannotated() -> TestResult {
+async fn column_mapping_create_assigns_metadata() -> TestResult {
     let table = DeltaTable::new_in_memory()
         .create()
         .with_columns(simple_fields())
@@ -545,24 +659,6 @@ async fn column_mapping_create_assigns_metadata_and_rejects_preannotated() -> Te
         ),
         other => panic!("expected a physicalName string, got: {other:?}"),
     }
-
-    let mapped_field = StructField::nullable("id", DataType::INTEGER).with_metadata([
-        (
-            ColumnMetadataKey::ColumnMappingId.as_ref(),
-            MetadataValue::Number(1),
-        ),
-        (
-            ColumnMetadataKey::ColumnMappingPhysicalName.as_ref(),
-            MetadataValue::String("col-id".to_string()),
-        ),
-    ]);
-
-    let err = DeltaTable::new_in_memory()
-        .create()
-        .with_columns([mapped_field])
-        .await
-        .expect_err("create should reject pre-annotated column mapping metadata");
-    assert_unsupported_column_mapping_write(&err, "CREATE TABLE with column mapping metadata");
 
     Ok(())
 }

@@ -6,6 +6,7 @@ mod merge;
 mod query;
 mod reader;
 mod schema;
+mod session;
 mod tracing_otlp;
 mod utils;
 mod writer;
@@ -36,7 +37,6 @@ use deltalake::arrow::array::{
     ArrayRef, BooleanBuilder, LargeStringBuilder, ListBuilder, RecordBatchIterator,
 };
 use deltalake::datafile::properties::{DEFAULT_PARQUET_PROPERTIES, OPTIMIZE_PARQUET_PROPERTIES};
-use deltalake::delta_datafusion::create_session_state_with_spill_config;
 use deltalake::delta_datafusion::expr::fmt_expr_to_sql;
 use deltalake::delta_datafusion::expr::parse_sql_predicate_to_kernel;
 use deltalake::errors::DeltaTableError;
@@ -94,6 +94,7 @@ use crate::merge::PyMergeBuilder;
 use crate::query::PyQueryBuilder;
 use crate::reader::convert_stream_to_reader;
 use crate::schema::{Field, schema_to_pyobject};
+use crate::session::PySessionConfig;
 use crate::utils::rt;
 use crate::writer::to_lazy_table;
 
@@ -784,6 +785,7 @@ impl RawDeltaTable {
         safe_cast = false,
         commit_properties = None,
         post_commithook_properties=None,
+        session_config=None,
     ))]
     #[allow(clippy::too_many_arguments)]
     pub fn update(
@@ -795,10 +797,19 @@ impl RawDeltaTable {
         safe_cast: bool,
         commit_properties: Option<PyCommitProperties>,
         post_commithook_properties: Option<PyPostCommitHookProperties>,
+        session_config: Option<PySessionConfig>,
     ) -> PyResult<String> {
         let (table, metrics) = py.detach(|| {
             let table = self._table.lock().map_err(to_rt_err)?.clone();
             let mut cmd = table.update().with_safe_cast(safe_cast);
+
+            if let Some(session_config) = &session_config {
+                cmd = cmd.with_session_state(
+                    session_config
+                        .delta_session_state()
+                        .map_err(PythonError::from)?,
+                );
+            }
 
             if let Some(writer_props) = writer_properties {
                 cmd = cmd.with_writer_properties(
@@ -835,8 +846,7 @@ impl RawDeltaTable {
         partition_filters = None,
         target_size = None,
         max_concurrent_tasks = None,
-        max_spill_size = None,
-        max_temp_directory_size = None,
+        session_config = None,
         min_commit_interval = None,
         writer_properties=None,
         commit_properties=None,
@@ -850,8 +860,7 @@ impl RawDeltaTable {
         partition_filters: Option<PyFilterConjunction>,
         target_size: Option<u64>,
         max_concurrent_tasks: Option<usize>,
-        max_spill_size: Option<usize>,
-        max_temp_directory_size: Option<u64>,
+        session_config: Option<PySessionConfig>,
         min_commit_interval: Option<u64>,
         writer_properties: Option<PyWriterProperties>,
         commit_properties: Option<PyCommitProperties>,
@@ -869,10 +878,12 @@ impl RawDeltaTable {
                             .unwrap_or(1)
                     }));
 
-            if max_spill_size.is_some() || max_temp_directory_size.is_some() {
-                let session =
-                    create_session_state_with_spill_config(max_spill_size, max_temp_directory_size);
-                cmd = cmd.with_session_state(Arc::new(session));
+            if let Some(session_config) = &session_config {
+                cmd = cmd.with_session_state(
+                    session_config
+                        .delta_session_state()
+                        .map_err(PythonError::from)?,
+                );
             }
 
             if let Some(target_size) = target_size {
@@ -918,8 +929,7 @@ impl RawDeltaTable {
         partition_filters = None,
         target_size = None,
         max_concurrent_tasks = None,
-        max_spill_size = None,
-        max_temp_directory_size = None,
+        session_config = None,
         min_commit_interval = None,
         writer_properties=None,
         commit_properties=None,
@@ -933,8 +943,7 @@ impl RawDeltaTable {
         partition_filters: Option<PyFilterConjunction>,
         target_size: Option<u64>,
         max_concurrent_tasks: Option<usize>,
-        max_spill_size: Option<usize>,
-        max_temp_directory_size: Option<u64>,
+        session_config: Option<PySessionConfig>,
         min_commit_interval: Option<u64>,
         writer_properties: Option<PyWriterProperties>,
         commit_properties: Option<PyCommitProperties>,
@@ -963,10 +972,12 @@ impl RawDeltaTable {
                 cmd = cmd.with_z_order_max_input_bytes_per_bin(limit);
             }
 
-            if max_spill_size.is_some() || max_temp_directory_size.is_some() {
-                let session =
-                    create_session_state_with_spill_config(max_spill_size, max_temp_directory_size);
-                cmd = cmd.with_session_state(Arc::new(session));
+            if let Some(session_config) = &session_config {
+                cmd = cmd.with_session_state(
+                    session_config
+                        .delta_session_state()
+                        .map_err(PythonError::from)?,
+                );
             }
 
             if let Some(target_size) = target_size {
@@ -1068,17 +1079,26 @@ impl RawDeltaTable {
         Ok(())
     }
 
-    #[pyo3(signature = (constraints, commit_properties=None, post_commithook_properties=None))]
+    #[pyo3(signature = (constraints, commit_properties=None, post_commithook_properties=None, session_config=None))]
     pub fn add_constraints(
         &self,
         py: Python,
         constraints: HashMap<String, String>,
         commit_properties: Option<PyCommitProperties>,
         post_commithook_properties: Option<PyPostCommitHookProperties>,
+        session_config: Option<PySessionConfig>,
     ) -> PyResult<()> {
         let table = py.detach(|| {
             let table = self._table.lock().map_err(to_rt_err)?.clone();
             let mut cmd = table.add_constraint();
+
+            if let Some(session_config) = &session_config {
+                cmd = cmd.with_session_state(
+                    session_config
+                        .delta_session_state()
+                        .map_err(PythonError::from)?,
+                );
+            }
 
             cmd = cmd.with_constraints(constraints);
 
@@ -1152,6 +1172,36 @@ impl RawDeltaTable {
         Ok(())
     }
 
+    #[pyo3(signature = (column_names, raise_if_not_exists, commit_properties=None, post_commithook_properties=None))]
+    pub fn drop_columns(
+        &self,
+        py: Python,
+        column_names: Vec<String>,
+        raise_if_not_exists: bool,
+        commit_properties: Option<PyCommitProperties>,
+        post_commithook_properties: Option<PyPostCommitHookProperties>,
+    ) -> PyResult<()> {
+        let table = py.detach(|| {
+            let table = self._table.lock().map_err(to_rt_err)?.clone();
+            let mut cmd = table
+                .drop_columns()
+                .with_columns(column_names)
+                .with_raise_if_not_exists(raise_if_not_exists);
+
+            if let Some(commit_properties) =
+                maybe_create_commit_properties(commit_properties, post_commithook_properties)
+            {
+                cmd = cmd.with_commit_properties(commit_properties);
+            }
+
+            rt().block_on(cmd.into_future())
+                .map_err(PythonError::from)
+                .map_err(PyErr::from)
+        })?;
+        self.set_state(table.state)?;
+        Ok(())
+    }
+
     #[pyo3()]
     pub fn generate(&self, py: Python) -> PyResult<()> {
         py.detach(|| {
@@ -1170,6 +1220,7 @@ impl RawDeltaTable {
         columns = None,
         predicate = None,
         allow_out_of_range = false,
+        session_config = None,
     ))]
     #[allow(clippy::too_many_arguments)]
     pub fn load_cdf(
@@ -1182,9 +1233,15 @@ impl RawDeltaTable {
         columns: Option<Vec<String>>,
         predicate: Option<String>,
         allow_out_of_range: bool,
+        session_config: Option<PySessionConfig>,
     ) -> PyResult<Arro3RecordBatchReader> {
         py.detach(|| {
-            let ctx = SessionContext::new();
+            let ctx = match &session_config {
+                Some(session_config) => session_config
+                    .datafusion_context()
+                    .map_err(PythonError::from)?,
+                None => SessionContext::new(),
+            };
             let table = self._table.lock().map_err(to_rt_err)?.clone();
             let mut cmd = table.scan_cdf();
 
@@ -1239,12 +1296,13 @@ impl RawDeltaTable {
         })
     }
 
-    #[pyo3(signature = (columns=None, predicate=None))]
+    #[pyo3(signature = (columns=None, predicate=None, session_config=None))]
     pub fn scan(
         &self,
         py: Python,
         columns: Option<Vec<String>>,
         predicate: Option<String>,
+        session_config: Option<PySessionConfig>,
     ) -> PyResult<Arro3RecordBatchReader> {
         let snapshot = self.cloned_state()?;
         let log_store = self.log_store()?;
@@ -1252,7 +1310,12 @@ impl RawDeltaTable {
         py.detach(|| {
             // Same session setup as PyQueryBuilder::register: a Delta-tuned context
             // with the table's object store registered so non-local storage works.
-            let ctx = DeltaSessionContext::new().into_inner();
+            let ctx = match &session_config {
+                Some(session_config) => {
+                    session_config.delta_context().map_err(PythonError::from)?
+                }
+                None => DeltaSessionContext::new().into_inner(),
+            };
             ctx.register_object_store(log_store.root_url(), log_store.root_object_store());
 
             let config = DeltaScanConfig::new().with_wrap_partition_values(false);
@@ -1321,8 +1384,7 @@ impl RawDeltaTable {
         merge_schema = false,
         safe_cast = false,
         streamed_exec = false,
-        max_spill_size = None,
-        max_temp_directory_size = None,
+        session_config = None,
         writer_properties = None,
         post_commithook_properties = None,
         commit_properties = None,
@@ -1338,8 +1400,7 @@ impl RawDeltaTable {
         merge_schema: bool,
         safe_cast: bool,
         streamed_exec: bool,
-        max_spill_size: Option<usize>,
-        max_temp_directory_size: Option<u64>,
+        session_config: Option<PySessionConfig>,
         writer_properties: Option<PyWriterProperties>,
         post_commithook_properties: Option<PyPostCommitHookProperties>,
         commit_properties: Option<PyCommitProperties>,
@@ -1356,8 +1417,7 @@ impl RawDeltaTable {
                 merge_schema,
                 safe_cast,
                 streamed_exec,
-                max_spill_size,
-                max_temp_directory_size,
+                session_config,
                 writer_properties,
                 post_commithook_properties,
                 commit_properties,
@@ -1899,7 +1959,7 @@ impl RawDeltaTable {
 
     /// Run the delete command on the delta table: delete records following a predicate and return the delete metrics.
     #[pyo3(signature = (
-        predicate = None, writer_properties=None, commit_properties=None, post_commithook_properties=None
+        predicate = None, writer_properties=None, commit_properties=None, post_commithook_properties=None, session_config=None
     ))]
     pub fn delete(
         &self,
@@ -1908,10 +1968,18 @@ impl RawDeltaTable {
         writer_properties: Option<PyWriterProperties>,
         commit_properties: Option<PyCommitProperties>,
         post_commithook_properties: Option<PyPostCommitHookProperties>,
+        session_config: Option<PySessionConfig>,
     ) -> PyResult<String> {
         let (table, metrics) = py.detach(|| {
             let table = self._table.lock().map_err(to_rt_err)?.clone();
             let mut cmd = table.delete();
+            if let Some(session_config) = &session_config {
+                cmd = cmd.with_session_state(
+                    session_config
+                        .delta_session_state()
+                        .map_err(PythonError::from)?,
+                );
+            }
             if let Some(predicate) = predicate {
                 cmd = cmd.with_predicate(predicate);
             }
@@ -2129,7 +2197,8 @@ impl RawDeltaTable {
         format_options=None,
         writer_properties=None,
         commit_properties=None,
-        post_commithook_properties=None
+        post_commithook_properties=None,
+        session_config=None
     ))]
     fn write(
         &self,
@@ -2148,6 +2217,7 @@ impl RawDeltaTable {
         writer_properties: Option<PyWriterProperties>,
         commit_properties: Option<PyCommitProperties>,
         post_commithook_properties: Option<PyPostCommitHookProperties>,
+        session_config: Option<PySessionConfig>,
     ) -> PyResult<()> {
         let table = py.detach(|| {
             let save_mode = mode.parse().map_err(PythonError::from)?;
@@ -2172,6 +2242,14 @@ impl RawDeltaTable {
                 .map_err(PythonError::from)?;
 
             builder = builder.with_input_plan(plan);
+
+            if let Some(session_config) = &session_config {
+                builder = builder.with_session_state(
+                    session_config
+                        .delta_session_state()
+                        .map_err(PythonError::from)?,
+                );
+            }
 
             if let Some(schema_mode) = schema_mode {
                 builder = builder.with_schema_mode(schema_mode.parse().map_err(PythonError::from)?);
@@ -3088,6 +3166,7 @@ impl<'a, 'py> FromPyObject<'a, 'py> for PyCommitProperties {
     writer_properties=None,
     commit_properties=None,
     post_commithook_properties=None,
+    session_config=None,
 ))]
 fn write_to_deltalake(
     py: Python,
@@ -3107,6 +3186,7 @@ fn write_to_deltalake(
     writer_properties: Option<PyWriterProperties>,
     commit_properties: Option<PyCommitProperties>,
     post_commithook_properties: Option<PyPostCommitHookProperties>,
+    session_config: Option<PySessionConfig>,
 ) -> PyResult<()> {
     let raw_table: DeltaResult<RawDeltaTable> = py.detach(|| {
         let options = storage_options.clone().unwrap_or_default();
@@ -3142,6 +3222,7 @@ fn write_to_deltalake(
         writer_properties,
         commit_properties,
         post_commithook_properties,
+        session_config,
     )
 }
 
