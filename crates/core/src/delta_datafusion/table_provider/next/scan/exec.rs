@@ -19,8 +19,10 @@ use datafusion::common::tree_node::TreeNodeRecursion;
 use datafusion::common::{
     ColumnStatistics, HashMap, exec_err, internal_datafusion_err, internal_err, plan_err,
 };
+use datafusion::datasource::physical_plan::ParquetSource;
 use datafusion::execution::{RecordBatchStream, SendableRecordBatchStream, TaskContext};
 use datafusion::physical_expr::expressions::Column;
+use datafusion::physical_expr::projection::ProjectionExprs;
 use datafusion::physical_expr::utils::collect_columns;
 use datafusion::physical_expr::{Distribution, EquivalenceProperties, PhysicalSortExpr};
 use datafusion::physical_plan::execution_plan::{CardinalityEffect, PlanProperties};
@@ -230,11 +232,54 @@ impl DeltaScanExec {
             return plan_err!("DV child schema differs from the planned schema");
         }
 
-        fn collect_sources(plan: &Arc<dyn ExecutionPlan>, sources: &mut HashSet<usize>) {
+        // Rules may rebuild the ParquetSource, for example to attach reader hints. The rebuilt
+        // source must keep the planned reader factory, which serves the Parquet metadata that
+        // was checked against each deletion vector. It must also keep the planned projection,
+        // which computes the file ID and physical row position that deletion masks are looked
+        // up by, and the planned predicate, so it can't drop rows the plan didn't expect.
+        struct PlannedSource {
+            source: usize,
+            projection: Option<ProjectionExprs>,
+            filter: Option<Arc<dyn PhysicalExpr>>,
+        }
+
+        fn reader_factory(config: &FileScanConfig) -> Option<usize> {
+            let source = config.file_source.downcast_ref::<ParquetSource>()?;
+            let factory = source.parquet_file_reader_factory()?;
+            Some(Arc::as_ptr(factory) as *const () as usize)
+        }
+
+        fn source_ptr(config: &FileScanConfig) -> usize {
+            Arc::as_ptr(&config.file_source) as *const () as usize
+        }
+
+        fn same_filter(
+            left: Option<&Arc<dyn PhysicalExpr>>,
+            right: Option<&Arc<dyn PhysicalExpr>>,
+        ) -> bool {
+            match (left, right) {
+                (None, None) => true,
+                (Some(left), Some(right)) => Arc::ptr_eq(left, right) || left == right,
+                _ => false,
+            }
+        }
+
+        fn collect_sources(
+            plan: &Arc<dyn ExecutionPlan>,
+            sources: &mut HashMap<usize, PlannedSource>,
+        ) {
             if let Some(exec) = plan.downcast_ref::<DataSourceExec>()
                 && let Some(config) = exec.data_source().downcast_ref::<FileScanConfig>()
+                && let Some(factory) = reader_factory(config)
             {
-                sources.insert(Arc::as_ptr(&config.file_source) as *const () as usize);
+                sources.insert(
+                    factory,
+                    PlannedSource {
+                        source: source_ptr(config),
+                        projection: config.file_source.projection().cloned(),
+                        filter: config.file_source.filter(),
+                    },
+                );
             }
             for child in plan.children() {
                 collect_sources(child, sources);
@@ -251,28 +296,26 @@ impl DeltaScanExec {
             }
         }
 
+        struct ChildCheck<'a> {
+            expected: &'a super::PhysicalFileIdentityMap,
+            sources: &'a HashMap<usize, PlannedSource>,
+            retains_row_index: bool,
+        }
+
         fn visit(
             plan: &Arc<dyn ExecutionPlan>,
-            expected: &super::PhysicalFileIdentityMap,
-            sources: &HashSet<usize>,
-            file_filter_id: Option<u64>,
+            cx: &ChildCheck<'_>,
             observed: &mut HashSet<String>,
         ) -> Result<()> {
             if let Some(fetch) = plan.fetch() {
                 return plan_err!("DV child has fetch limit {fetch}");
             }
             if let Some(coalesce) = plan.downcast_ref::<CoalescePartitionsExec>() {
-                return visit(
-                    coalesce.input(),
-                    expected,
-                    sources,
-                    file_filter_id,
-                    observed,
-                );
+                return visit(coalesce.input(), cx, observed);
             }
             if let Some(union) = plan.downcast_ref::<UnionExec>() {
                 for input in union.inputs() {
-                    visit(input, expected, sources, file_filter_id, observed)?;
+                    visit(input, cx, observed)?;
                 }
                 return Ok(());
             }
@@ -282,8 +325,24 @@ impl DeltaScanExec {
             let Some(config) = source_exec.data_source().downcast_ref::<FileScanConfig>() else {
                 return plan_err!("DV child must use FileScanConfig");
             };
-            if !sources.contains(&(Arc::as_ptr(&config.file_source) as *const () as usize)) {
-                return plan_err!("DV child changed Parquet source");
+            let Some(planned) = reader_factory(config).and_then(|factory| cx.sources.get(&factory))
+            else {
+                return plan_err!("DV child changed Parquet reader factory");
+            };
+            if config.file_source.projection() != planned.projection.as_ref() {
+                return plan_err!("DV child changed the planned Parquet projection");
+            }
+            if !same_filter(
+                config.file_source.filter().as_ref(),
+                planned.filter.as_ref(),
+            ) {
+                return plan_err!("DV child changed the planned Parquet predicate");
+            }
+            // Retained ordinals are assigned in arrival order within a file. A rebuilt source can
+            // reorder row groups (sort pushdown), and DataFusion doesn't expose that, so these
+            // scans keep the planned source.
+            if cx.retains_row_index && source_ptr(config) != planned.source {
+                return plan_err!("DV child changed Parquet source while retaining row ordinals");
             }
             if !matches!(
                 config.output_partitioning,
@@ -292,16 +351,6 @@ impl DeltaScanExec {
             ) {
                 return plan_err!("DV child has invalid file group partitioning");
             }
-            // The only allowed filter is the file filter of the runtime file pruner. It skips
-            // whole files, so the rows of a kept file stay aligned with its deletion vector.
-            if let Some(filter) = config.file_source.filter()
-                && (file_filter_id.is_none() || filter.expression_id() != file_filter_id)
-            {
-                return plan_err!(
-                    "DeltaScanExec rejects file source filters during sequential deletion vector scans"
-                );
-            }
-
             for group in &config.file_groups {
                 for file in group.iter() {
                     let Some(file_id) = file.partition_values.first().and_then(scalar_file_id)
@@ -311,7 +360,7 @@ impl DeltaScanExec {
                     if file.range.is_some() {
                         return plan_err!("DV child file '{file_id}' uses a byte range");
                     }
-                    let Some(expected_file) = expected.get(file_id) else {
+                    let Some(expected_file) = cx.expected.get(file_id) else {
                         return plan_err!("DV child has unknown file ID '{file_id}'");
                     };
                     if expected_file.object_store_url != config.object_store_url
@@ -332,14 +381,15 @@ impl DeltaScanExec {
         let expected = self.dv_state.physical_file_identities().ok_or_else(|| {
             internal_datafusion_err!("DV child validation requires physical state")
         })?;
-        let file_filter_id = self
-            .file_pruner
-            .as_ref()
-            .and_then(|pruner| pruner.predicate().expression_id());
-        let mut observed = HashSet::new();
-        let mut sources = HashSet::new();
+        let mut sources = HashMap::new();
         collect_sources(&self.input, &mut sources);
-        visit(input, expected, &sources, file_filter_id, &mut observed)?;
+        let cx = ChildCheck {
+            expected,
+            sources: &sources,
+            retains_row_index: self.scan_plan.contract.retained_row_index_field().is_some(),
+        };
+        let mut observed = HashSet::new();
+        visit(input, &cx, &mut observed)?;
         if observed.len() != expected.len() {
             return plan_err!("DV child omits selected files");
         }
@@ -638,7 +688,11 @@ impl ExecutionPlan for DeltaScanExec {
         parent_filters: Vec<Arc<dyn PhysicalExpr>>,
         _config: &ConfigOptions,
     ) -> Result<FilterDescription> {
-        if self.has_deletion_vectors() {
+        // Parent filters would drop rows inside the Parquet reader too: before deletion vectors
+        // are applied, and before retained ordinals are assigned.
+        if self.has_deletion_vectors()
+            || self.scan_plan.contract.retained_row_index_field().is_some()
+        {
             return Ok(FilterDescription::all_unsupported(
                 &parent_filters,
                 &self.children(),
@@ -1117,7 +1171,10 @@ mod tests {
     use datafusion::{
         catalog::MemTable,
         common::{ToDFSchema, stats::Precision},
-        datasource::{TableProvider, physical_plan::ParquetSource},
+        datasource::{
+            TableProvider,
+            physical_plan::{ParquetSource, parquet::CachedParquetFileReaderFactory},
+        },
         logical_expr::Operator,
         physical_expr::expressions::{
             BinaryExpr, Column, DynamicFilterPhysicalExpr, lit as physical_lit,
@@ -1278,6 +1335,44 @@ mod tests {
         assert!(data[0].schema().column_with_name("id").is_some());
         assert!(data[0].schema().column_with_name("file_id").is_none());
 
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_gather_filters_for_pushdown_keeps_filters_above_retained_ordinals() -> TestResult
+    {
+        // Parent filters, such as a join's dynamic filter, would drop rows in the Parquet reader
+        // before ordinals are assigned. The simple table has no deletion vectors.
+        let table = TestTables::Simple.table_builder()?.load().await?;
+        let session = Arc::new(create_session().into_inner());
+        for retain in [false, true] {
+            let provider = table.table_provider();
+            let provider = if retain {
+                provider.with_row_index_column("row_ordinal").await?
+            } else {
+                provider.await?
+            };
+            let scan = provider.scan(&session.state(), None, &[], None).await?;
+            let exec = scan
+                .downcast_ref::<DeltaScanExec>()
+                .expect("planner must return DeltaScanExec");
+            assert!(!exec.has_deletion_vectors());
+            let filter = session.state().create_physical_expr(
+                col("id").gt_eq(lit(3i64)),
+                &exec.schema().clone().to_dfschema()?,
+            )?;
+            let description = exec.gather_filters_for_pushdown(
+                FilterPushdownPhase::Post,
+                vec![filter],
+                session.state().config().options(),
+            )?;
+            let pushed = &description.parent_filters()[0][0].discriminant;
+            assert_eq!(
+                matches!(pushed, PushedDown::Yes),
+                !retain,
+                "retain ordinals={retain}"
+            );
+        }
         Ok(())
     }
 
@@ -2044,15 +2139,29 @@ mod tests {
             .file_source
             .downcast_ref::<ParquetSource>()
             .expect("FileScanConfig must hold ParquetSource");
+        let store = session
+            .runtime_env()
+            .object_store(&config.object_store_url)?;
+        let other_factory = Arc::new(CachedParquetFileReaderFactory::new(
+            store,
+            session
+                .runtime_env()
+                .cache_manager
+                .get_file_metadata_cache(),
+        ));
         let rebound_config = FileScanConfigBuilder::from(config.clone())
-            .with_source(Arc::new(parquet_source.clone()))
+            .with_source(Arc::new(
+                parquet_source
+                    .clone()
+                    .with_parquet_file_reader_factory(other_factory),
+            ))
             .build();
         let rebound: Arc<dyn ExecutionPlan> = DataSourceExec::from_data_source(rebound_config);
         assert!(
             Arc::new(exec.clone())
                 .with_new_children(vec![rebound])
                 .is_err(),
-            "legacy child replacement must retain the planned Parquet reader"
+            "DV child replacement must keep the planned Parquet reader factory"
         );
         let mut changed_groups = config.file_groups.clone();
         changed_groups[0][0].object_meta.size += 1;
@@ -2082,6 +2191,196 @@ mod tests {
             filtered_result.is_err()
         );
 
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_dv_scan_accepts_rebuilt_parquet_source() -> TestResult {
+        let table = open_fs_path(DV_TABLE_PATH);
+        let provider = table.table_provider().await?;
+        let session = Arc::new(create_session().into_inner());
+        let scan = provider.scan(&session.state(), None, &[], None).await?;
+        let exec = scan
+            .downcast_ref::<DeltaScanExec>()
+            .expect("planner must return DeltaScanExec");
+        let config = exec
+            .input
+            .downcast_ref::<DataSourceExec>()
+            .and_then(|source| source.data_source().downcast_ref::<FileScanConfig>())
+            .expect("fixture must produce one parquet DataSourceExec");
+        let parquet_source = config
+            .file_source
+            .downcast_ref::<ParquetSource>()
+            .expect("FileScanConfig must hold ParquetSource");
+
+        // Same files and schema, new ParquetSource, as an optimizer rule that only tunes the
+        // reader would produce.
+        let rebuilt_config = FileScanConfigBuilder::from(config.clone())
+            .with_source(Arc::new(
+                parquet_source.clone().with_metadata_size_hint(64 * 1024),
+            ))
+            .build();
+        let rebuilt: Arc<dyn ExecutionPlan> = DataSourceExec::from_data_source(rebuilt_config);
+        let replaced = Arc::new(exec.clone()).replace_children(
+            vec![rebuilt],
+            ReplaceChildrenOptions::new(ChildrenPropertiesMode::Recompute),
+        )?;
+
+        let expected = collect(scan, session.task_ctx()).await?;
+        let actual = collect(replaced, session.task_ctx()).await?;
+        assert_eq!(
+            arrow::util::pretty::pretty_format_batches(&actual)?.to_string(),
+            arrow::util::pretty::pretty_format_batches(&expected)?.to_string(),
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_dv_scan_rejects_rewritten_physical_positions() -> TestResult {
+        use datafusion::physical_expr::expressions::TryCastExpr;
+        use datafusion::physical_expr::projection::{ProjectionExpr, ProjectionExprs};
+
+        let table = open_fs_path(DV_TABLE_PATH);
+        let provider = table.table_provider().await?;
+        let session = Arc::new(create_session().into_inner());
+        let scan = provider.scan(&session.state(), None, &[], None).await?;
+        let exec = scan
+            .downcast_ref::<DeltaScanExec>()
+            .expect("planner must return DeltaScanExec");
+        let source_exec = exec
+            .input
+            .downcast_ref::<DataSourceExec>()
+            .expect("fixture must produce one DataSourceExec");
+        let config = source_exec
+            .data_source()
+            .downcast_ref::<FileScanConfig>()
+            .expect("DataSourceExec must hold a parquet FileScanConfig");
+
+        // Same reader factory, files and output schema, but every row reports position 0.
+        let schema = source_exec.schema();
+        let projection =
+            ProjectionExprs::new(schema.fields().iter().enumerate().map(|(index, field)| {
+                let expr: Arc<dyn PhysicalExpr> =
+                    if field.name() == super::super::PHYSICAL_POSITION_COLUMN {
+                        Arc::new(TryCastExpr::new_with_target_field(
+                            physical_lit(0i64),
+                            Arc::clone(field),
+                        ))
+                    } else {
+                        Arc::new(Column::new(field.name(), index))
+                    };
+                ProjectionExpr::new(expr, field.name().to_string())
+            }));
+        let zeroed_source = config
+            .file_source
+            .try_pushdown_projection(&projection)?
+            .expect("ParquetSource must accept the projection");
+        let zeroed: Arc<dyn ExecutionPlan> = DataSourceExec::from_data_source(
+            FileScanConfigBuilder::from(config.clone())
+                .with_source(zeroed_source)
+                .build(),
+        );
+        assert_eq!(zeroed.schema(), schema);
+
+        let result = Arc::new(exec.clone()).replace_children(
+            vec![zeroed],
+            ReplaceChildrenOptions::new(ChildrenPropertiesMode::Recompute),
+        );
+        let Err(err) = result else {
+            panic!("DV child must keep the planned physical position expression");
+        };
+        assert!(
+            err.to_string().contains("planned Parquet projection"),
+            "{err}"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_dv_scan_rejects_reordered_row_groups_with_row_ordinals() -> TestResult {
+        use arrow::compute::SortOptions;
+        use datafusion::common::tree_node::{Transformed, TreeNode};
+        use datafusion::physical_expr::PhysicalSortExpr;
+        use datafusion::physical_plan::SortOrderPushdownResult;
+
+        // Sort pushdown for `id DESC` reverses the row groups of each file.
+        fn reorder(input: &Arc<dyn ExecutionPlan>) -> Result<Arc<dyn ExecutionPlan>> {
+            Ok(Arc::clone(input)
+                .transform_down(|plan| {
+                    let Some(source_exec) = plan.downcast_ref::<DataSourceExec>() else {
+                        return Ok(Transformed::no(plan));
+                    };
+                    let config = source_exec
+                        .data_source()
+                        .downcast_ref::<FileScanConfig>()
+                        .expect("DataSourceExec must hold a parquet FileScanConfig");
+                    let order = [PhysicalSortExpr::new(
+                        Arc::new(Column::new_with_schema("id", &source_exec.schema())?),
+                        SortOptions {
+                            descending: true,
+                            nulls_first: true,
+                        },
+                    )];
+                    let SortOrderPushdownResult::Inexact { inner } =
+                        config.file_source.try_pushdown_sort(
+                            &order,
+                            source_exec.properties().equivalence_properties(),
+                        )?
+                    else {
+                        return internal_err!("ParquetSource must accept an inexact sort on id");
+                    };
+                    let config = FileScanConfigBuilder::from(config.clone())
+                        .with_source(inner)
+                        .build();
+                    Ok(Transformed::yes(
+                        DataSourceExec::from_data_source(config) as Arc<dyn ExecutionPlan>
+                    ))
+                })?
+                .data)
+        }
+
+        let fixture = physical_dv_fixture()?;
+        let table =
+            crate::open_table(url::Url::from_directory_path(fixture.path()).unwrap()).await?;
+        let session = Arc::new(create_session().into_inner());
+
+        // part-0 has row groups [0, 1, 2] and [3, 4, 5] with 0, 2 and 4 deleted. Reversed, its
+        // live rows arrive as 3, 5, 1, so ordinals assigned in arrival order would be wrong.
+        let provider = table
+            .table_provider()
+            .with_row_index_column("row_ordinal")
+            .await?;
+        let scan = provider.scan(&session.state(), None, &[], None).await?;
+        let exec = scan
+            .downcast_ref::<DeltaScanExec>()
+            .expect("planner must return DeltaScanExec");
+        let result = Arc::new(exec.clone()).replace_children(
+            vec![reorder(&exec.input)?],
+            ReplaceChildrenOptions::new(ChildrenPropertiesMode::Recompute),
+        );
+        let Err(err) = result else {
+            panic!("DV child must not reorder rows when row ordinals are retained");
+        };
+        assert!(err.to_string().contains("retaining row ordinals"), "{err}");
+
+        // Without ordinals, deletion still follows physical positions, so the order is harmless.
+        let provider = table.table_provider().await?;
+        let scan = provider.scan(&session.state(), None, &[], None).await?;
+        let exec = scan
+            .downcast_ref::<DeltaScanExec>()
+            .expect("planner must return DeltaScanExec");
+        let reordered = Arc::new(exec.clone()).replace_children(
+            vec![reorder(&exec.input)?],
+            ReplaceChildrenOptions::new(ChildrenPropertiesMode::Recompute),
+        )?;
+        let batches = collect(reordered, session.task_ctx()).await?;
+        assert_batches_sorted_eq!(
+            [
+                "+----+", "| id |", "+----+", "| 1  |", "| 3  |", "| 5  |", "| 6  |", "| 7  |",
+                "+----+"
+            ],
+            &batches
+        );
         Ok(())
     }
 
@@ -2251,6 +2550,12 @@ mod tests {
     const DV_TABLE_PATH: &str = "../test/tests/data/deletion_vectors";
 
     fn physical_dv_fixture() -> TestResult<tempfile::TempDir> {
+        physical_dv_fixture_with_stats(false)
+    }
+
+    /// With `min_max`, file stats include `id` bounds, so data skipping can drop part-0 (the
+    /// only file with a deletion vector) and leave a scan of files without one.
+    fn physical_dv_fixture_with_stats(min_max: bool) -> TestResult<tempfile::TempDir> {
         use delta_kernel::actions::deletion_vector_writer::{
             KernelDeletionVector, StreamingDeletionVectorWriter,
         };
@@ -2279,7 +2584,17 @@ mod tests {
                 "size": std::fs::metadata(dir.path().join(&path))?.len(),
                 "modificationTime": 0,
                 "dataChange": true,
-                "stats": json!({"numRecords": ids.len()}).to_string(),
+                "stats": if min_max {
+                    json!({
+                        "numRecords": ids.len(),
+                        "minValues": {"id": ids.first()},
+                        "maxValues": {"id": ids.last()},
+                        "nullCount": {"id": 0},
+                    })
+                } else {
+                    json!({"numRecords": ids.len()})
+                }
+                .to_string(),
             });
             if file_index == 0 {
                 let dv_path = dir.path().join("dv-0.bin");
@@ -2692,6 +3007,307 @@ mod tests {
                 &batches
             );
         }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_dv_scan_with_pushdown_matches_rows_by_physical_position() -> TestResult {
+        // Returns (has predicate, row-level pushdown) of the Parquet source reading part-0.
+        fn dv_file_source(plan: &Arc<dyn ExecutionPlan>) -> Option<(bool, bool)> {
+            if let Some(config) = plan
+                .downcast_ref::<DataSourceExec>()
+                .and_then(|exec| exec.data_source().downcast_ref::<FileScanConfig>())
+                && config
+                    .file_groups
+                    .iter()
+                    .flat_map(|group| group.iter())
+                    .any(|file| {
+                        file.object_meta
+                            .location
+                            .as_ref()
+                            .ends_with("part-0.parquet")
+                    })
+            {
+                let source = config.file_source.downcast_ref::<ParquetSource>()?;
+                return Some((
+                    config.file_source.filter().is_some(),
+                    source.table_parquet_options().global.pushdown_filters,
+                ));
+            }
+            plan.children().into_iter().find_map(dv_file_source)
+        }
+
+        // part-0.parquet holds ids 0..=5 in two row groups ([0,1,2], [3,4,5]); its DV deletes
+        // positions 0, 2 and 4. part-1.parquet holds ids 6 and 7 with no DV. Filters that skip
+        // row groups or rows must still drop exactly the deleted positions.
+        let fixture = physical_dv_fixture()?;
+        let cases: [(&str, &[i64]); 4] = [
+            ("id >= 3", &[3, 5, 6, 7]),
+            ("id = 4", &[]),
+            ("id IN (2, 3)", &[3]),
+            ("id < 6", &[1, 3, 5]),
+        ];
+        for pushdown in [true, false] {
+            for target_partitions in [1, 2] {
+                let mut config = SessionConfig::new()
+                    .with_target_partitions(target_partitions)
+                    .with_batch_size(2);
+                config.options_mut().execution.parquet.pushdown_filters = pushdown;
+                config.options_mut().execution.parquet.enable_page_index = pushdown;
+                let session = datafusion::prelude::SessionContext::new_with_config(config);
+                let table =
+                    crate::open_table(url::Url::from_directory_path(fixture.path()).unwrap())
+                        .await?;
+                let provider = table
+                    .table_provider()
+                    .with_session(Arc::new(session.state()))
+                    .await?;
+                session.register_table("t", provider)?;
+                for (filter, expected) in cases {
+                    let df = session
+                        .sql(&format!("select id from t where {filter} order by id"))
+                        .await?;
+                    let plan = df.create_physical_plan().await?;
+                    assert_eq!(
+                        dv_file_source(&plan),
+                        Some((pushdown, pushdown)),
+                        "filter `{filter}` must reach the Parquet source of the DV file only with pushdown"
+                    );
+                    let batches = collect(plan, session.task_ctx()).await?;
+                    let ids: Vec<i64> = batches
+                        .iter()
+                        .flat_map(|batch| {
+                            batch
+                                .column(0)
+                                .as_primitive::<arrow::datatypes::Int64Type>()
+                                .values()
+                                .to_vec()
+                        })
+                        .collect();
+                    assert_eq!(
+                        ids, expected,
+                        "filter `{filter}`, pushdown={pushdown}, target_partitions={target_partitions}"
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn dv_session(pushdown: bool) -> datafusion::prelude::SessionContext {
+        let mut config = SessionConfig::new().with_batch_size(2);
+        config.options_mut().execution.parquet.pushdown_filters = pushdown;
+        config.options_mut().execution.parquet.enable_page_index = pushdown;
+        datafusion::prelude::SessionContext::new_with_config(config)
+    }
+
+    fn find_delta_scan(plan: &Arc<dyn ExecutionPlan>) -> Option<&DeltaScanExec> {
+        plan.downcast_ref::<DeltaScanExec>()
+            .or_else(|| plan.children().into_iter().find_map(find_delta_scan))
+    }
+
+    fn parquet_predicates(plan: &Arc<dyn ExecutionPlan>) -> Vec<String> {
+        let mut predicates: Vec<String> = plan
+            .children()
+            .into_iter()
+            .flat_map(parquet_predicates)
+            .collect();
+        if let Some(config) = plan
+            .downcast_ref::<DataSourceExec>()
+            .and_then(|exec| exec.data_source().downcast_ref::<FileScanConfig>())
+            && let Some(filter) = config.file_source.filter()
+        {
+            predicates.push(filter.to_string());
+        }
+        predicates
+    }
+
+    #[tokio::test]
+    async fn test_dv_scan_pushes_only_predicates_that_cannot_fail() -> TestResult {
+        // part-0 holds ids 0..=5 with 0, 2 and 4 deleted; part-1 holds 6 and 7. `10 % id` fails
+        // on the deleted id 0, so it must not run before the deletion vector is applied.
+        let fixture = physical_dv_fixture()?;
+        let cases: [(&str, &[i64], bool); 3] = [
+            ("10 % id = 0", &[1, 5], false),
+            ("id >= 3 AND 10 % id = 0", &[5], true),
+            ("id >= 3", &[3, 5, 6, 7], true),
+        ];
+        for pushdown in [true, false] {
+            let session = dv_session(pushdown);
+            let table =
+                crate::open_table(url::Url::from_directory_path(fixture.path()).unwrap()).await?;
+            let provider = table
+                .table_provider()
+                .with_session(Arc::new(session.state()))
+                .await?;
+            session.register_table("t", provider)?;
+            for (filter, expected, pushed) in cases {
+                let plan = session
+                    .sql(&format!("select id from t where {filter} order by id"))
+                    .await?
+                    .create_physical_plan()
+                    .await?;
+                let predicates = parquet_predicates(&plan);
+                assert!(
+                    predicates.iter().all(|predicate| !predicate.contains('%')),
+                    "`{filter}` pushed a predicate that can fail: {predicates:?}"
+                );
+                assert_eq!(!predicates.is_empty(), pushed && pushdown, "`{filter}`");
+                let batches = collect(plan, session.task_ctx()).await?;
+                let ids: Vec<i64> = batches
+                    .iter()
+                    .flat_map(|batch| {
+                        batch
+                            .column(0)
+                            .as_primitive::<arrow::datatypes::Int64Type>()
+                            .values()
+                            .to_vec()
+                    })
+                    .collect();
+                assert_eq!(ids, expected, "`{filter}`, pushdown={pushdown}");
+            }
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_dv_scan_with_row_ordinals_keeps_filters_above_the_scan() -> TestResult {
+        // Ordinals count the live rows of a file in arrival order, so rows a pushed filter drops
+        // would renumber them: 3 and 5 must stay 2 and 3.
+        let fixture = physical_dv_fixture()?;
+        let session = dv_session(true);
+        let table =
+            crate::open_table(url::Url::from_directory_path(fixture.path()).unwrap()).await?;
+        let provider = table
+            .table_provider()
+            .with_session(Arc::new(session.state()))
+            .with_row_index_column("row_ordinal")
+            .await?;
+        session.register_table("t", provider)?;
+        let plan = session
+            .sql("select id, row_ordinal from t where id >= 3")
+            .await?
+            .create_physical_plan()
+            .await?;
+        assert_eq!(parquet_predicates(&plan), Vec::<String>::new());
+        let batches = collect(plan, session.task_ctx()).await?;
+        assert_batches_sorted_eq!(
+            [
+                "+----+-------------+",
+                "| id | row_ordinal |",
+                "+----+-------------+",
+                "| 3  | 2           |",
+                "| 5  | 3           |",
+                "| 6  | 1           |",
+                "| 7  | 2           |",
+                "+----+-------------+",
+            ],
+            &batches
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_scan_with_row_ordinals_keeps_filters_above_files_without_dvs() -> TestResult {
+        // `id >= 7` skips part-0, the only file with a deletion vector, so the scan reads part-1
+        // (ids 6 and 7) alone. 7 is still the second row of its file.
+        let fixture = physical_dv_fixture_with_stats(true)?;
+        for pushdown in [true, false] {
+            let session = dv_session(pushdown);
+            let table =
+                crate::open_table(url::Url::from_directory_path(fixture.path()).unwrap()).await?;
+            let provider = table
+                .table_provider()
+                .with_session(Arc::new(session.state()))
+                .with_row_index_column("row_ordinal")
+                .await?;
+            session.register_table("t", provider)?;
+            let plan = session
+                .sql("select id, row_ordinal from t where id >= 7")
+                .await?
+                .create_physical_plan()
+                .await?;
+            let exec = find_delta_scan(&plan).expect("plan must contain DeltaScanExec");
+            assert!(!exec.has_deletion_vectors(), "part-0 must be skipped");
+            assert_eq!(parquet_predicates(&plan), Vec::<String>::new());
+            let batches = collect(plan, session.task_ctx()).await?;
+            assert_batches_sorted_eq!(
+                [
+                    "+----+-------------+",
+                    "| id | row_ordinal |",
+                    "+----+-------------+",
+                    "| 7  | 2           |",
+                    "+----+-------------+",
+                ],
+                &batches
+            );
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_dv_scan_child_must_keep_the_planned_predicate() -> TestResult {
+        use datafusion::common::tree_node::{Transformed, TreeNode};
+
+        // Rebuilds every Parquet source under the scan with `change`.
+        fn rebuild(
+            input: &Arc<dyn ExecutionPlan>,
+            change: &dyn Fn(ParquetSource) -> ParquetSource,
+        ) -> Result<Arc<dyn ExecutionPlan>> {
+            Ok(Arc::clone(input)
+                .transform_down(|plan| {
+                    let Some(config) = plan
+                        .downcast_ref::<DataSourceExec>()
+                        .and_then(|exec| exec.data_source().downcast_ref::<FileScanConfig>())
+                    else {
+                        return Ok(Transformed::no(plan));
+                    };
+                    let source = config
+                        .file_source
+                        .downcast_ref::<ParquetSource>()
+                        .expect("FileScanConfig must hold ParquetSource")
+                        .clone();
+                    let config = FileScanConfigBuilder::from(config.clone())
+                        .with_source(Arc::new(change(source)))
+                        .build();
+                    Ok(Transformed::yes(
+                        DataSourceExec::from_data_source(config) as Arc<dyn ExecutionPlan>
+                    ))
+                })?
+                .data)
+        }
+
+        let fixture = physical_dv_fixture()?;
+        let session = dv_session(true);
+        let table =
+            crate::open_table(url::Url::from_directory_path(fixture.path()).unwrap()).await?;
+        let provider = table
+            .table_provider()
+            .with_session(Arc::new(session.state()))
+            .await?;
+        session.register_table("t", provider)?;
+        let plan = session
+            .sql("select id from t where id >= 3")
+            .await?
+            .create_physical_plan()
+            .await?;
+        let exec = find_delta_scan(&plan).expect("plan must contain DeltaScanExec");
+        assert!(!parquet_predicates(&exec.input).is_empty());
+
+        let replace = |change: &dyn Fn(ParquetSource) -> ParquetSource| {
+            Arc::new(exec.clone()).replace_children(
+                vec![rebuild(&exec.input, change)?],
+                ReplaceChildrenOptions::new(ChildrenPropertiesMode::Recompute),
+            )
+        };
+        assert!(replace(&|source| source.with_metadata_size_hint(64 * 1024)).is_ok());
+        let Err(err) = replace(&|source| source.with_predicate(physical_lit(false))) else {
+            panic!("DV child must keep the planned predicate");
+        };
+        assert!(
+            err.to_string().contains("planned Parquet predicate"),
+            "{err}"
+        );
         Ok(())
     }
 
