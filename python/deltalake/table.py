@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import math
 import warnings
 from collections.abc import Iterable, Iterator, Mapping
 from dataclasses import dataclass
@@ -155,8 +156,12 @@ def _sql_literal(value: Any) -> str:
         return "NULL"
     if isinstance(value, bool):
         return "TRUE" if value else "FALSE"
+    if isinstance(value, float) and not math.isfinite(value):
+        return f"'{value}'"
     if isinstance(value, (int, float)):
         return str(value)
+    if isinstance(value, bytes):
+        return f"X'{value.hex()}'"
     escaped = encode_partition_value(value).replace("'", "''")
     return f"'{escaped}'"
 
