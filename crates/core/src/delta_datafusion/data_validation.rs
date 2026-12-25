@@ -55,6 +55,7 @@ use crate::delta_datafusion::expr::{
     parse_generated_column_expression, parse_predicate_expression,
 };
 use crate::delta_datafusion::table_provider::simplify_expr;
+use crate::delta_datafusion::utils::coerce_predicate_literals;
 use crate::table::config::TablePropertiesExt as _;
 use crate::table::{Constraint, GeneratedColumn};
 use crate::{DeltaTableError, StructTypeExt as _};
@@ -559,14 +560,19 @@ pub(crate) fn constraints_to_exprs<'a>(
     df_schema: &DFSchema,
     constraints: impl IntoIterator<Item = &'a Constraint>,
 ) -> Result<Vec<ValidationCheck>> {
-    Ok(constraints
+    constraints
         .into_iter()
         .map(|constraint| {
-            parse_predicate_expression(df_schema, &constraint.expr, session).map(|expr| {
-                ValidationCheck::new(expr, format!("check constraint `{}`", constraint.name))
-            })
+            // Compare lossy literals the way deletes and updates do, e.g. a FLOAT column with
+            // an integer in DOUBLE, while the stored SQL stays as the user wrote it.
+            let expr = parse_predicate_expression(df_schema, &constraint.expr, session)?;
+            let expr = coerce_predicate_literals(expr, df_schema)?;
+            Ok(ValidationCheck::new(
+                expr,
+                format!("check constraint `{}`", constraint.name),
+            ))
         })
-        .try_collect()?)
+        .collect()
 }
 
 pub(crate) fn generated_columns_to_exprs<'a>(
