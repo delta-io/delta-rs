@@ -819,6 +819,33 @@ def test_write_modes(tmp_path: pathlib.Path, sample_table: Table):
     assert pa.table(data).to_pydict() == pa.table(sample_table).to_pydict()
 
 
+def test_write_returns_committed_metrics(tmp_path: pathlib.Path, sample_table: Table):
+    metrics = write_deltalake(tmp_path, sample_table, partition_by=["id"])
+    dt = DeltaTable(tmp_path)
+    assert metrics == next(dt.history(1))["operationMetrics"]
+    assert metrics["num_added_rows"] == 5
+    assert metrics["num_added_files"] == 5
+    assert metrics["num_partitions"] == 5
+
+    metrics = write_deltalake(dt, sample_table, mode="overwrite")
+    assert dt.version() == 1
+    assert metrics == next(dt.history(1))["operationMetrics"]
+    assert metrics["num_removed_files"] == 5
+
+
+def test_write_mode_ignore_returns_none_when_table_exists(
+    tmp_path: pathlib.Path, sample_table: Table
+):
+    metrics = write_deltalake(tmp_path, sample_table, mode="ignore")
+    assert metrics is not None
+    assert metrics["num_added_rows"] == 5
+
+    dt = DeltaTable(tmp_path)
+    assert write_deltalake(tmp_path, sample_table, mode="ignore") is None
+    assert write_deltalake(dt, sample_table, mode="ignore") is None
+    assert DeltaTable(tmp_path).version() == 0
+
+
 @pytest.mark.pyarrow
 def test_append_only_should_append_only_with_the_overwrite_mode(  # Create rust equivalent rust
     tmp_path: pathlib.Path,

@@ -1,5 +1,5 @@
-//! An object store that can lose the response of a create-only put, for exercising the commit
-//! loop when its own commit is reported as a conflict.
+//! An object store that can lose the response of a create-only put or let another writer win it,
+//! for exercising the commit loop when a commit is reported as a conflict.
 
 use std::fmt::{Display, Formatter};
 use std::sync::Mutex;
@@ -21,6 +21,8 @@ pub(crate) struct LostResponseStore {
     /// When set, the next create-only put lands but reports `AlreadyExists`.
     pub(crate) lose_next_create: AtomicBool,
     lost_responses: Mutex<Vec<Path>>,
+    /// When set, the next create-only put finds this payload already at its location.
+    pub(crate) competing_create: Mutex<Option<PutPayload>>,
 }
 
 impl LostResponseStore {
@@ -44,8 +46,16 @@ impl ObjectStore for LostResponseStore {
         payload: PutPayload,
         opts: PutOptions,
     ) -> object_store::Result<PutResult> {
-        let lose_response = matches!(opts.mode, PutMode::Create)
-            && self.lose_next_create.swap(false, Ordering::SeqCst);
+        let is_create = matches!(opts.mode, PutMode::Create);
+        let competing = is_create
+            .then(|| self.competing_create.lock().unwrap().take())
+            .flatten();
+        if let Some(competing) = competing {
+            self.inner
+                .put_opts(location, competing, PutMode::Create.into())
+                .await?;
+        }
+        let lose_response = is_create && self.lose_next_create.swap(false, Ordering::SeqCst);
         let result = self.inner.put_opts(location, payload, opts).await?;
         if lose_response {
             self.lost_responses.lock().unwrap().push(location.clone());
