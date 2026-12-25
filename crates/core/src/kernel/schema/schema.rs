@@ -1,12 +1,14 @@
 //! Delta table schema
 
 use std::any::Any;
+use std::borrow::Cow;
 use std::sync::Arc;
 
 pub use delta_kernel::schema::{
     ArrayType, ColumnMetadataKey, DataType, DecimalType, MapType, MetadataValue, PrimitiveType,
     StructField, StructType,
 };
+use delta_kernel::transforms::{SchemaTransform, transform_output_type};
 use serde_json::Value;
 
 use crate::kernel::error::Error;
@@ -17,6 +19,33 @@ use crate::table::GeneratedColumn;
 pub type Schema = StructType;
 /// Schema reference type
 pub type SchemaRef = Arc<StructType>;
+
+struct DropColumnMappingMetadata;
+
+impl<'a> SchemaTransform<'a> for DropColumnMappingMetadata {
+    transform_output_type!(|'a, T| Cow<'a, T>);
+
+    fn transform_struct_field(&mut self, field: &'a StructField) -> Cow<'a, StructField> {
+        let mut field = self.recurse_into_struct_field(field).into_owned();
+        for key in [
+            ColumnMetadataKey::ColumnMappingId,
+            ColumnMetadataKey::ColumnMappingPhysicalName,
+            ColumnMetadataKey::ColumnMappingNestedIds,
+            ColumnMetadataKey::ParquetFieldId,
+            ColumnMetadataKey::ParquetFieldNestedIds,
+        ] {
+            field.metadata.remove(key.as_ref());
+        }
+        Cow::Owned(field)
+    }
+}
+
+/// Removes the column mapping annotations from every field, nested fields included.
+pub(crate) fn drop_column_mapping_metadata(schema: &StructType) -> StructType {
+    DropColumnMappingMetadata
+        .transform_struct(schema)
+        .into_owned()
+}
 
 /// An invariant for a column that is enforced on all writes to a Delta table.
 #[derive(Eq, PartialEq, Debug, Default, Clone)]

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
 from enum import Enum
 from typing import Literal
@@ -88,6 +89,10 @@ class Encoding(Enum):
 class BloomFilterProperties:
     """The Bloom Filter Properties instance for the Rust parquet writer."""
 
+    set_bloom_filter_enabled: bool | None
+    fpp: float | None
+    ndv: int | None
+
     def __init__(
         self,
         set_bloom_filter_enabled: bool | None,
@@ -111,24 +116,31 @@ class BloomFilterProperties:
         return f"set_bloom_filter_enabled: {self.set_bloom_filter_enabled}, fpp: {self.fpp}, ndv: {self.ndv}"
 
 
+_ColumnEncoding = Literal[
+    "PLAIN",
+    "RLE",
+    "DELTA_BINARY_PACKED",
+    "DELTA_LENGTH_BYTE_ARRAY",
+    "DELTA_BYTE_ARRAY",
+    "BYTE_STREAM_SPLIT",
+]
+
+
 @dataclass(init=True)
 class ColumnProperties:
     """The Column Properties instance for the Rust parquet writer."""
+
+    dictionary_enabled: bool | None
+    statistics_enabled: Literal["NONE", "CHUNK", "PAGE"] | None
+    bloom_filter_properties: BloomFilterProperties | None
+    encoding: _ColumnEncoding | None
 
     def __init__(
         self,
         dictionary_enabled: bool | None = None,
         statistics_enabled: Literal["NONE", "CHUNK", "PAGE"] | None = None,
         bloom_filter_properties: BloomFilterProperties | None = None,
-        encoding: Literal[
-            "PLAIN",
-            "RLE",
-            "DELTA_BINARY_PACKED",
-            "DELTA_LENGTH_BYTE_ARRAY",
-            "DELTA_BYTE_ARRAY",
-            "BYTE_STREAM_SPLIT",
-        ]
-        | None = None,
+        encoding: _ColumnEncoding | None = None,
     ) -> None:
         """Create a Column Properties instance for the Rust parquet writer:
 
@@ -155,7 +167,23 @@ class ColumnProperties:
 
 @dataclass(init=True)
 class WriterProperties:
-    """A Writer Properties instance for the Rust parquet writer."""
+    """Settings for the Rust Parquet writer.
+
+    Equality compares the effective settings, including normalized compression
+    levels and nested column properties.
+    """
+
+    data_page_size_limit: int | None
+    dictionary_page_size_limit: int | None
+    data_page_row_count_limit: int | None
+    write_batch_size: int | None
+    max_row_group_size: int | None
+    compression: str | None
+    statistics_truncate_length: int | None
+    default_column_properties: ColumnProperties | None
+    column_properties: dict[str, ColumnProperties] | None
+    writer_version: Literal["PARQUET_1_0", "PARQUET_2_0"] | None
+    max_row_group_bytes: int | None
 
     def __init__(
         self,
@@ -164,10 +192,7 @@ class WriterProperties:
         data_page_row_count_limit: int | None = None,
         write_batch_size: int | None = None,
         max_row_group_size: int | None = None,
-        compression: Literal[
-            "UNCOMPRESSED", "SNAPPY", "GZIP", "BROTLI", "LZ4", "ZSTD", "LZ4_RAW"
-        ]
-        | None = None,
+        compression: str | None = None,
         compression_level: int | None = None,
         statistics_truncate_length: int | None = None,
         default_column_properties: ColumnProperties | None = None,
@@ -183,10 +208,12 @@ class WriterProperties:
             data_page_row_count_limit: Limit the number of rows in each DataPage.
             write_batch_size: Splits internally to smaller batch size.
             max_row_group_size: Max number of rows in row group.
-            compression: compression type.
-            compression_level: If none and compression has a level, the default level will be used, only relevant for
+            compression: UNCOMPRESSED, SNAPPY, GZIP, BROTLI, LZ4, ZSTD or LZ4_RAW.
+                Also accepts stored values such as ``GZIP(6)``.
+            compression_level: Overrides the stored level. If neither is specified,
+                the codec default is used. Supported ranges:
                 GZIP: levels (0-9),
-                BROTLI: levels (1-11),
+                BROTLI: levels (0-11),
                 ZSTD: levels (1-22),
             statistics_truncate_length: maximum length of truncated min/max values in statistics.
             default_column_properties: Default Column Properties for the Rust parquet writer.
@@ -214,19 +241,25 @@ class WriterProperties:
                              please provide the compression as well."""
             )
         if isinstance(compression, str):
-            compression_enum = Compression.from_str(compression)
+            stored = re.fullmatch(
+                r"(GZIP|BROTLI|ZSTD)\(([0-9]+)\)", compression.upper()
+            )
+            compression_enum = Compression.from_str(
+                stored.group(1) if stored else compression
+            )
             if compression_enum in [
                 Compression.GZIP,
                 Compression.BROTLI,
                 Compression.ZSTD,
             ]:
+                level = compression_enum.get_default_level()
+                if stored:
+                    level = int(stored.group(2))
+                    compression_enum.check_valid_level(level)
                 if compression_level is not None:
-                    if compression_enum.check_valid_level(compression_level):
-                        parquet_compression = (
-                            f"{compression_enum.value}({compression_level})"
-                        )
-                else:
-                    parquet_compression = f"{compression_enum.value}({compression_enum.get_default_level()})"
+                    compression_enum.check_valid_level(compression_level)
+                    level = compression_level
+                parquet_compression = f"{compression_enum.value}({level})"
             else:
                 parquet_compression = compression_enum.value
             self.compression = parquet_compression
