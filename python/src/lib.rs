@@ -760,7 +760,7 @@ impl RawDeltaTable {
             }
 
             if let Some(commit_properties) =
-                maybe_create_commit_properties(commit_properties, post_commithook_properties)
+                maybe_create_commit_properties(commit_properties, post_commithook_properties)?
             {
                 cmd = cmd.with_commit_properties(commit_properties);
             }
@@ -827,7 +827,7 @@ impl RawDeltaTable {
             }
 
             if let Some(commit_properties) =
-                maybe_create_commit_properties(commit_properties, post_commithook_properties)
+                maybe_create_commit_properties(commit_properties, post_commithook_properties)?
             {
                 cmd = cmd.with_commit_properties(commit_properties);
             }
@@ -905,7 +905,7 @@ impl RawDeltaTable {
             }
 
             if let Some(commit_properties) =
-                maybe_create_commit_properties(commit_properties, post_commithook_properties)
+                maybe_create_commit_properties(commit_properties, post_commithook_properties)?
             {
                 cmd = cmd.with_commit_properties(commit_properties);
             }
@@ -996,7 +996,7 @@ impl RawDeltaTable {
             }
 
             if let Some(commit_properties) =
-                maybe_create_commit_properties(commit_properties, post_commithook_properties)
+                maybe_create_commit_properties(commit_properties, post_commithook_properties)?
             {
                 cmd = cmd.with_commit_properties(commit_properties);
             }
@@ -1034,7 +1034,7 @@ impl RawDeltaTable {
             cmd = cmd.with_fields(new_fields);
 
             if let Some(commit_properties) =
-                maybe_create_commit_properties(commit_properties, post_commithook_properties)
+                maybe_create_commit_properties(commit_properties, post_commithook_properties)?
             {
                 cmd = cmd.with_commit_properties(commit_properties);
             }
@@ -1066,7 +1066,7 @@ impl RawDeltaTable {
                 .with_allow_protocol_versions_increase(allow_protocol_versions_increase);
 
             if let Some(commit_properties) =
-                maybe_create_commit_properties(commit_properties, post_commithook_properties)
+                maybe_create_commit_properties(commit_properties, post_commithook_properties)?
             {
                 cmd = cmd.with_commit_properties(commit_properties);
             }
@@ -1103,7 +1103,7 @@ impl RawDeltaTable {
             cmd = cmd.with_constraints(constraints);
 
             if let Some(commit_properties) =
-                maybe_create_commit_properties(commit_properties, post_commithook_properties)
+                maybe_create_commit_properties(commit_properties, post_commithook_properties)?
             {
                 cmd = cmd.with_commit_properties(commit_properties);
             }
@@ -1133,7 +1133,7 @@ impl RawDeltaTable {
                 .with_raise_if_not_exists(raise_if_not_exists);
 
             if let Some(commit_properties) =
-                maybe_create_commit_properties(commit_properties, post_commithook_properties)
+                maybe_create_commit_properties(commit_properties, post_commithook_properties)?
             {
                 cmd = cmd.with_commit_properties(commit_properties);
             }
@@ -1159,7 +1159,7 @@ impl RawDeltaTable {
             let mut cmd = table.drop_column_not_null().with_column(column_name);
 
             if let Some(commit_properties) =
-                maybe_create_commit_properties(commit_properties, post_commithook_properties)
+                maybe_create_commit_properties(commit_properties, post_commithook_properties)?
             {
                 cmd = cmd.with_commit_properties(commit_properties);
             }
@@ -1406,6 +1406,8 @@ impl RawDeltaTable {
         commit_properties: Option<PyCommitProperties>,
     ) -> PyResult<PyMergeBuilder> {
         py.detach(|| {
+            let commit_properties =
+                maybe_create_commit_properties(commit_properties, post_commithook_properties)?;
             Ok(PyMergeBuilder::new(
                 self.log_store()?,
                 self.cloned_state()?,
@@ -1419,7 +1421,6 @@ impl RawDeltaTable {
                 streamed_exec,
                 session_config,
                 writer_properties,
-                post_commithook_properties,
                 commit_properties,
             )
             .map_err(PythonError::from)?)
@@ -1483,7 +1484,7 @@ impl RawDeltaTable {
             cmd = cmd.with_protocol_downgrade_allowed(protocol_downgrade_allowed);
 
             if let Some(commit_properties) =
-                maybe_create_commit_properties(commit_properties, post_commithook_properties)
+                maybe_create_commit_properties(commit_properties, post_commithook_properties)?
             {
                 cmd = cmd.with_commit_properties(commit_properties);
             }
@@ -1829,7 +1830,7 @@ impl RawDeltaTable {
             };
 
             let properties =
-                maybe_create_commit_properties(commit_properties, post_commithook_properties)
+                maybe_create_commit_properties(commit_properties, post_commithook_properties)?
                     .unwrap_or_default();
 
             rt().block_on(
@@ -1990,7 +1991,7 @@ impl RawDeltaTable {
                 );
             }
             if let Some(commit_properties) =
-                maybe_create_commit_properties(commit_properties, post_commithook_properties)
+                maybe_create_commit_properties(commit_properties, post_commithook_properties)?
             {
                 cmd = cmd.with_commit_properties(commit_properties);
             }
@@ -2025,7 +2026,7 @@ impl RawDeltaTable {
                 .with_raise_if_not_exists(raise_if_not_exists);
 
             if let Some(commit_properties) =
-                maybe_create_commit_properties(commit_properties, post_commithook_properties)
+                maybe_create_commit_properties(commit_properties, post_commithook_properties)?
             {
                 cmd = cmd.with_commit_properties(commit_properties);
             }
@@ -2055,7 +2056,7 @@ impl RawDeltaTable {
             let mut cmd = table.update_table_metadata().with_update(update);
 
             if let Some(commit_properties) =
-                maybe_create_commit_properties(commit_properties, post_commithook_properties)
+                maybe_create_commit_properties(commit_properties, post_commithook_properties)?
             {
                 cmd = cmd.with_commit_properties(commit_properties);
             }
@@ -2089,7 +2090,7 @@ impl RawDeltaTable {
             let mut cmd = table.update_table_metadata().with_update(update);
 
             if let Some(commit_properties) =
-                maybe_create_commit_properties(commit_properties, post_commithook_properties)
+                maybe_create_commit_properties(commit_properties, post_commithook_properties)?
             {
                 cmd = cmd.with_commit_properties(commit_properties);
             }
@@ -2117,7 +2118,7 @@ impl RawDeltaTable {
             let mut cmd = table.filesystem_check().with_dry_run(dry_run);
 
             if let Some(commit_properties) =
-                maybe_create_commit_properties(commit_properties, post_commithook_properties)
+                maybe_create_commit_properties(commit_properties, post_commithook_properties)?
             {
                 cmd = cmd.with_commit_properties(commit_properties);
             }
@@ -2169,7 +2170,7 @@ impl RawDeltaTable {
                 );
 
             if let Some(commit_properties) =
-                maybe_create_commit_properties(commit_properties, post_commithook_properties)
+                maybe_create_commit_properties(commit_properties, post_commithook_properties)?
             {
                 cmd = cmd.with_commit_properties(commit_properties)
             }
@@ -2293,7 +2294,7 @@ impl RawDeltaTable {
             };
 
             if let Some(commit_properties) =
-                maybe_create_commit_properties(commit_properties, post_commithook_properties)
+                maybe_create_commit_properties(commit_properties, post_commithook_properties)?
             {
                 builder = builder.with_commit_properties(commit_properties);
             };
@@ -2554,9 +2555,9 @@ fn conjunction_to_sql_predicate(
 fn maybe_create_commit_properties(
     maybe_commit_properties: Option<PyCommitProperties>,
     post_commithook_properties: Option<PyPostCommitHookProperties>,
-) -> Option<CommitProperties> {
+) -> PyResult<Option<CommitProperties>> {
     if maybe_commit_properties.is_none() && post_commithook_properties.is_none() {
-        return None;
+        return Ok(None);
     }
     let mut commit_properties = CommitProperties::default();
 
@@ -2571,7 +2572,9 @@ fn maybe_create_commit_properties(
 
         if let Some(app_transactions) = commit_props.app_transactions {
             let app_transactions = app_transactions.iter().map(Transaction::from).collect();
-            commit_properties = commit_properties.with_application_transactions(app_transactions);
+            commit_properties = commit_properties
+                .with_application_transactions(app_transactions)
+                .map_err(PythonError::from)?;
         }
     }
 
@@ -2579,7 +2582,7 @@ fn maybe_create_commit_properties(
         commit_properties =
             set_post_commithook_properties(commit_properties, post_commit_hook_props)
     }
-    Some(commit_properties)
+    Ok(Some(commit_properties))
 }
 
 fn scalar_to_py<'py>(value: &Scalar, py_date: &Bound<'py, PyAny>) -> PyResult<Bound<'py, PyAny>> {
@@ -3293,7 +3296,7 @@ fn create_deltalake(
         };
 
         if let Some(commit_properties) =
-            maybe_create_commit_properties(commit_properties, post_commithook_properties)
+            maybe_create_commit_properties(commit_properties, post_commithook_properties)?
         {
             builder = builder.with_commit_properties(commit_properties);
         };
@@ -3365,7 +3368,7 @@ fn create_table_with_add_actions(
         };
 
         if let Some(commit_properties) =
-            maybe_create_commit_properties(commit_properties, post_commithook_properties)
+            maybe_create_commit_properties(commit_properties, post_commithook_properties)?
         {
             builder = builder.with_commit_properties(commit_properties);
         };
@@ -3440,7 +3443,7 @@ fn convert_to_deltalake(
         };
 
         if let Some(commit_properties) =
-            maybe_create_commit_properties(commit_properties, post_commithook_properties)
+            maybe_create_commit_properties(commit_properties, post_commithook_properties)?
         {
             builder = builder.with_commit_properties(commit_properties);
         };
