@@ -148,8 +148,11 @@ pub struct DeleteMetrics {
     pub rewrite_time_ms: u64,
 }
 
+type RawRemovePaths = std::collections::HashMap<usize, String>;
+
 struct FullFileDeleteResult {
     removes: Vec<Action>,
+    raw_paths: RawRemovePaths,
     removed_files: usize,
     deleted_rows: Option<usize>,
 }
@@ -187,12 +190,16 @@ async fn collect_full_file_deletes(
     mut file_views: futures::stream::BoxStream<'_, DeltaResult<LogicalFileView>>,
 ) -> DeltaResult<FullFileDeleteResult> {
     let mut removes = Vec::new();
+    let mut raw_paths = RawRemovePaths::new();
     let mut removed_files = 0;
     let mut deleted_rows = Some(0usize);
 
     while let Some(file_view) = file_views.try_next().await? {
         removed_files += 1;
         let live_rows = derive_live_row_count(&file_view);
+        if file_view.path_raw().contains(' ') {
+            raw_paths.insert(removes.len(), file_view.path_raw().to_owned());
+        }
         removes.push(Action::Remove(file_view.remove_action(true)));
         deleted_rows = match (deleted_rows, live_rows) {
             (Some(total), Some(live_rows)) => total.checked_add(live_rows).or_else(|| {
@@ -210,6 +217,7 @@ async fn collect_full_file_deletes(
 
     Ok(FullFileDeleteResult {
         removes,
+        raw_paths,
         removed_files,
         deleted_rows,
     })
@@ -343,7 +351,7 @@ impl std::future::IntoFuture for DeleteBuilder {
                 } else {
                     this.writer_properties.clone()
                 };
-                let (actions, metrics) = execute(
+                let (actions, metrics, raw_paths) = execute(
                     predicate,
                     log_store.clone(),
                     snapshot.clone(),
@@ -368,6 +376,7 @@ impl std::future::IntoFuture for DeleteBuilder {
 
                 let commit = CommitBuilder::from(props)
                     .with_actions(actions)
+                    .with_raw_remove_paths(raw_paths)
                     .build(Some(&snapshot), log_store, operation)
                     .await?;
 
@@ -432,7 +441,7 @@ async fn execute(
     snapshot: EagerSnapshot,
     session: &dyn Session,
     writer_properties: DeltaWriterProperties,
-) -> DeltaResult<(Vec<Action>, DeleteMetrics)> {
+) -> DeltaResult<(Vec<Action>, DeleteMetrics, RawRemovePaths)> {
     let eager_snapshot = snapshot;
     let snapshot = eager_snapshot.snapshot();
     let exec_start = Instant::now();
@@ -459,7 +468,7 @@ async fn execute(
         metrics.num_deleted_rows = full_file.deleted_rows;
         metrics.scan_time_ms = Instant::now().duration_since(scan_start).as_millis() as u64;
         metrics.execution_time_ms = Instant::now().duration_since(exec_start).as_millis() as u64;
-        return Ok((full_file.removes, metrics));
+        return Ok((full_file.removes, metrics, full_file.raw_paths));
     };
 
     let skipping_pred = simplify_predicates(split_conjunction_owned(predicate.clone()))?;
@@ -535,7 +544,7 @@ async fn execute(
         metrics.num_deleted_rows = full_file.deleted_rows;
         metrics.execution_time_ms = Instant::now().duration_since(exec_start).as_millis() as u64;
 
-        return Ok((full_file.removes, metrics));
+        return Ok((full_file.removes, metrics, full_file.raw_paths));
     }
 
     let maybe_scan_plan =
@@ -546,7 +555,7 @@ async fn execute(
         // no files contain data matching the predicate, so nothing more todo.
         metrics.num_deleted_rows = Some(0);
         metrics.execution_time_ms = Instant::now().duration_since(exec_start).as_millis() as u64;
-        return Ok((vec![], metrics));
+        return Ok((vec![], metrics, RawRemovePaths::new()));
     };
 
     let root_url = Arc::new(snapshot.table_configuration().table_root().clone());
@@ -569,7 +578,10 @@ async fn execute(
                 .join(f.path_raw())
                 .map_err(|e| exec_datafusion_err!("{e}"))?;
             let is_valid = valid.contains(url.as_ref());
-            Ok(is_valid.then(|| Action::Remove(f.remove_action(true))))
+            Ok(is_valid.then(|| {
+                let raw = f.path_raw().contains(' ').then(|| f.path_raw().to_owned());
+                (Action::Remove(f.remove_action(true)), raw)
+            }))
         })
         .try_collect()
         .await?;
@@ -647,10 +659,16 @@ async fn execute(
         })?);
 
     metrics.num_added_files = actions.len();
-    actions.extend(removes);
+    let mut raw_paths = RawRemovePaths::new();
+    for (index, (remove, raw)) in removes.into_iter().enumerate() {
+        if let Some(path) = raw {
+            raw_paths.insert(index, path);
+        }
+        actions.push(remove);
+    }
 
     metrics.execution_time_ms = Instant::now().duration_since(exec_start).as_millis() as u64;
-    Ok((actions, metrics))
+    Ok((actions, metrics, raw_paths))
 }
 
 async fn find_file_paths_by_partition_predicate_datafusion(
@@ -844,6 +862,41 @@ mod tests {
             .and_then(|value| value.as_object())
             .cloned()
             .unwrap()
+    }
+
+    #[tokio::test]
+    async fn delete_preserves_legacy_spaces_in_remove_paths() -> DeltaResult<()> {
+        let add = metadata_only_add("part=A B/file.parquet", "A B", 1, Some(1), None);
+        let modern = metadata_only_add("part=C D/file.parquet", "C D", 1, Some(1), None);
+        let store = setup_metadata_only_partition_table(vec![add, modern], false)
+            .await?
+            .log_store();
+        // Simulate a pre-#4624 log, where a literal space was left unescaped.
+        let bytes = store.read_commit_entry(0).await?.unwrap();
+        let encoded = std::str::from_utf8(&bytes).unwrap();
+        assert!(encoded.contains("part=A%20B/file.parquet"));
+        let legacy = encoded.replace("part=A%20B/", "part=A B/");
+        store
+            .object_store()
+            .put(
+                &object_store::path::Path::from("_delta_log/00000000000000000000.json"),
+                legacy.into(),
+            )
+            .await?;
+
+        let mut table = DeltaTable::new(store.clone());
+        table.load().await?;
+        let (_, metrics) = table.delete().await?;
+        assert_eq!(metrics.num_removed_files, 2);
+        let commit = store.read_commit_entry(1).await?.unwrap();
+        let log = std::str::from_utf8(&commit).unwrap();
+        assert!(log.contains("part=A B/file.parquet"));
+        assert!(log.contains("part=C%20D/file.parquet"));
+
+        let mut reloaded = DeltaTable::new(store);
+        reloaded.load().await?;
+        assert_eq!(reloaded.snapshot()?.log_data().num_files(), 0);
+        Ok(())
     }
 
     #[tokio::test]

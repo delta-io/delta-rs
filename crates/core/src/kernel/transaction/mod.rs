@@ -529,10 +529,39 @@ impl CommitData {
 
     /// Obtain the byte representation of the commit.
     pub fn get_bytes(&self) -> Result<bytes::Bytes, TransactionError> {
+        self.bytes_with_remove_paths(&HashMap::new())
+    }
+
+    fn bytes_with_remove_paths(
+        &self,
+        paths: &HashMap<usize, String>,
+    ) -> Result<bytes::Bytes, TransactionError> {
         let mut jsons = Vec::<String>::new();
+        let mut remove_index = 0;
         for action in &self.actions {
-            let json = serde_json::to_string(action)
-                .map_err(|e| TransactionError::SerializeLogJson { json_err: e })?;
+            // Replay matches raw paths. Preserve legacy spellings without changing
+            // the decoded path used by the conflict checker and object store.
+            let raw = if matches!(action, Action::Remove(_)) {
+                let path = paths.get(&remove_index);
+                remove_index += 1;
+                path
+            } else {
+                None
+            };
+            let json = if let Some(path) = raw {
+                serde_json::to_value(action).and_then(|mut value| {
+                    let field = value.pointer_mut("/remove/path").ok_or_else(|| {
+                        <serde_json::Error as serde::ser::Error>::custom(
+                            "serialized remove action is missing its path",
+                        )
+                    })?;
+                    *field = Value::String(path.clone());
+                    serde_json::to_string(&value)
+                })
+            } else {
+                serde_json::to_string(action)
+            }
+            .map_err(|e| TransactionError::SerializeLogJson { json_err: e })?;
             jsons.push(json);
         }
         Ok(bytes::Bytes::from(jsons.join("\n")))
@@ -672,6 +701,7 @@ pub struct CommitBuilder {
     max_retries: usize,
     post_commit_hook: Option<PostCommitHookProperties>,
     read_files: Option<Arc<[Add]>>,
+    raw_remove_paths: HashMap<usize, String>,
 }
 
 impl Default for CommitBuilder {
@@ -683,11 +713,18 @@ impl Default for CommitBuilder {
             max_retries: DEFAULT_RETRIES,
             post_commit_hook: None,
             read_files: None,
+            raw_remove_paths: HashMap::new(),
         }
     }
 }
 
 impl<'a> CommitBuilder {
+    #[cfg(feature = "datafusion")]
+    pub(crate) fn with_raw_remove_paths(mut self, paths: HashMap<usize, String>) -> Self {
+        self.raw_remove_paths = paths;
+        self
+    }
+
     /// Actions to be included in the commit
     pub fn with_actions(mut self, actions: Vec<Action>) -> Self {
         self.actions = actions;
@@ -747,6 +784,7 @@ impl<'a> CommitBuilder {
             data,
             post_commit_hook: self.post_commit_hook,
             read_files: self.read_files,
+            raw_remove_paths: self.raw_remove_paths,
         }
     }
 }
@@ -759,6 +797,7 @@ pub struct PreCommit<'a> {
     max_retries: usize,
     post_commit_hook: Option<PostCommitHookProperties>,
     read_files: Option<Arc<[Add]>>,
+    raw_remove_paths: HashMap<usize, String>,
 }
 
 impl<'a> IntoFuture for PreCommit<'a> {
@@ -792,7 +831,7 @@ impl<'a> PreCommit<'a> {
                 PROTOCOL.can_commit(table_reference, &this.data.actions, &this.data.operation)?;
             }
 
-            let log_entry = this.data.get_bytes()?;
+            let log_entry = this.data.bytes_with_remove_paths(&this.raw_remove_paths)?;
 
             // The committer decides how the payload is prepared: conditional-put stores take the
             // bytes, rename-based stores need a temporary commit file first.
@@ -813,6 +852,7 @@ impl<'a> PreCommit<'a> {
                 data: this.data,
                 post_commit: this.post_commit_hook,
                 read_files: this.read_files,
+                raw_remove_paths: this.raw_remove_paths,
             })
         })
     }
@@ -828,6 +868,7 @@ pub struct PreparedCommit<'a> {
     max_retries: usize,
     post_commit: Option<PostCommitHookProperties>,
     read_files: Option<Arc<[Add]>>,
+    raw_remove_paths: HashMap<usize, String>,
 }
 
 impl PreparedCommit<'_> {
@@ -1030,11 +1071,17 @@ impl<'a> IntoFuture for PreparedCommit<'a> {
 
                         if changed {
                             match &mut commit_or_bytes {
-                                CommitOrBytes::LogBytes(bytes) => *bytes = data.get_bytes()?,
+                                CommitOrBytes::LogBytes(bytes) => {
+                                    *bytes = data.bytes_with_remove_paths(&this.raw_remove_paths)?
+                                }
                                 CommitOrBytes::TmpCommit(path) => {
                                     log_store
                                         .object_store()
-                                        .put(path, data.get_bytes()?.into())
+                                        .put(
+                                            path,
+                                            data.bytes_with_remove_paths(&this.raw_remove_paths)?
+                                                .into(),
+                                        )
                                         .await?;
                                 }
                             }
