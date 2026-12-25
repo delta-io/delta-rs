@@ -38,8 +38,8 @@ use crate::DeltaResult;
 use crate::kernel::{Add, Metadata, Protocol, Snapshot};
 use crate::logstore::{LogStoreRef, ObjectStoreRef, StorageConfig};
 
-/// Maximum number of commit retries for blind append operations.
-const BLIND_COMMIT_MAX_RETRIES: usize = 15;
+/// Default number of retries after the initial blind commit attempt.
+const BLIND_COMMIT_MAX_RETRIES: usize = 14;
 
 /// Options for committing files and application transaction IDs atomically.
 #[derive(Debug, Clone, Default)]
@@ -83,6 +83,7 @@ impl BlindCommitOptions {
 pub struct BlindDeltaTable {
     log_store: LogStoreRef,
     snapshot: Snapshot,
+    max_commit_retries: usize,
 }
 
 impl BlindDeltaTable {
@@ -131,7 +132,17 @@ impl BlindDeltaTable {
         Ok(Self {
             log_store,
             snapshot,
+            max_commit_retries: BLIND_COMMIT_MAX_RETRIES,
         })
+    }
+
+    /// Set this handle's retry limit for retryable commit I/O errors.
+    ///
+    /// Defaults to 14 retries (15 total attempts). Zero disables retries.
+    /// Version conflicts return immediately. Storage-client retries are separate.
+    pub fn with_max_commit_retries(mut self, max_commit_retries: usize) -> Self {
+        self.max_commit_retries = max_commit_retries;
+        self
     }
 
     /// Get a reference to the underlying log store.
@@ -235,6 +246,7 @@ impl BlindDeltaTable {
 
         let kernel_snapshot = self.snapshot.inner.clone();
         let engine = self.log_store.engine();
+        let max_commit_retries = self.max_commit_retries;
 
         let commit_version = spawn_blocking_with_span(move || {
             let committer = Box::new(FileSystemCommitter::new());
@@ -266,13 +278,13 @@ impl BlindDeltaTable {
                         ));
                     }
                     Ok(CommitResult::Retryable(retryable)) => {
-                        retries += 1;
-                        if retries >= BLIND_COMMIT_MAX_RETRIES {
+                        if retries >= max_commit_retries {
                             return Err(DeltaTableError::Generic(format!(
                                 "Max commit attempts ({}) exceeded",
-                                BLIND_COMMIT_MAX_RETRIES
+                                max_commit_retries as u128 + 1
                             )));
                         }
+                        retries += 1;
                         txn = retryable.transaction;
                     }
                     Err(e) => return Err(e.into()),
@@ -362,6 +374,9 @@ fn adds_to_record_batch(adds: &[Add], stats_schema: KernelSchemaRef) -> DeltaRes
     )
     .map_err(|e| DeltaTableError::Generic(format!("Failed to create record batch: {}", e)))
 }
+
+#[cfg(test)]
+mod retry_tests;
 
 #[cfg(test)]
 mod tests {
