@@ -119,7 +119,7 @@ pub use self::schema::partitions::*;
 pub use self::schema::*;
 pub use self::table::builder::{DeltaTableBuilder, DeltaVersion, ensure_table_uri};
 pub use self::table::config::TableProperty;
-pub use self::table::{BlindDeltaTable, DeltaTable};
+pub use self::table::{BlindCommitOptions, BlindDeltaTable, DeltaTable};
 pub use object_store::{Error as ObjectStoreError, ObjectMeta, ObjectStore, path::Path};
 
 pub use protocol::checkpoints;

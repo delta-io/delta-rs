@@ -12,10 +12,12 @@ from arro3.core import RecordBatchReader
 from arro3.core.types import ArrowArrayExportable, ArrowStreamExportable
 
 from deltalake._internal import write_to_deltalake as write_deltalake_rust
+from deltalake.session import _resolve_session_config
 from deltalake.writer._conversion import _convert_arro3_schema_to_delta
 from deltalake.writer._utils import try_get_table_and_table_uri
 
 if TYPE_CHECKING:
+    from deltalake.session import SessionConfig, SessionConfigValue
     from deltalake.table import DeltaTable, WriterProperties
     from deltalake.transaction import (
         CommitProperties,
@@ -40,6 +42,7 @@ def write_deltalake(
     writer_properties: WriterProperties | None = ...,
     commit_properties: CommitProperties | None = ...,
     post_commithook_properties: PostCommitHookProperties | None = ...,
+    session_config: SessionConfig | Mapping[str, SessionConfigValue] | None = ...,
 ) -> None: ...
 
 
@@ -61,6 +64,7 @@ def write_deltalake(
     writer_properties: WriterProperties | None = ...,
     commit_properties: CommitProperties | None = ...,
     post_commithook_properties: PostCommitHookProperties | None = ...,
+    session_config: SessionConfig | Mapping[str, SessionConfigValue] | None = ...,
 ) -> None: ...
 
 
@@ -81,6 +85,7 @@ def write_deltalake(
     writer_properties: WriterProperties | None = None,
     commit_properties: CommitProperties | None = None,
     post_commithook_properties: PostCommitHookProperties | None = None,
+    session_config: SessionConfig | Mapping[str, SessionConfigValue] | None = None,
 ) -> None:
     """Write to a Delta Lake table
 
@@ -111,7 +116,12 @@ def write_deltalake(
         writer_properties: Pass writer properties to the Rust parquet writer.
         commit_properties: properties of the transaction commit. If None, default values are used.
         post_commithook_properties: properties for the post commit hook. If None, default values are used.
+        session_config: DataFusion session settings the write runs with, as a `SessionConfig` or a mapping of
+            [DataFusion configuration settings](https://datafusion.apache.org/user-guide/configs.html). They are
+            applied on top of the deltalake defaults. For example, `SessionConfig().with_target_partitions(1)`
+            writes the rows in the order of the input.
     """
+    session_config = _resolve_session_config(session_config)
     table, table_uri = try_get_table_and_table_uri(table_or_uri, storage_options)
     if table is not None:
         storage_options = table._storage_options or {}
@@ -154,6 +164,7 @@ def write_deltalake(
             writer_properties=writer_properties,
             commit_properties=commit_properties,
             post_commithook_properties=post_commithook_properties,
+            session_config=session_config,
         )
     else:
         write_deltalake_rust(
@@ -173,4 +184,5 @@ def write_deltalake(
             writer_properties=writer_properties,
             commit_properties=commit_properties,
             post_commithook_properties=post_commithook_properties,
+            session_config=session_config,
         )
