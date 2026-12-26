@@ -166,6 +166,39 @@ def _sql_literal(value: Any) -> str:
     return f"'{escaped}'"
 
 
+def _sql_new_value(value: Any) -> str:
+    """Render a value of `DeltaTable.update(new_values=...)` as a SQL expression."""
+    if isinstance(value, float) and not math.isfinite(value):
+        return f"CAST('{value}' AS DOUBLE)"
+    if isinstance(value, (int, float)):
+        return str(value)
+    if isinstance(value, str):
+        return "'" + value.replace("'", "''") + "'"
+    if isinstance(value, list):
+        return f"[{', '.join(_sql_nested_value(item) for item in value)}]"
+    if isinstance(value, datetime):
+        if value.tzinfo is None:
+            value = value.replace(tzinfo=timezone.utc)
+        # convert to microseconds
+        return str(int(value.timestamp() * 1000 * 1000))
+    raise TypeError(
+        "Invalid datatype provided in new_values, only int, float, bool, list, str or datetime or accepted."
+    )
+
+
+def _sql_nested_value(value: Any) -> str:
+    """Render an item of a list, which can also be null or a struct."""
+    if value is None:
+        return "NULL"
+    if isinstance(value, dict):
+        fields = (
+            f"{_sql_new_value(name)}: {_sql_nested_value(item)}"
+            for name, item in value.items()
+        )
+        return f"{{{', '.join(fields)}}}"
+    return _sql_new_value(value)
+
+
 def _sql_filter_literal(literal: FilterLiteralType) -> str:
     """Render one (column, op, value) tuple with the engine's declared
     semantics: `= None` is IS NULL, a None in an `in` list matches NULLs, and
@@ -1121,23 +1154,7 @@ class DeltaTable:
             )
         )
         if updates is None and new_values is not None:
-            updates = {}
-            for key, value in new_values.items():
-                if isinstance(value, (int, float, bool, list)):
-                    value = str(value)
-                elif isinstance(value, str):
-                    value = "'" + value.replace("'", "''") + "'"
-                elif isinstance(value, datetime):
-                    if value.tzinfo is None:
-                        value = value.replace(tzinfo=timezone.utc)
-                    value = str(
-                        int(value.timestamp() * 1000 * 1000)
-                    )  # convert to microseconds
-                else:
-                    raise TypeError(
-                        "Invalid datatype provided in new_values, only int, float, bool, list, str or datetime or accepted."
-                    )
-                updates[key] = value
+            updates = {key: _sql_new_value(value) for key, value in new_values.items()}
         elif updates is not None and new_values is None:
             for key, value in updates.items():
                 if not isinstance(value, str) or not isinstance(key, str):
