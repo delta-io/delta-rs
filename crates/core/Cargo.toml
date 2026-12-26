@@ -108,6 +108,7 @@ rand = "0.10"
 sqlparser = "0.64"
 humantime = { version = "2.1.0", optional = true }
 validator = { version = "0.21", features = ["derive"] }
+half = { version = "2.7.1", optional = true }
 
 [dev-dependencies]
 arrow = { workspace = true, features = ["prettyprint"]}
@@ -155,6 +156,14 @@ delta-cache = ["foyer", "tempfile", "url/serde"]
 nanosecond-timestamps = [
     "delta_kernel/nanosecond-timestamps",
     "deltalake-kernel-executor?/nanosecond-timestamps",
+]
+
+# Experimental support for the float16 primitive type
+float16-in-dev = [
+    "delta_kernel/float16-in-dev",
+    "delta_kernel_default_engine/float16-in-dev",
+    "deltalake-kernel-executor?/float16-in-dev",
+    "dep:half",
 ]
 
 integration_test = []

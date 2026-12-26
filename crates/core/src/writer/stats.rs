@@ -10,6 +10,8 @@ use std::{
 use chrono::Timelike;
 use delta_kernel::expressions::{ColumnName, Scalar};
 use delta_kernel::table_properties::DataSkippingNumIndexedCols;
+#[cfg(feature = "float16-in-dev")]
+use half::f16;
 use indexmap::IndexMap;
 use parquet::basic::Type;
 use parquet::basic::{ConvertedType, DecimalType, LogicalType};
@@ -267,6 +269,8 @@ enum StatsScalar {
     Boolean(bool),
     Int32(i32),
     Int64(i64),
+    #[cfg(feature = "float16-in-dev")]
+    Float16(f16),
     Float32(f32),
     Float64(f64),
     Date(chrono::NaiveDate),
@@ -369,6 +373,23 @@ impl StatsScalar {
                     }),
                 }
             }
+            #[cfg(feature = "float16-in-dev")]
+            (Statistics::FixedLenByteArray(v), Some(LogicalType::Float16)) => {
+                let bytes = if use_min {
+                    v.min_bytes_opt()
+                } else {
+                    v.max_bytes_opt()
+                }
+                .unwrap_or_default();
+
+                match <[u8; 2]>::try_from(bytes) {
+                    Ok(bytes) => Ok(Self::Float16(f16::from_le_bytes(bytes))),
+                    Err(_) => Err(DeltaWriterError::StatsParsingFailed {
+                        debug_value: format!("{bytes:?}"),
+                        logical_type: Some(LogicalType::Float16),
+                    }),
+                }
+            }
             (Statistics::FixedLenByteArray(v), Some(LogicalType::Decimal(decimal_type))) => {
                 let val = if use_min {
                     v.min_bytes_opt()
@@ -439,6 +460,10 @@ pub fn sign_extend_be<const N: usize>(b: &[u8]) -> [u8; N] {
 
 impl StatsScalar {
     fn is_nan(&self) -> bool {
+        #[cfg(feature = "float16-in-dev")]
+        if let Self::Float16(v) = self {
+            return v.is_nan();
+        }
         matches!(self, Self::Float32(v) if v.is_nan())
             || matches!(self, Self::Float64(v) if v.is_nan())
     }
@@ -451,6 +476,10 @@ impl StatsScalar {
             StatsScalar::Boolean(v) => serde_json::Value::Bool(v),
             StatsScalar::Int32(v) => serde_json::Value::from(v),
             StatsScalar::Int64(v) => serde_json::Value::from(v),
+            #[cfg(feature = "float16-in-dev")]
+            StatsScalar::Float16(v) => {
+                return v.is_finite().then(|| serde_json::Value::from(v.to_f32()));
+            }
             StatsScalar::Float32(v) => return v.is_finite().then(|| serde_json::Value::from(v)),
             StatsScalar::Float64(v) => return v.is_finite().then(|| serde_json::Value::from(v)),
             StatsScalar::Date(v) => serde_json::Value::from(v.format("%Y-%m-%d").to_string()),
@@ -1353,6 +1382,43 @@ mod tests {
         let max_stat = parse_decimal_stat(stat_text("maxValues"), 38, 18);
         assert!(min_stat <= min, "minValues {min_stat} is above {min}");
         assert!(max_stat >= max, "maxValues {max_stat} is below {max}");
+    }
+
+    #[cfg(feature = "float16-in-dev")]
+    #[test]
+    fn test_stats_scalar_float16() {
+        let min_bytes = f16::from_f32(-2.25).to_le_bytes().to_vec();
+        let max_bytes = f16::from_f32(1.5).to_le_bytes().to_vec();
+        let stats = Statistics::FixedLenByteArray(ValueStatistics::new(
+            Some(min_bytes.into()),
+            Some(max_bytes.into()),
+            None,
+            Some(0),
+            false,
+        ));
+        let min = StatsScalar::try_from_stats(&stats, Some(&LogicalType::Float16), true).unwrap();
+        let max = StatsScalar::try_from_stats(&stats, Some(&LogicalType::Float16), false).unwrap();
+        assert_eq!(min.into_json(true), Some(json!(-2.25)));
+        assert_eq!(max.into_json(false), Some(json!(1.5)));
+
+        assert!(StatsScalar::Float16(f16::NAN).is_nan());
+        assert_eq!(StatsScalar::Float16(f16::NAN).into_json(true), None);
+        assert_eq!(StatsScalar::Float16(f16::INFINITY).into_json(false), None);
+        assert_eq!(
+            StatsScalar::Float16(f16::NEG_INFINITY).into_json(true),
+            None
+        );
+
+        let bad_stats = Statistics::FixedLenByteArray(ValueStatistics::new(
+            Some(vec![1u8, 2, 3].into()),
+            Some(vec![1u8, 2, 3].into()),
+            None,
+            Some(0),
+            false,
+        ));
+        assert!(
+            StatsScalar::try_from_stats(&bad_stats, Some(&LogicalType::Float16), true).is_err()
+        );
     }
 
     #[tokio::test]

@@ -8,7 +8,15 @@ from typing import TYPE_CHECKING
 from urllib.request import urlopen
 
 import pytest
-from arro3.core import Array, ChunkedArray, DataType, RecordBatchReader, Table
+from arro3.core import (
+    Array,
+    ChunkedArray,
+    DataType,
+    RecordBatchReader,
+    Table,
+    list_array,
+    struct_array,
+)
 from arro3.core import Field as ArrowField
 from arro3.core import Schema as ArrowSchema
 
@@ -16,12 +24,16 @@ from deltalake import (
     CommitProperties,
     DeltaTable,
     Transaction,
+    _disable_float16,
     _disable_nanosecond_timestamps,
+    _float16_enabled,
     _nanosecond_timestamps_enabled,
+    enable_float16,
     enable_nanosecond_timestamps,
     write_deltalake,
 )
 from deltalake._internal import (
+    _FLOAT16_IN_DEV,
     _NANOSECOND_TIMESTAMPS,
     CommitFailedError,
     Field,
@@ -31,6 +43,7 @@ from deltalake._internal import (
 )
 from deltalake.exceptions import (
     DeltaError,
+    DeltaProtocolError,
     SchemaMismatchError,
 )
 from deltalake.query import QueryBuilder
@@ -133,6 +146,180 @@ def test_nanosecond_timestamps_cast_to_microsecond_by_default(tmp_path: pathlib.
         assert_roundtrips(tmp_path / "ns_enabled", table)
     finally:
         _disable_nanosecond_timestamps()
+
+
+def _float16_array(values: list[float | None]) -> Array:
+    # Arro3 doesn't support direct creation of float16 arrays, so cast from float32
+    return Array(values, DataType.float32()).cast(
+        ArrowField("", DataType.float16(), nullable=True)
+    )
+
+
+def test_float16_disabled_by_default_and_enabled_at_runtime(tmp_path: pathlib.Path):
+    """
+    Unless ``enable_float16()`` is called, creating, writing, and reading
+    float16 tables is rejected.
+    """
+    table = Table(
+        {
+            "id": Array(
+                [0, 1, 2, 3], ArrowField("id", DataType.int32(), nullable=True)
+            ),
+            "x": _float16_array([0.0, 1.5, -2.25, None]),
+        }
+    )
+
+    assert not _float16_enabled()
+    disabled_path = tmp_path / "f16_disabled"
+    with pytest.raises(DeltaError):
+        write_deltalake(disabled_path, table)
+
+    if not _FLOAT16_IN_DEV:
+        with pytest.raises(RuntimeError, match="float16-in-dev"):
+            enable_float16()
+        return
+
+    enabled_path = tmp_path / "f16_enabled"
+    enable_float16()
+    try:
+        assert _float16_enabled()
+        write_deltalake(enabled_path, table)
+
+        dt = DeltaTable(enabled_path)
+        protocol = dt.protocol()
+        assert protocol.min_reader_version == 3
+        assert protocol.min_writer_version == 7
+        assert protocol.reader_features == ["float16-dev"]
+        assert protocol.writer_features == ["float16-dev"]
+
+        result = (
+            QueryBuilder()
+            .register("tbl", dt)
+            .execute("SELECT * FROM tbl ORDER BY id")
+            .read_all()
+        )
+        assert result == table
+        assert dt.scan().read_all() == table
+
+        add_actions = dt.get_add_actions(flatten=True)
+        assert add_actions["min.x"].to_pylist() == [-2.25]
+        assert add_actions["max.x"].to_pylist() == [1.5]
+        assert add_actions["null_count.x"].to_pylist() == [1]
+    finally:
+        _disable_float16()
+
+    # Once disabled again, reading and writing the existing float16-dev table fail.
+    assert not _float16_enabled()
+    dt = DeltaTable(enabled_path)
+    with pytest.raises(DeltaError, match="Float16Dev"):
+        dt.scan().read_all()
+    with pytest.raises(DeltaError, match="Float16Dev"):
+        write_deltalake(enabled_path, table, mode="append")
+
+
+@pytest.mark.usefixtures("float16_enabled")
+def test_float16_partitioned_roundtrip(tmp_path: pathlib.Path):
+    table = Table(
+        {
+            "id": Array([0, 1, 2], ArrowField("id", DataType.int32(), nullable=True)),
+            "p": _float16_array([-2.25, 0.0, 1.5]),
+        }
+    )
+    write_deltalake(tmp_path, table, partition_by=["p"])
+
+    dt = DeltaTable(tmp_path)
+    result = (
+        QueryBuilder()
+        .register("tbl", dt)
+        .execute("SELECT * FROM tbl ORDER BY id")
+        .read_all()
+    )
+    assert result == table
+
+
+@pytest.mark.pyarrow
+def test_float16_pyarrow_dataset(tmp_path: pathlib.Path):
+    """Verify pyarrow dataset protocol gating and float16 partition scalar conversion."""
+    import pyarrow as pa
+
+    if not _FLOAT16_IN_DEV:
+        pytest.skip("Rust library built without float16-in-dev support")
+
+    table = pa.table(
+        {
+            "id": pa.array([0, 1, 2], pa.int32()),
+            "p": pa.array([-2.25, 0.0, 1.5], pa.float16()),
+        }
+    )
+    enable_float16()
+    try:
+        write_deltalake(tmp_path, table, partition_by=["p"])
+        dt = DeltaTable(tmp_path)
+        assert dt.to_pyarrow_dataset().to_table().sort_by("id") == table
+    finally:
+        _disable_float16()
+
+    dt = DeltaTable(tmp_path)
+    with pytest.raises(DeltaProtocolError, match="float16-dev"):
+        dt.to_pyarrow_dataset()
+
+
+def _assert_write_float16_nested(tmp_path: pathlib.Path, table, expected):
+    write_deltalake(tmp_path, table)
+
+    dt = DeltaTable(tmp_path)
+    protocol = dt.protocol()
+    assert protocol.min_reader_version == 3
+    assert protocol.min_writer_version == 7
+    assert protocol.reader_features == ["float16-dev"]
+    assert protocol.writer_features == ["float16-dev"]
+    result = dt.scan().read_all()
+    assert result["x"].to_pylist() == expected
+
+
+@pytest.mark.usefixtures("float16_enabled")
+@pytest.mark.parametrize(
+    "table,expected",
+    [
+        pytest.param(
+            Table(
+                {
+                    "x": list_array(
+                        Array([0, 2], DataType.int32()),
+                        _float16_array([1.5, -2.25]),
+                    )
+                }
+            ),
+            [[1.5, -2.25]],
+            id="list",
+        ),
+        pytest.param(
+            Table(
+                {
+                    "x": struct_array(
+                        [_float16_array([1.5])],
+                        fields=[ArrowField("foo", DataType.float16())],
+                    )
+                }
+            ),
+            [{"foo": 1.5}],
+            id="struct",
+        ),
+    ],
+)
+def test_write_float16_nested(tmp_path: pathlib.Path, table: Table, expected):
+    _assert_write_float16_nested(tmp_path, table, expected)
+
+
+@pytest.mark.pyarrow
+@pytest.mark.usefixtures("float16_enabled")
+def test_write_float16_map(tmp_path: pathlib.Path):
+    import pyarrow as pa
+
+    table = pa.table(
+        {"x": pa.array([[("k", 1.5)]], pa.map_(pa.string(), pa.float16()))}
+    )
+    _assert_write_float16_nested(tmp_path, table, [[("k", 1.5)]])
 
 
 @pytest.mark.parametrize("mode", ["append", "overwrite"])

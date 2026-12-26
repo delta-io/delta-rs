@@ -2595,6 +2595,8 @@ fn scalar_to_py<'py>(value: &Scalar, py_date: &Bound<'py, PyAny>) -> PyResult<Bo
         Short(val) => val.into_py_any(py)?,
         Integer(val) => val.into_py_any(py)?,
         Long(val) => val.into_py_any(py)?,
+        #[cfg(feature = "float16-in-dev")]
+        Float16(val) => val.to_f64().into_py_any(py)?,
         Float(val) => val.into_py_any(py)?,
         Double(val) => val.into_py_any(py)?,
         Timestamp(_) => {
@@ -3458,6 +3460,13 @@ fn _set_cast_nanos_timestamps_to_micros(cast: bool) {
     deltalake::schema::cast::set_cast_nanos_timestamps_to_micros(cast);
 }
 
+/// Enable or disable experimental float16 support at runtime.
+#[cfg(feature = "float16-in-dev")]
+#[pyfunction]
+fn _set_float16_enabled(enabled: bool) {
+    deltalake::kernel::transaction::set_float16_enabled(enabled);
+}
+
 #[pymodule(gil_used = true)]
 // module name need to match project name
 fn _internal(m: &Bound<'_, PyModule>) -> PyResult<()> {
@@ -3523,6 +3532,15 @@ fn _internal(m: &Bound<'_, PyModule>) -> PyResult<()> {
             _set_cast_nanos_timestamps_to_micros,
             m
         )?)?;
+    }
+
+    m.add("_FLOAT16_IN_DEV", cfg!(feature = "float16-in-dev"))?;
+    #[cfg(feature = "float16-in-dev")]
+    {
+        // Default is disabled at runtime until `enable_float16()` is called,
+        // since float16 support is experimental.
+        _set_float16_enabled(false);
+        m.add_function(pyo3::wrap_pyfunction!(_set_float16_enabled, m)?)?;
     }
 
     Ok(())
