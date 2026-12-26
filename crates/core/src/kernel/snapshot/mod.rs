@@ -1245,6 +1245,20 @@ pub(crate) struct MaterializedFiles {
     pub(crate) scope: MaterializedFilesScope,
     pub(crate) existing_predicate: Option<PredicateRef>,
     pub(crate) batches: Arc<[RecordBatch]>,
+    #[cfg(feature = "datafusion")]
+    row_by_path: RowByPath,
+}
+
+#[cfg(feature = "datafusion")]
+#[derive(Debug, Clone, Default)]
+struct RowByPath(std::sync::OnceLock<std::collections::HashMap<String, (usize, usize)>>);
+
+// The map comes from `batches`, so it does not change equality.
+#[cfg(feature = "datafusion")]
+impl PartialEq for RowByPath {
+    fn eq(&self, _other: &Self) -> bool {
+        true
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -1327,7 +1341,27 @@ impl MaterializedFiles {
             scope: MaterializedFilesScope::FullTable,
             existing_predicate: None,
             batches: batches.into(),
+            #[cfg(feature = "datafusion")]
+            row_by_path: RowByPath::default(),
         }
+    }
+
+    /// The (batch, row) position of each file in `batches`, by decoded path, as in
+    /// `Add::path`. The first call builds the map.
+    #[cfg(feature = "datafusion")]
+    pub(crate) fn row_by_path(&self) -> &std::collections::HashMap<String, (usize, usize)> {
+        self.row_by_path.0.get_or_init(|| {
+            self.batches
+                .iter()
+                .enumerate()
+                .flat_map(|(batch_index, batch)| {
+                    (0..batch.num_rows()).map(move |row| {
+                        let path = LogicalFileView::new(batch.clone(), row).path().into_owned();
+                        (path, (batch_index, row))
+                    })
+                })
+                .collect()
+        })
     }
 
     fn is_cache_for(&self, snapshot: &Snapshot) -> bool {
