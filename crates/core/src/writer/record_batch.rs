@@ -18,7 +18,10 @@ use parquet::file::properties::WriterProperties;
 use tracing::log::*;
 
 use super::window::{SinkFactory, WriteWindow};
-use super::{DeltaWriter, DeltaWriterError, WriteMode, ensure_legacy_writer_supports_table};
+use super::{
+    DeltaWriter, DeltaWriterError, WriteMode, ensure_legacy_writer_supports_properties,
+    ensure_legacy_writer_supports_table,
+};
 use crate::DeltaTable;
 use crate::datafile::writer::ArrowWriterOptions;
 use crate::datafile::{DeltaWriterProperties, WriterStatsConfig};
@@ -147,15 +150,18 @@ impl RecordBatchWriter {
         ))
     }
 
-    /// Creates a [`RecordBatchWriter`] to write data to an [`BlindDeltaTable`].
+    /// Creates a [`RecordBatchWriter`] to write data to a [`BlindDeltaTable`].
     ///
     /// This is optimized for append-only writes where file statistics are not needed
-    /// during table loading.
+    /// during table loading. Like [`Self::for_table`] and [`Self::try_new_checked`], it
+    /// rejects tables with column mapping enabled.
     ///
-    /// [`BlindDeltaTable`]: crate::table::AppendableDeltaTable
+    /// [`BlindDeltaTable`]: crate::table::BlindDeltaTable
     pub fn for_blind_appends(
         table: &crate::table::BlindDeltaTable,
     ) -> Result<Self, DeltaTableError> {
+        ensure_legacy_writer_supports_properties(table.table_properties(), "RecordBatchWriter")?;
+
         let metadata = table.metadata();
         let arrow_schema: ArrowSchema = (&metadata.parse_schema()?).try_into_arrow()?;
         let arrow_schema_ref = Arc::new(arrow_schema);
