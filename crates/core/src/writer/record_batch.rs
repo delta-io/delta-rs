@@ -1419,6 +1419,45 @@ mod tests {
         }
     }
 
+    /// The writer does not map logical column names to physical names, so it must reject the
+    /// table instead of writing files that readers cannot match to the schema.
+    #[rstest::rstest]
+    #[case::name("name", true)]
+    #[case::id("id", true)]
+    #[case::none("none", false)]
+    #[tokio::test]
+    async fn test_for_blind_appends_rejects_column_mapping(
+        #[case] mode: &str,
+        #[case] rejected: bool,
+    ) {
+        let table = DeltaTable::new_in_memory()
+            .create()
+            .with_columns(get_delta_schema().fields().cloned())
+            .with_configuration([
+                ("delta.minReaderVersion", Some("3")),
+                ("delta.minWriterVersion", Some("7")),
+                ("delta.columnMapping.mode", Some(mode)),
+            ])
+            .await
+            .unwrap();
+        let blind = crate::BlindDeltaTable::try_new_with_log_store(table.log_store())
+            .await
+            .unwrap();
+
+        let result = RecordBatchWriter::for_blind_appends(&blind);
+        if rejected {
+            assert!(
+                matches!(
+                    result,
+                    Err(DeltaTableError::UnsupportedColumnMapping { .. })
+                ),
+                "{result:?}"
+            );
+        } else {
+            result.unwrap();
+        }
+    }
+
     // The following sets of tests are related to #1386 and mergeSchema support
     // <https://github.com/delta-io/delta-rs/issues/1386>
     #[cfg(feature = "datafusion")]
