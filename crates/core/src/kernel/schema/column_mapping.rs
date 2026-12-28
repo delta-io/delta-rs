@@ -1,23 +1,52 @@
-//! Column mapping annotations for schemas that replace or extend a table schema
+//! Column mapping annotations of table schemas
+
+use std::borrow::Cow;
 
 use delta_kernel::table_features::{
     ColumnMappingMode, assign_column_mapping_metadata, find_max_column_id_in_schema,
     validate_schema_column_mapping,
 };
+use delta_kernel::transforms::{SchemaTransform, transform_output_type};
 
 use super::{ArrayType, ColumnMetadataKey, DataType, MapType, StructField, StructType};
 use crate::DeltaResult;
 
+/// Every annotation that only means something on a column-mapped table.
+const COLUMN_MAPPING_KEYS: [ColumnMetadataKey; 5] = [
+    ColumnMetadataKey::ColumnMappingId,
+    ColumnMetadataKey::ColumnMappingPhysicalName,
+    ColumnMetadataKey::ColumnMappingNestedIds,
+    ColumnMetadataKey::ParquetFieldId,
+    ColumnMetadataKey::ParquetFieldNestedIds,
+];
+
+/// The annotations that are stored in the table schema.
 const ASSIGNED_KEYS: [ColumnMetadataKey; 3] = [
     ColumnMetadataKey::ColumnMappingId,
     ColumnMetadataKey::ColumnMappingPhysicalName,
     ColumnMetadataKey::ColumnMappingNestedIds,
 ];
 
-const FIELD_ID_KEYS: [ColumnMetadataKey; 2] = [
-    ColumnMetadataKey::ParquetFieldId,
-    ColumnMetadataKey::ParquetFieldNestedIds,
-];
+struct DropColumnMappingMetadata;
+
+impl<'a> SchemaTransform<'a> for DropColumnMappingMetadata {
+    transform_output_type!(|'a, T| Cow<'a, T>);
+
+    fn transform_struct_field(&mut self, field: &'a StructField) -> Cow<'a, StructField> {
+        let mut field = self.recurse_into_struct_field(field).into_owned();
+        for key in &COLUMN_MAPPING_KEYS {
+            field.metadata.remove(key.as_ref());
+        }
+        Cow::Owned(field)
+    }
+}
+
+/// Removes the column mapping annotations from every field, nested fields included.
+pub(crate) fn drop_column_mapping_metadata(schema: &StructType) -> StructType {
+    DropColumnMappingMetadata
+        .transform_struct(schema)
+        .into_owned()
+}
 
 /// Which fields of the current table schema hand their column id and physical name to the field
 /// with the same path in the new schema.
@@ -87,7 +116,7 @@ fn reuse_field(
     reuse: ColumnMappingReuse,
 ) -> DeltaResult<StructField> {
     let mut new_field = field.clone();
-    for key in ASSIGNED_KEYS.iter().chain(&FIELD_ID_KEYS) {
+    for key in &COLUMN_MAPPING_KEYS {
         new_field.metadata.remove(key.as_ref());
     }
     new_field.data_type = reuse_type(

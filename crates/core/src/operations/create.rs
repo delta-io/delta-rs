@@ -10,10 +10,12 @@ use futures::future::BoxFuture;
 use serde_json::Value;
 
 use crate::errors::{DeltaResult, DeltaTableError};
-use crate::kernel::schema::column_mapping::assign_missing_column_mapping;
+use crate::kernel::schema::column_mapping::{
+    assign_missing_column_mapping, drop_column_mapping_metadata,
+};
 use crate::kernel::transaction::{CommitBuilder, CommitProperties, TableReference};
 use crate::kernel::{Action, DataType, MetadataExt, ProtocolExt as _, StructField, StructType};
-use crate::kernel::{ProtocolInner, drop_column_mapping_metadata, new_metadata};
+use crate::kernel::{ProtocolInner, new_metadata};
 use crate::logstore::LogStoreRef;
 use crate::logstore::with_operation;
 use crate::parquet_utils::validate_format_options;
