@@ -212,6 +212,20 @@ pub struct Snapshot {
     materialized_files: Option<Arc<MaterializedFiles>>,
 }
 
+/// Whether `error` reports that no Delta table exists at the table root.
+///
+/// Kernel reports a missing table as `DELTA_PATH_DOES_NOT_EXIST` with `EmptyLog` as its source,
+/// or as a bare `EmptyLog` when a target version is set.
+fn is_missing_table(error: &delta_kernel::Error) -> bool {
+    match error {
+        delta_kernel::Error::Kernel(delta_kernel::KernelError::EmptyLog) => true,
+        delta_kernel::Error::Delta(delta) => {
+            delta.condition() == delta_kernel::DeltaErrorCondition::DeltaPathDoesNotExist
+        }
+        _ => false,
+    }
+}
+
 impl Snapshot {
     /// Build a snapshot of the table at `table_root` using the provided kernel `engine`.
     ///
@@ -258,7 +272,7 @@ impl Snapshot {
             Ok(snapshot) => snapshot,
             Err(e) => {
                 // TODO: we should have more handling-friendly errors upstream in kernel.
-                if matches!(e, delta_kernel::KernelError::EmptyLog) {
+                if is_missing_table(&e) {
                     return Err(DeltaTableError::NotATable(e.to_string()));
                 } else {
                     return Err(e.into());
@@ -966,24 +980,29 @@ impl Snapshot {
     ///
     /// * `log_store`: The log store to use.
     /// * `limit`: The maximum number of commit infos to return (optional).
+    /// * `bounded`: Whether to skip commits newer than this snapshot's version.
     ///
     /// ## Returns
     ///
-    /// A stream of commit infos.
+    /// A stream of `(version, commit info)` pairs, newest first. The version is
+    /// taken from the commit file name, and the commit info is `None` when the
+    /// commit file has no `commitInfo` action.
     // TODO: move outer error into stream.
     pub(crate) async fn commit_infos(
         &self,
         log_store: &dyn LogStore,
         limit: Option<usize>,
-    ) -> DeltaResult<BoxStream<'_, DeltaResult<Option<CommitInfo>>>> {
+        bounded: bool,
+    ) -> DeltaResult<BoxStream<'_, DeltaResult<(Version, Option<CommitInfo>)>>> {
         let store = log_store.root_object_store();
 
         let log_root = self.table_root_path()?.join("_delta_log");
-        let start_from = if let Some(limit) = limit {
-            let v = self.version() as i64;
-            std::cmp::max(v - limit as i64 + 1, 0)
-        } else {
-            0
+        let start_from = match limit {
+            Some(limit) => self
+                .version()
+                .saturating_add(1)
+                .saturating_sub(Version::try_from(limit).unwrap_or(Version::MAX)),
+            None => 0,
         };
         let start_from = log_root
             .clone()
@@ -991,6 +1010,7 @@ impl Snapshot {
 
         let dummy_url = url::Url::parse("memory:///")
             .map_err(|e| DeltaTableError::InvalidTableLocation(format!("memory:///: {}", e)))?;
+        let snapshot_version = self.version();
         let mut commit_files = Vec::new();
         for meta in store
             .list_with_offset(Some(&log_root), &start_from)
@@ -1000,15 +1020,16 @@ impl Snapshot {
             let dummy_path = dummy_url
                 .join(meta.location.as_ref())
                 .map_err(|err| DeltaTableError::InvalidTableLocation(err.to_string()))?;
-            if let Some(parsed_path) = ParsedLogPath::try_from(dummy_path)?
+            if let Some(parsed_path) = ParsedLogPath::new(dummy_path)
                 && matches!(parsed_path.file_type, LogPathFileType::Commit)
+                && (!bounded || parsed_path.version <= snapshot_version)
             {
-                commit_files.push(meta);
+                commit_files.push((parsed_path.version, meta));
             }
         }
-        commit_files.sort_unstable_by(|a, b| b.location.cmp(&a.location));
+        commit_files.sort_unstable_by_key(|(version, _)| std::cmp::Reverse(*version));
         Ok(futures::stream::iter(commit_files)
-            .map(move |meta| {
+            .map(move |(version, meta)| {
                 let store = store.clone();
                 async move {
                     let commit_log_bytes = store.get(&meta.location).await?.bytes().await?;
@@ -1017,10 +1038,10 @@ impl Snapshot {
                     {
                         let action = result?;
                         if let Action::CommitInfo(commit_info) = action {
-                            return Ok::<_, DeltaTableError>(Some(commit_info));
+                            return Ok::<_, DeltaTableError>((version, Some(commit_info)));
                         }
                     }
-                    Ok(None)
+                    Ok((version, None))
                 }
             })
             .buffered(
@@ -1107,7 +1128,7 @@ impl Snapshot {
     /// Fetch the latest version of the provided application_id for this snapshot.
     ///
     /// Filters the txn based on the SetTransactionRetentionDuration property and lastUpdated
-    async fn application_transaction_version(
+    pub(crate) async fn application_transaction_version(
         &self,
         log_store: &dyn LogStore,
         app_id: String,
@@ -1151,10 +1172,11 @@ impl Snapshot {
         let engine = log_store.engine();
         let inner = self.inner.clone();
         let domain = domain.to_string();
-        let metadata =
-            spawn_blocking_with_span(move || inner.get_domain_metadata(&domain, engine.as_ref()))
-                .await
-                .map_err(|e| DeltaTableError::GenericError { source: e.into() })??;
+        let metadata = spawn_blocking_with_span(move || {
+            inner.reader().get_domain_metadata(&domain, engine.as_ref())
+        })
+        .await
+        .map_err(|e| DeltaTableError::GenericError { source: e.into() })??;
         Ok(metadata)
     }
 
@@ -1951,11 +1973,11 @@ mod tests {
         assert_eq!(snapshot.schema().as_ref(), &expected);
 
         let infos = snapshot
-            .commit_infos(&log_store, None)
+            .commit_infos(&log_store, None, false)
             .await?
             .try_collect::<Vec<_>>()
             .await?;
-        let infos = infos.into_iter().flatten().collect_vec();
+        let infos = infos.into_iter().filter_map(|(_, info)| info).collect_vec();
         assert_eq!(infos.len(), 5);
 
         let tombstones = snapshot
@@ -3284,13 +3306,7 @@ mod tests {
             // The parsed accessor is narrowed to the predicate-referenced columns: `day` is dropped.
             let narrowed: BTreeSet<String> = view
                 .partition_values()
-                .map(|values| {
-                    values
-                        .fields()
-                        .iter()
-                        .map(|f| f.name().to_string())
-                        .collect()
-                })
+                .map(|values| values.fields().map(|f| f.name().to_string()).collect())
                 .unwrap_or_default();
             assert!(
                 !narrowed.contains("day"),

@@ -19,6 +19,7 @@ from deltalake._internal import (
 )
 from deltalake.query import QueryBuilder
 from deltalake.schema import DataType, Field, Schema, VariantType
+from deltalake.session import SessionConfig
 from deltalake.table import DeltaTable, Metadata, TableProperty
 from deltalake.transaction import CommitProperties, PostCommitHookProperties
 from deltalake.writer import (
@@ -148,6 +149,7 @@ __all__ = [
     "PostCommitHookProperties",
     "QueryBuilder",
     "Schema",
+    "SessionConfig",
     "TableFeatures",
     "TableProperty",
     "Transaction",

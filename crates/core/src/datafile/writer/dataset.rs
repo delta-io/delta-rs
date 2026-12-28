@@ -360,7 +360,7 @@ impl DeltaDataWriter for DeltaWriter {
 
 /// Random hex (URI-safe) directory prefix of `length` chars, used to keep physical column
 /// names out of data-file paths on column-mapped tables.
-fn random_prefix(length: usize) -> String {
+pub(crate) fn random_prefix(length: usize) -> String {
     let uuid = uuid::Uuid::new_v4().simple().to_string();
     uuid[..length.min(uuid.len())].to_string()
 }

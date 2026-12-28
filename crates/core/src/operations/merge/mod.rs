@@ -82,9 +82,9 @@ use crate::delta_datafusion::physical::{MetricObserverExec, find_metric_node, ge
 use crate::delta_datafusion::planner::DeltaPlanner;
 use crate::delta_datafusion::utils::coerce_predicate_literals;
 use crate::delta_datafusion::{
-    DataFusionMixins, DeltaColumn, DeltaScanExec, DeltaScanNext, SessionFallbackPolicy,
-    SessionResolveContext, create_session, normalize_path_as_file_id, resolve_file_column_name,
-    resolve_session_state, update_datafusion_session,
+    DataFusionMixins, DeltaColumn, DeltaScanExec, DeltaScanMetaExec, DeltaScanNext,
+    SessionFallbackPolicy, SessionResolveContext, create_session, normalize_path_as_file_id,
+    resolve_file_column_name, resolve_session_state, update_datafusion_session,
 };
 use crate::delta_datafusion::{Expression, into_expr, maybe_into_expr};
 use crate::kernel::schema::cast::{merge_arrow_field, merge_arrow_schema};
@@ -1034,6 +1034,7 @@ async fn execute(
     // duplicate match of a target row would otherwise be copied out again
     let needs_duplicate_match_validation =
         !match_operations.is_empty() || !not_match_source_operations.is_empty();
+    let insert_only = !needs_duplicate_match_validation;
 
     let target_provider = {
         let mut builder = DeltaScanNext::builder()
@@ -1071,9 +1072,10 @@ async fn execute(
     let source = DataFrame::new(state.clone(), source);
     let source = source.with_column(SOURCE_COLUMN, lit(true))?;
 
-    // Not match operations imply a full scan of the target table is required
-    let enable_pushdown =
-        not_match_source_operations.is_empty() && not_match_target_operations.is_empty();
+    // Not match operations imply a full scan of the target table is required, unless the merge
+    // only inserts
+    let enable_pushdown = insert_only
+        || (not_match_source_operations.is_empty() && not_match_target_operations.is_empty());
     let target = LogicalPlan::Extension(Extension {
         node: Arc::new(MetricObserver {
             id: TARGET_COUNT_ID.into(),
@@ -1293,7 +1295,13 @@ async fn execute(
 
     let case = CaseBuilder::new(None, when_expr, then_expr, None).end()?;
 
-    let projection = join.with_column(OPERATION_COLUMN, case)?;
+    let mut projection = join.with_column(OPERATION_COLUMN, case)?;
+    if insert_only {
+        // Drop the target rows before the merge barrier buffers them. With a left anti join,
+        // DataFusion would remove the target scan, which has the metrics, if the condition is
+        // never true.
+        projection = projection.filter(col(TARGET_COLUMN).is_null())?;
+    }
 
     let mut new_columns = vec![];
     let mut merge_value_column_names = Vec::new();
@@ -1327,7 +1335,6 @@ async fn execute(
             }),
             None => TableReference::none(),
         };
-        let mut null_target_column = None;
 
         let name = delta_field.name();
         let is_generated = generated_column_names.contains(name);
@@ -1361,24 +1368,13 @@ async fn execute(
             }
             false
         } else {
-            null_target_column = Some(cast_expr(
-                lit(ScalarValue::Null).alias(name),
-                cast_type.clone(),
-                safe_cast,
-            ));
             true
         };
+        // A column the merge adds has no target value, and an insert-only merge keeps no target row
+        let null_target_column = (is_added_column || insert_only)
+            .then(|| cast_expr(lit(ScalarValue::Null), cast_type.clone(), safe_cast));
 
         for (idx, (operations, operation_type, _)) in ops.iter().enumerate() {
-            // A column the merge adds has no target value: it is null in each row that a clause
-            // does not assign it in
-            let unassigned = || {
-                if is_added_column {
-                    cast_expr(lit(ScalarValue::Null), cast_type.clone(), safe_cast)
-                } else {
-                    col(column.clone())
-                }
-            };
             // An insert has no target row, and a column that the merge adds has no target value.
             // A struct field that the clause does not set is then NULL.
             let has_current = !is_added_column && !matches!(operation_type, OperationType::Insert);
@@ -1402,7 +1398,8 @@ async fn execute(
             }
             let op: Expr = operations
                 .column_value(name, value_type, current, safe_cast)?
-                .unwrap_or_else(unassigned);
+                .or_else(|| null_target_column.clone())
+                .unwrap_or_else(|| col(column.clone()));
             // `try_cast` can't plan struct casts that add fields (DataFusion checks them with
             // arrow's `can_cast_types`), and the merged type is a superset of the target and
             // source types, so a strict cast loses nothing.
@@ -1757,6 +1754,7 @@ async fn execute(
 
     // Prefer target-branch scan metrics.
     let scan_count = find_node::<DeltaScanExec>(&target_count)
+        .or_else(|| find_node::<DeltaScanMetaExec>(&target_count))
         .or_else(|| find_node::<DeltaScanExec>(&write))
         .ok_or_else(err)?;
 
@@ -2093,13 +2091,13 @@ impl std::future::IntoFuture for MergeBuilder {
                         // Default session only (no caller session), streamed merges only: keep the
                         // source on the build side of the join. DataFusion 56 can make a small
                         // target the build side, and then the target scan reads every file before
-                        // the source's runtime predicates exist. This applies to every default
-                        // streamed merge, not only those that skip files, because skip_files is
-                        // computed later in `execute`. Documented in the commit message.
+                        // the source's runtime predicates exist. The partition thresholds alone
+                        // do not prevent size-based input swaps when both sides have statistics.
                         if this.streaming {
                             let options = state.config_mut().options_mut();
                             options.optimizer.hash_join_single_partition_threshold = 0;
                             options.optimizer.hash_join_single_partition_threshold_rows = 0;
+                            options.optimizer.join_reordering = false;
                         }
                         state
                     },
@@ -2683,6 +2681,51 @@ mod tests {
 
         let actual = get_data(&table).await;
         assert_batches_sorted_eq!(&A_AND_X_UPSERTED, &actual);
+    }
+
+    #[tokio::test]
+    async fn test_merge_streaming_source_larger_than_target_still_prunes() {
+        let schema = get_arrow_schema(&None);
+        let table = setup_table(Some(vec!["modified"])).await;
+        let table = write_data(table, &schema).await;
+
+        let mut ids = vec!["X"; 1025];
+        ids[0] = "D";
+        let source = SessionContext::new()
+            .read_batch(source_batch(
+                &schema,
+                ids,
+                vec![999; 1025],
+                vec!["2021-02-02"; 1025],
+            ))
+            .unwrap();
+        let (table, metrics) = table
+            .merge(source, col("target.id").eq(col("source.id")))
+            .with_source_alias("source")
+            .with_target_alias("target")
+            .with_streaming(true)
+            .when_matched_update(|update| update.update("value", col("source.value")))
+            .unwrap()
+            .await
+            .unwrap();
+
+        assert_eq!(metrics.num_target_rows_updated, 1);
+        assert_eq!(metrics.num_target_files_scanned, 1);
+        assert_eq!(metrics.num_target_files_skipped_during_scan, 1);
+        assert_eq!(metrics.num_target_files_removed, 1);
+        assert_batches_sorted_eq!(
+            &[
+                "+----+-------+------------+",
+                "| id | value | modified   |",
+                "+----+-------+------------+",
+                "| A  | 1     | 2021-02-01 |",
+                "| B  | 10    | 2021-02-01 |",
+                "| C  | 10    | 2021-02-02 |",
+                "| D  | 999   | 2021-02-02 |",
+                "+----+-------+------------+",
+            ],
+            &get_data(&table).await
+        );
     }
 
     #[tokio::test]
@@ -7209,6 +7252,51 @@ mod tests {
         ];
         let actual = get_data(&table).await;
         assert_batches_sorted_eq!(&expected, &actual);
+    }
+
+    /// The log has the partition values, so the MERGE opens no file, or only the files that a
+    /// streamed source doesn't skip. The test deletes all the others.
+    #[rstest]
+    #[case::in_memory_source(false, &[])]
+    #[case::streaming_source(
+        true,
+        &[("modified", crate::FilterOp::Eq, crate::FilterValue::Scalar("2021-02-01"))]
+    )]
+    #[tokio::test]
+    async fn test_merge_insert_only_does_not_open_unneeded_files(
+        #[case] streaming: bool,
+        #[case] unopened: &[(&str, crate::FilterOp, crate::FilterValue<'_>)],
+    ) {
+        use object_store::ObjectStoreExt as _;
+
+        let schema = get_arrow_schema(&None);
+        let table = setup_table(Some(vec!["modified"])).await;
+        let table = write_data(table, &schema).await;
+        for file in table.get_files_by_partitions(unopened).await.unwrap() {
+            table.object_store().delete(&file).await.unwrap();
+        }
+
+        let (_, metrics) = table
+            .merge(
+                merge_source(schema),
+                col("target.modified").eq(col("source.modified")),
+            )
+            .with_source_alias("source")
+            .with_target_alias("target")
+            .with_streaming(streaming)
+            .when_not_matched_insert(|insert| {
+                insert
+                    .set("id", col("source.id"))
+                    .set("value", col("source.value"))
+                    .set("modified", col("source.modified"))
+            })
+            .unwrap()
+            .await
+            .unwrap();
+
+        assert_eq!(metrics.num_target_rows_inserted, 2);
+        assert_eq!(metrics.num_target_files_scanned, 1);
+        assert_eq!(metrics.num_target_files_skipped_during_scan, 1);
     }
 
     #[tokio::test]

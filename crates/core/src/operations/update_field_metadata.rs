@@ -1,6 +1,7 @@
 //! Update metadata on a field in a schema
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use delta_kernel::schema::{MetadataValue, StructType};
 use futures::future::BoxFuture;
@@ -9,8 +10,7 @@ use itertools::Itertools;
 use crate::DeltaTable;
 use crate::kernel::transaction::CommitProperties;
 use crate::kernel::{
-    Action, EagerSnapshot, MetadataExt as _, ProtocolExt as _, SnapshotMetadataRef,
-    resolve_snapshot,
+    Action, EagerSnapshot, ProtocolExt as _, SnapshotMetadataRef, resolve_snapshot,
 };
 use crate::logstore::LogStoreRef;
 use crate::operations::commit_actions_in_scope;
@@ -88,7 +88,7 @@ fn plan_update_field_metadata_actions(
     metadata_update.into_iter().for_each(|(key, value)| {
         field
             .metadata
-            .entry(key)
+            .entry(key.into())
             .and_modify(|meta| {
                 *meta = value.clone();
             })
@@ -113,7 +113,7 @@ fn plan_update_field_metadata_actions(
         fields: updated_table_schema.fields().cloned().collect_vec(),
     };
 
-    metadata = metadata.with_schema(&updated_table_schema)?;
+    metadata = metadata.with_schema(Arc::new(updated_table_schema))?;
 
     let mut actions = vec![metadata.into()];
 

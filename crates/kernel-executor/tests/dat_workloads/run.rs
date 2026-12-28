@@ -66,8 +66,11 @@ fn read(root: &Url, spec: &ReadSpec, engine: Arc<dyn Engine>) -> DeltaResult<Out
     if let Some(columns) = &spec.columns {
         scan = scan.with_schema(schema.project(columns)?);
     }
-    let scan = scan.with_predicate(predicate.clone()).build()?;
-    rows(scan.execute(engine)?, predicate.as_deref())
+    let scan = kernel(scan.with_predicate(predicate.clone()).build())?;
+    rows(
+        kernel(scan.execute(engine))?.map(kernel),
+        predicate.as_deref(),
+    )
 }
 
 fn snapshot(root: &Url, at: &TimeTravel, engine: &dyn Engine) -> DeltaResult<Outcome> {
@@ -81,18 +84,23 @@ fn snapshot(root: &Url, at: &TimeTravel, engine: &dyn Engine) -> DeltaResult<Out
 }
 
 fn cdf(root: &Url, spec: &CdfSpec, engine: Arc<dyn Engine>) -> DeltaResult<Outcome> {
-    let changes = TableChanges::try_new(
+    let changes = kernel(TableChanges::try_new(
         root.clone(),
         engine.as_ref(),
         spec.start_version,
         spec.end_version,
-    )?;
+    ))?;
     let predicate = parse(spec.predicate.as_deref(), changes.schema())?;
-    let scan = Arc::new(changes)
-        .scan_builder()
-        .with_predicate(predicate.clone())
-        .build()?;
-    rows(scan.execute(engine)?, predicate.as_deref())
+    let scan = kernel(
+        Arc::new(changes)
+            .scan_builder()
+            .with_predicate(predicate.clone())
+            .build(),
+    )?;
+    rows(
+        kernel(scan.execute(engine))?.map(kernel),
+        predicate.as_deref(),
+    )
 }
 
 fn build_snapshot(root: &Url, at: &TimeTravel, engine: &dyn Engine) -> DeltaResult<SnapshotRef> {
@@ -103,7 +111,7 @@ fn build_snapshot(root: &Url, at: &TimeTravel, engine: &dyn Engine) -> DeltaResu
         ),
         (None, Some(timestamp)) => {
             let millis = string_to_timestamp_nanos(timestamp)? / 1_000_000;
-            let latest = Snapshot::builder_for(root.clone()).build(engine)?;
+            let latest = kernel(Snapshot::builder_for(root.clone()).build(engine))?;
             let commit =
                 latest_version_as_of(&latest, engine, millis, HistoryCommitType::Recreatable)?;
             Some(commit.version)
@@ -114,7 +122,15 @@ fn build_snapshot(root: &Url, at: &TimeTravel, engine: &dyn Engine) -> DeltaResu
     if let Some(version) = version {
         builder = builder.at_version(version);
     }
-    builder.build(engine)
+    kernel(builder.build(engine))
+}
+
+/// Narrows a kernel `Error` to the `KernelError` this harness reports.
+fn kernel<T>(result: delta_kernel::Result<T>) -> DeltaResult<T> {
+    result.map_err(|err| match err {
+        delta_kernel::Error::Kernel(err) => err,
+        other => KernelError::generic(other.to_string()),
+    })
 }
 
 fn parse(predicate: Option<&str>, schema: &Schema) -> DeltaResult<Option<Arc<Predicate>>> {

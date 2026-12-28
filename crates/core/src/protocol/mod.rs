@@ -399,6 +399,13 @@ pub enum DeltaOperation {
         /// The name of the column whose `NOT NULL` constraint was dropped
         column: StructField,
     },
+    /// Drop one or more columns from the table schema
+    #[serde(rename_all = "camelCase")]
+    DropColumns {
+        /// The names of the columns, or the paths of the nested fields, that were removed from
+        /// the schema
+        columns: Vec<String>,
+    },
 }
 
 impl DeltaOperation {
@@ -430,6 +437,7 @@ impl DeltaOperation {
             DeltaOperation::UpdateFieldMetadata { .. } => "UPDATE FIELD METADATA",
             DeltaOperation::UpdateTableMetadata { .. } => "UPDATE TABLE METADATA",
             DeltaOperation::DropColumnNotNull { .. } => "CHANGE COLUMN",
+            DeltaOperation::DropColumns { .. } => "DROP COLUMNS",
         }
     }
 
@@ -458,6 +466,7 @@ impl DeltaOperation {
             | Self::UpdateFieldMetadata { .. }
             | Self::UpdateTableMetadata { .. }
             | Self::DropColumnNotNull { .. }
+            | Self::DropColumns { .. }
             | Self::SetTableProperties { .. }
             | Self::AddColumn { .. }
             | Self::AddFeature { .. }
@@ -507,6 +516,16 @@ impl DeltaOperation {
             Self::Merge { predicate, .. } if predicate.is_none() => true,
             // Validates every existing row against the new constraint
             Self::AddConstraint { .. } => true,
+            // Removes every file of the table it read, so a file added concurrently must conflict
+            Self::Write {
+                mode: SaveMode::Overwrite,
+                predicate: None,
+                ..
+            }
+            | Self::Create {
+                mode: SaveMode::Overwrite,
+                ..
+            } => true,
             // A DELETE or UPDATE without a predicate reads the whole table, so it must
             // conflict with any concurrent data change (matching delta-spark's behavior).
             Self::Delete { predicate, .. } | Self::Update { predicate, .. }

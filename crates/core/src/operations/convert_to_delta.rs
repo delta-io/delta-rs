@@ -703,7 +703,6 @@ mod tests {
                     return Vec::new();
                 };
                 vals.fields()
-                    .iter()
                     .zip(vals.values().iter())
                     .map(|(k, v)| (k.name().to_string(), v.clone()))
                     .collect::<Vec<_>>()

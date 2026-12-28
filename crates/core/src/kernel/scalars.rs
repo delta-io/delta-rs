@@ -1,5 +1,6 @@
 //! Auxiliary methods for dealing with kernel scalars
 use std::cmp::Ordering;
+use std::sync::Arc;
 
 use arrow::{array::AsArray, datatypes::UInt16Type};
 use arrow_array::Array;
@@ -8,7 +9,7 @@ use chrono::{DateTime, TimeZone, Utc};
 use delta_kernel::{
     engine::arrow_conversion::TryIntoKernel as _,
     expressions::{Scalar, StructData},
-    schema::StructField,
+    schema::{StructField, StructType},
 };
 use percent_encoding_rfc3986::{AsciiSet, CONTROLS, utf8_percent_encode};
 use serde_json::Value;
@@ -279,7 +280,8 @@ impl ScalarExt for Scalar {
                     })
                     .collect::<Option<Vec<_>>>()?;
                 Some(Self::Struct(
-                    StructData::try_new(struct_fields, values).ok()?,
+                    StructData::try_new(Arc::new(StructType::try_new(struct_fields).ok()?), values)
+                        .ok()?,
                 ))
             }
             Dictionary(kt, dt) if matches!(kt.as_ref(), UInt16) => {
@@ -378,7 +380,7 @@ impl ScalarExt for Scalar {
             Self::Null(_) => Value::Null,
             Self::Struct(struct_data) => {
                 let mut result = serde_json::Map::new();
-                for (field, value) in struct_data.fields().iter().zip(struct_data.values().iter()) {
+                for (field, value) in struct_data.fields().zip(struct_data.values().iter()) {
                     result.insert(field.name.clone(), value.to_json());
                 }
                 Value::Object(result)
@@ -973,7 +975,8 @@ mod tests {
         let values = vec![Scalar::String("Alice".to_string()), Scalar::Integer(30)];
 
         // Create struct data
-        let struct_data = StructData::try_new(fields, values).unwrap();
+        let struct_data =
+            StructData::try_new(Arc::new(StructType::try_new(fields).unwrap()), values).unwrap();
         let scalar = Scalar::Struct(struct_data);
 
         // Test JSON conversion

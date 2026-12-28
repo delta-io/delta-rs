@@ -270,13 +270,11 @@ async fn test_checkpoint_protection_read_write() -> TestResult {
     let protocol = table.snapshot()?.protocol();
     assert_eq!(protocol.min_reader_version(), 1);
     assert_eq!(protocol.min_writer_version(), 7);
-    // The kernel does not have a named variant for this feature yet, so it is
-    // surfaced as `TableFeature::Unknown("checkpointProtection")`. `as_ref()` on
-    // such a variant returns the variant name, not the payload, so compare via Debug.
+    // Kernel has a named `TableFeature::CheckpointProtection` variant, so compare its Debug name.
     assert!(
         protocol.writer_features().is_some_and(|features| features
             .iter()
-            .any(|f| format!("{:?}", f) == "Unknown(\"checkpointProtection\")")),
+            .any(|f| format!("{:?}", f) == "CheckpointProtection")),
         "fixture should carry checkpointProtection in its writer features: {:?}",
         protocol.writer_features()
     );
@@ -316,7 +314,7 @@ async fn test_checkpoint_protection_read_write() -> TestResult {
     assert!(
         protocol.writer_features().is_some_and(|features| features
             .iter()
-            .any(|f| format!("{:?}", f) == "Unknown(\"checkpointProtection\")")),
+            .any(|f| format!("{:?}", f) == "CheckpointProtection")),
         "checkpointProtection should still be in the writer features after appending: {:?}",
         protocol.writer_features()
     );
@@ -431,7 +429,7 @@ async fn test_checkpoint_protection_old_version_does_not_bypass_constraint() -> 
             .writer_features()
             .is_some_and(|features| features
                 .iter()
-                .any(|f| format!("{:?}", f) == "Unknown(\"checkpointProtection\")")),
+                .any(|f| format!("{:?}", f) == "CheckpointProtection")),
         "checkpointProtection must still be in the latest-version writer features: {:?}",
         proto_latest.writer_features()
     );

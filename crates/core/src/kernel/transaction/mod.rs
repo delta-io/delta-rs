@@ -845,7 +845,7 @@ impl<'a> IntoFuture for PreparedCommit<'a> {
         let this = self;
 
         Box::pin(async move {
-            let commit_or_bytes = this.commit_or_bytes;
+            let mut commit_or_bytes = this.commit_or_bytes;
             let committer = this.committer;
             let log_store = this.log_store;
             let mut data = this.data;
@@ -865,7 +865,19 @@ impl<'a> IntoFuture for PreparedCommit<'a> {
                     table_data.eager_snapshot().clone()
                 } else {
                     debug!("committing initial table version 0");
-                    match committer.commit(0, commit_or_bytes.clone()).await {
+                    let mut response = committer.commit(0, commit_or_bytes.clone()).await;
+                    // A conditional put may have succeeded before its response was lost.
+                    // Check for our own commit before handling a competing creator.
+                    if matches!(
+                        response,
+                        Ok(CommitResponse::Conflict { .. })
+                            | Err(TransactionError::VersionAlreadyExists(_))
+                    ) && let CommitOrBytes::LogBytes(bytes) = &commit_or_bytes
+                        && log_store.read_commit_entry(0).await?.as_ref() == Some(bytes)
+                    {
+                        response = Ok(CommitResponse::Committed);
+                    }
+                    match response {
                         Ok(CommitResponse::Committed) => {
                             return Ok(PostCommit {
                                 version: 0,
@@ -1016,20 +1028,18 @@ impl<'a> IntoFuture for PreparedCommit<'a> {
                             .await?;
                         let changed = data.update_commit_info(current_retries, prev_ict);
 
-                        let payload = match &commit_or_bytes {
-                            CommitOrBytes::LogBytes(_) => {
-                                CommitOrBytes::LogBytes(data.get_bytes()?)
-                            }
-                            CommitOrBytes::TmpCommit(path) => {
-                                if changed {
+                        if changed {
+                            match &mut commit_or_bytes {
+                                CommitOrBytes::LogBytes(bytes) => *bytes = data.get_bytes()?,
+                                CommitOrBytes::TmpCommit(path) => {
                                     log_store
                                         .object_store()
                                         .put(path, data.get_bytes()?.into())
                                         .await?;
                                 }
-                                commit_or_bytes.clone()
                             }
-                        };
+                        }
+                        let payload = commit_or_bytes.clone();
 
                         let sent_bytes = match &payload {
                             CommitOrBytes::LogBytes(bytes) => Some(bytes.clone()),
@@ -1651,6 +1661,41 @@ mod tests {
         assert!(!info.info.contains_key("userName"));
         assert!(!info.info.contains_key("readVersion"));
         assert!(!info.info.contains_key("isBlindAppend"));
+    }
+
+    #[cfg(feature = "datafusion")]
+    #[tokio::test]
+    async fn concurrent_create_recognizes_its_own_lost_commit_response() {
+        let store = Arc::new(LostResponseStore::default());
+        let url = Url::parse("memory:///lost_create").unwrap();
+        let table = crate::DeltaTableBuilder::from_url(url.clone())
+            .unwrap()
+            .with_storage_backend(store.clone(), url)
+            .build()
+            .unwrap();
+        store
+            .lose_next_create
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+
+        let table = table
+            .write(vec![get_record_batch(None, false)])
+            .await
+            .unwrap();
+        assert_eq!(
+            store.lost_responses(),
+            vec![Path::from(
+                "lost_create/_delta_log/00000000000000000000.json"
+            )]
+        );
+        assert_eq!(table.version(), Some(0));
+        assert!(
+            table
+                .log_store()
+                .read_commit_entry(1)
+                .await
+                .unwrap()
+                .is_none()
+        );
     }
 
     /// Creates a table on a store that loses the response of the next commit put.

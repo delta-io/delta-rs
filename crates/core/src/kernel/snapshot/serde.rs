@@ -408,40 +408,24 @@ impl<'de> Visitor<'de> for SnapshotVisitor {
 
         let ascending_commit_files = ascending_commit_files
             .into_iter()
-            .filter_map(|meta| {
-                ParsedLogPath::try_from(meta.into_kernel())
-                    .map_err(de::Error::custom)
-                    .transpose()
-            })
-            .collect::<Result<Vec<ParsedLogPath>, _>>()?;
+            .filter_map(|meta| ParsedLogPath::new(meta.into_kernel()))
+            .collect::<Vec<ParsedLogPath>>();
 
         let ascending_compaction_files = ascending_compaction_files
             .into_iter()
-            .filter_map(|meta| {
-                ParsedLogPath::try_from(meta.into_kernel())
-                    .map_err(de::Error::custom)
-                    .transpose()
-            })
-            .collect::<Result<Vec<ParsedLogPath>, _>>()?;
+            .filter_map(|meta| ParsedLogPath::new(meta.into_kernel()))
+            .collect::<Vec<ParsedLogPath>>();
 
         let checkpoint_parts = checkpoint_parts
             .into_iter()
-            .filter_map(|meta| {
-                ParsedLogPath::try_from(meta.into_kernel())
-                    .map_err(de::Error::custom)
-                    .transpose()
-            })
-            .collect::<Result<Vec<ParsedLogPath>, _>>()?;
+            .filter_map(|meta| ParsedLogPath::new(meta.into_kernel()))
+            .collect::<Vec<ParsedLogPath>>();
 
-        let latest_crc_file = latest_crc_file
-            .map(|meta| ParsedLogPath::try_from(meta.into_kernel()).map_err(de::Error::custom))
-            .transpose()?
-            .flatten();
+        let latest_crc_file =
+            latest_crc_file.and_then(|meta| ParsedLogPath::new(meta.into_kernel()));
 
-        let latest_commit_file = latest_commit_file
-            .map(|meta| ParsedLogPath::try_from(meta.into_kernel()).map_err(de::Error::custom))
-            .transpose()?
-            .flatten();
+        let latest_commit_file =
+            latest_commit_file.and_then(|meta| ParsedLogPath::new(meta.into_kernel()));
 
         let listed_log_files = LogSegmentFiles {
             ascending_commit_files,

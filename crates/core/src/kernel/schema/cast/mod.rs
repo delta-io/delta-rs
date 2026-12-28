@@ -477,9 +477,10 @@ mod tests {
         assert_eq!(fields.len(), 1);
         let delta_type = fields[0].data_type();
         assert_eq!(delta_type, &DeltaDataType::STRING);
-        let mut expected_meta = HashMap::new();
-        expected_meta.insert("a".to_string(), MetadataValue::String("a1".to_string()));
-        expected_meta.insert("b".to_string(), MetadataValue::String("b2".to_string()));
+        let mut expected_meta: HashMap<delta_kernel::schema::MetadataKey, MetadataValue> =
+            HashMap::new();
+        expected_meta.insert("a".into(), MetadataValue::String("a1".to_string()));
+        expected_meta.insert("b".into(), MetadataValue::String("b2".to_string()));
         assert_eq!(fields[0].metadata(), &expected_meta);
     }
 

@@ -56,7 +56,11 @@
 //!   instead of Rust TLS implementation.
 //! - `datafusion` - enable the `datafusion::datasource::TableProvider` trait implementation
 //!   for Delta Tables, allowing them to be queried using [DataFusion](https://github.com/apache/arrow-datafusion).
+//!   DataFusion is built with `default-features = false`. Parquet, SQL, and the expression
+//!   packages this crate uses are enabled; `compression` (liblzma, bzip2) is not.
 //! - `datafusion-ext` - DEPRECATED: alias for `datafusion` feature.
+//! - `compression` - enable DataFusion's file compression codecs (gzip, bzip2, xz, zstd),
+//!   including liblzma. Not required to read or write Parquet.
 //!
 //! # Querying Delta Tables with Datafusion
 //!
@@ -115,7 +119,7 @@ pub use self::schema::partitions::*;
 pub use self::schema::*;
 pub use self::table::builder::{DeltaTableBuilder, DeltaVersion, ensure_table_uri};
 pub use self::table::config::TableProperty;
-pub use self::table::{BlindDeltaTable, DeltaTable};
+pub use self::table::{BlindCommitOptions, BlindDeltaTable, DeltaTable};
 pub use object_store::{Error as ObjectStoreError, ObjectMeta, ObjectStore, path::Path};
 
 pub use protocol::checkpoints;
