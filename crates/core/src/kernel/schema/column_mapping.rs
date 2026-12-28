@@ -44,10 +44,24 @@ pub(crate) fn assign_column_mapping(
     reuse: ColumnMappingReuse,
 ) -> DeltaResult<(StructType, i64)> {
     let schema = reuse_struct(schema, Some(current), reuse)?;
-    let mut max_id = find_max_column_id_in_schema(current)
+    let max_column_id = find_max_column_id_in_schema(current).max(max_column_id);
+    assign_missing_column_mapping(&schema, max_column_id, mode)
+}
+
+/// Gives every field of `schema` that has no column id or physical name a new one.
+///
+/// The fields that are annotated keep their annotations. New column ids are counted from the
+/// larger of `max_column_id` and the ids in `schema`. Returns the schema with the new
+/// `delta.columnMapping.maxColumnId`.
+pub(crate) fn assign_missing_column_mapping(
+    schema: &StructType,
+    max_column_id: Option<i64>,
+    mode: ColumnMappingMode,
+) -> DeltaResult<(StructType, i64)> {
+    let mut max_id = find_max_column_id_in_schema(schema)
         .max(max_column_id)
         .unwrap_or(0);
-    let schema = assign_column_mapping_metadata(&schema, &mut max_id, false)?;
+    let schema = assign_column_mapping_metadata(schema, &mut max_id, false)?;
     validate_schema_column_mapping(&schema, mode)?;
     Ok((schema, max_id))
 }
