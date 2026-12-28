@@ -2,6 +2,7 @@
 
 use arrow::{datatypes::FieldRef, datatypes::SchemaRef, error::ArrowError};
 use async_trait::async_trait;
+use delta_kernel::table_properties::TableProperties;
 use object_store::Error as ObjectStoreError;
 use parquet::errors::ParquetError;
 
@@ -32,9 +33,14 @@ pub(crate) fn ensure_legacy_writer_supports_table(
     table: &DeltaTable,
     operation: &str,
 ) -> Result<(), DeltaTableError> {
-    if table
-        .snapshot()?
-        .table_config()
+    ensure_legacy_writer_supports_properties(table.snapshot()?.table_config(), operation)
+}
+
+pub(crate) fn ensure_legacy_writer_supports_properties(
+    properties: &TableProperties,
+    operation: &str,
+) -> Result<(), DeltaTableError> {
+    if properties
         .column_mapping_mode
         .is_some_and(|mode| mode != delta_kernel::table_features::ColumnMappingMode::None)
     {
