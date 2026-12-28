@@ -4926,6 +4926,46 @@ mod tests {
         assert_batches_sorted_eq!(&expected, &actual);
     }
     #[tokio::test]
+    async fn test_merge_schema_evolution_excludes_metadata_from_files_added_metric() {
+        let table = setup_table(None).await;
+        let schema = Arc::new(ArrowSchema::new(vec![
+            Field::new("id", ArrowDataType::Utf8, true),
+            Field::new("value", ArrowDataType::Int32, true),
+            Field::new("modified", ArrowDataType::Utf8, true),
+            Field::new("extra", ArrowDataType::Utf8, true),
+        ]));
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(arrow::array::StringArray::from(vec!["X"])),
+                Arc::new(arrow::array::Int32Array::from(vec![1])),
+                Arc::new(arrow::array::StringArray::from(vec!["2021-02-02"])),
+                Arc::new(arrow::array::StringArray::from(vec!["a"])),
+            ],
+        )
+        .unwrap();
+        let source = SessionContext::new().read_batch(batch).unwrap();
+
+        let (_table, metrics) = table
+            .merge(source, col("target.id").eq(col("source.id")))
+            .with_source_alias("source")
+            .with_target_alias("target")
+            .with_merge_schema(true)
+            .when_not_matched_insert(|insert| {
+                insert
+                    .set("id", col("source.id"))
+                    .set("value", col("source.value"))
+                    .set("modified", col("source.modified"))
+                    .set("extra", col("source.extra"))
+            })
+            .unwrap()
+            .await
+            .unwrap();
+
+        assert_eq!(metrics.num_target_files_added, 1);
+    }
+
+    #[tokio::test]
     async fn test_merge_schema_evolution_simple_update_with_simple_insert() {
         let (table, _) = setup().await;
 
