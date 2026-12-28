@@ -919,6 +919,7 @@ mod tests {
     use crate::DeltaTable;
     use crate::TableProperty;
     use crate::delta_datafusion::create_session;
+    use crate::kernel::{DataType as KernelDataType, StructField, StructType};
     use crate::operations::cdc::CDC_COLUMN_NAME;
     use crate::protocol::SaveMode;
     use crate::writer::test_utils::{
@@ -1080,6 +1081,56 @@ mod tests {
 
         assert!(prepared.schema_delta.is_empty());
         assert!(prepared.exact_validation.is_none());
+    }
+
+    /// A schema change that adds no table feature must leave the protocol alone. The table here
+    /// carries several writer features, and the rebuilt protocol lists them in a different order
+    /// from one call to the next, so the comparison in `SchemaDelta::try_new` reports a change
+    /// whenever the order differs from the stored one.
+    #[tokio::test]
+    async fn test_schema_delta_adds_no_protocol_action_for_plain_column() {
+        let table = DeltaTable::new_in_memory()
+            .create()
+            .with_columns([
+                StructField::nullable("id", KernelDataType::STRING),
+                StructField::nullable("value", KernelDataType::INTEGER),
+            ])
+            .with_configuration_property(TableProperty::ColumnMappingMode, Some("name"))
+            .with_configuration_property(TableProperty::EnableDeletionVectors, Some("true"))
+            .await
+            .unwrap();
+        let snapshot = table.snapshot().unwrap().snapshot();
+        assert!(
+            snapshot
+                .protocol()
+                .writer_features_set()
+                .is_some_and(|features| features.len() >= 2),
+            "precondition: the table needs at least two writer features"
+        );
+
+        let schema = StructType::try_new([
+            StructField::nullable("id", KernelDataType::STRING),
+            StructField::nullable("value", KernelDataType::INTEGER),
+            StructField::nullable("extra", KernelDataType::STRING),
+        ])
+        .unwrap();
+        let mut protocol_actions = 0;
+        for _ in 0..50 {
+            let delta =
+                SchemaDelta::try_new(snapshot, schema.clone(), &[], ColumnMappingReuse::Always)
+                    .unwrap();
+            if delta
+                .into_actions()
+                .iter()
+                .any(|action| matches!(action, Action::Protocol(_)))
+            {
+                protocol_actions += 1;
+            }
+        }
+        assert_eq!(
+            protocol_actions, 0,
+            "a plain column produced a protocol action in {protocol_actions} of 50 calls"
+        );
     }
 
     #[tokio::test]
