@@ -14,20 +14,32 @@ use crate::DeltaResult;
 /// The table property with the largest column id the table has assigned so far.
 pub(crate) const COLUMN_MAPPING_MAX_COLUMN_ID: &str = "delta.columnMapping.maxColumnId";
 
-struct DropColumnMappingMetadata;
+/// Every annotation that only means something on a column-mapped table.
+const COLUMN_MAPPING_KEYS: [ColumnMetadataKey; 5] = [
+    ColumnMetadataKey::ColumnMappingId,
+    ColumnMetadataKey::ColumnMappingPhysicalName,
+    ColumnMetadataKey::ColumnMappingNestedIds,
+    ColumnMetadataKey::ParquetFieldId,
+    ColumnMetadataKey::ParquetFieldNestedIds,
+];
 
-impl<'a> SchemaTransform<'a> for DropColumnMappingMetadata {
+/// The ids of array elements and map keys and values. Only icebergCompatV2 needs them, tables
+/// with that feature cannot be written to, and the kernel does not assign column ids to a schema
+/// that carries them.
+const NESTED_ID_KEYS: [ColumnMetadataKey; 2] = [
+    ColumnMetadataKey::ColumnMappingNestedIds,
+    ColumnMetadataKey::ParquetFieldNestedIds,
+];
+
+/// Removes the given annotations from every field, nested fields included.
+struct DropFieldMetadata(&'static [ColumnMetadataKey]);
+
+impl<'a> SchemaTransform<'a> for DropFieldMetadata {
     transform_output_type!(|'a, T| Cow<'a, T>);
 
     fn transform_struct_field(&mut self, field: &'a StructField) -> Cow<'a, StructField> {
         let mut field = self.recurse_into_struct_field(field).into_owned();
-        for key in [
-            ColumnMetadataKey::ColumnMappingId,
-            ColumnMetadataKey::ColumnMappingPhysicalName,
-            ColumnMetadataKey::ColumnMappingNestedIds,
-            ColumnMetadataKey::ParquetFieldId,
-            ColumnMetadataKey::ParquetFieldNestedIds,
-        ] {
+        for key in self.0 {
             field.metadata.remove(key.as_ref());
         }
         Cow::Owned(field)
@@ -36,16 +48,16 @@ impl<'a> SchemaTransform<'a> for DropColumnMappingMetadata {
 
 /// Removes the column mapping annotations from every field, nested fields included.
 pub(crate) fn drop_column_mapping_metadata(schema: &StructType) -> StructType {
-    DropColumnMappingMetadata
+    DropFieldMetadata(&COLUMN_MAPPING_KEYS)
         .transform_struct(schema)
         .into_owned()
 }
 
 /// Gives every field of `schema` that has no column id or physical name a new one.
 ///
-/// The fields that are annotated keep their annotations. New column ids are counted from the
-/// larger of `max_column_id` and the ids in `schema`. Returns the schema with the new
-/// `delta.columnMapping.maxColumnId`.
+/// The fields that are annotated keep their column id and physical name, nested ids are dropped.
+/// New column ids are counted from the larger of `max_column_id` and the ids in `schema`. Returns
+/// the schema with the new `delta.columnMapping.maxColumnId`.
 pub(crate) fn assign_missing_column_mapping(
     schema: &StructType,
     max_column_id: Option<i64>,
@@ -54,7 +66,8 @@ pub(crate) fn assign_missing_column_mapping(
     let mut max_id = find_max_column_id_in_schema(schema)
         .max(max_column_id)
         .unwrap_or(0);
-    let schema = assign_column_mapping_metadata(schema, &mut max_id, false)?;
+    let schema = DropFieldMetadata(&NESTED_ID_KEYS).transform_struct(schema);
+    let schema = assign_column_mapping_metadata(&schema, &mut max_id, false)?;
     validate_schema_column_mapping(&schema, mode)?;
     Ok((schema, max_id))
 }
@@ -115,14 +128,14 @@ fn reuse_field(
     let reused = match reuse {
         ColumnMappingReuse::Always => true,
         ColumnMappingReuse::UnchangedType => {
-            *DropColumnMappingMetadata.transform(current.data_type()) == *field.data_type()
+            *DropFieldMetadata(&COLUMN_MAPPING_KEYS).transform(current.data_type())
+                == *field.data_type()
         }
     };
     if reused {
         for key in [
             ColumnMetadataKey::ColumnMappingId,
             ColumnMetadataKey::ColumnMappingPhysicalName,
-            ColumnMetadataKey::ColumnMappingNestedIds,
         ] {
             if let Some(value) = current.metadata.get(key.as_ref()) {
                 new_field
@@ -161,6 +174,7 @@ fn reuse_type(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::kernel::MetadataValue;
     use crate::test_utils::{column_mapping_test_field, column_mapping_test_field_with_type};
 
     fn current() -> StructType {
@@ -223,6 +237,42 @@ mod tests {
             Some(7)
         );
         assert_eq!(max_id, 7);
+
+        Ok(())
+    }
+
+    /// An annotated array keeps its column id and physical name but not its nested ids, and new
+    /// column ids are still counted from above them.
+    #[test]
+    fn test_assign_missing_drops_nested_ids() -> DeltaResult<()> {
+        let tags = ArrayType::new(DataType::STRING, true);
+        let mut tags = column_mapping_test_field_with_type("tags", "col-tags", 1, tags.into());
+        tags.metadata.insert(
+            ColumnMetadataKey::ColumnMappingNestedIds
+                .as_ref()
+                .to_string()
+                .into(),
+            MetadataValue::Other(serde_json::json!({"col-tags.element": 2})),
+        );
+        let schema = StructType::try_new([tags, StructField::nullable("name", DataType::STRING)])?;
+
+        let (schema, max_id) =
+            assign_missing_column_mapping(&schema, None, ColumnMappingMode::Name)?;
+
+        let tags = schema.field("tags").unwrap();
+        assert_eq!(tags.column_mapping_id(), Some(1));
+        assert!(
+            !tags
+                .metadata
+                .contains_key(ColumnMetadataKey::ColumnMappingNestedIds.as_ref())
+        );
+        assert_eq!(
+            schema
+                .field("name")
+                .and_then(StructField::column_mapping_id),
+            Some(3)
+        );
+        assert_eq!(max_id, 3);
 
         Ok(())
     }
