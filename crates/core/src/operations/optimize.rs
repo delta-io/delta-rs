@@ -33,7 +33,7 @@ use datafusion::execution::context::{SessionContext, SessionState};
 use delta_kernel::expressions::Scalar;
 use futures::future::BoxFuture;
 use futures::stream::BoxStream;
-use futures::{Future, StreamExt, TryStreamExt};
+use futures::{Future, StreamExt, TryFutureExt, TryStreamExt};
 use indexmap::IndexMap;
 use itertools::Itertools;
 
@@ -933,7 +933,8 @@ impl MergePlan {
                     .flat_map(|(_, (partition, bins))| {
                         futures::stream::iter(bins).map(move |bin| (partition.clone(), bin))
                     })
-                    .map(move |(partition, files)| {
+                    .enumerate()
+                    .map(move |(bin_index, (partition, files))| {
                         debug!(
                             "merging a group of {} files in partition {partition:?}",
                             files.len(),
@@ -957,8 +958,11 @@ impl MergePlan {
                             true,
                         ));
                         util::flatten_join_error(rewrite_result)
+                            .map_ok(move |(actions, metrics)| (bin_index, actions, metrics))
                     })
-                    .buffered(max_concurrent_tasks)
+                    // Bins are independent. Yielding in plan order lets a slow
+                    // bin delay the commit of bins that have already finished.
+                    .buffer_unordered(max_concurrent_tasks)
                     .boxed()
             }
             OptimizeOperations::ZOrder(zorder_columns, bins) => {
@@ -987,7 +991,8 @@ impl MergePlan {
                     .flat_map(|(_, (partition, bins))| {
                         futures::stream::iter(bins).map(move |bin| (partition.clone(), bin))
                     })
-                    .map(move |(partition, files)| {
+                    .enumerate()
+                    .map(move |(bin_index, (partition, files))| {
                         let batch_stream = Self::read_zorder(
                             files.clone(),
                             exec_context.clone(),
@@ -1002,6 +1007,7 @@ impl MergePlan {
                             false,
                         ));
                         util::flatten_join_error(rewrite_result)
+                            .map_ok(move |(actions, metrics)| (bin_index, actions, metrics))
                     })
                     .buffer_unordered(max_concurrent_tasks)
                     .boxed()
@@ -1011,9 +1017,10 @@ impl MergePlan {
         let mut table =
             DeltaTable::new_with_state(log_store.clone(), DeltaTableState::new(snapshot.clone()));
 
-        // Actions buffered so far. These will be flushed either at the end
-        // or when we reach the commit interval.
-        let mut actions = vec![];
+        // Actions buffered so far, keyed by the bin's position in the plan.
+        // These will be flushed either at the end or when we reach the commit
+        // interval.
+        let mut actions: Vec<(usize, Vec<Action>)> = vec![];
 
         // Each time we commit, we'll reset buffered_metrics to orig_metrics.
         let mut orig_metrics = std::mem::take(&mut self.metrics);
@@ -1025,24 +1032,61 @@ impl MergePlan {
         let mut commits_made = 0;
         let mut snapshot = snapshot.clone();
         loop {
-            let next = stream.next().await.transpose()?;
-
-            let end = next.is_none();
-
-            if let Some((partial_actions, partial_metrics)) = next {
-                debug!("Recording metrics for a completed partition");
-                actions.extend(partial_actions);
-                buffered_metrics.add(&partial_metrics);
-                total_metrics.add(&partial_metrics);
-            }
+            let mut end = false;
+            // Commit what is already buffered once the interval has elapsed,
+            // before pulling another finished bin into the same commit.
+            let already_mature = match min_commit_interval {
+                Some(interval) if !actions.is_empty() => last_commit.elapsed() > interval,
+                _ => false,
+            };
+            // The interval used to be checked only after a yield. A bin that
+            // finished just after a commit then waited until the next bin
+            // finished, and a slow bin could block that yield indefinitely.
+            let timer_fired = if already_mature {
+                false
+            } else {
+                let commit_wait = match min_commit_interval {
+                    Some(interval) if !actions.is_empty() => {
+                        Some(interval.saturating_sub(last_commit.elapsed()))
+                    }
+                    _ => None,
+                };
+                tokio::select! {
+                    biased;
+                    next = stream.next() => {
+                        let next = next.transpose()?;
+                        end = next.is_none();
+                        if let Some((bin_index, partial_actions, partial_metrics)) = next {
+                            debug!("Recording metrics for a completed partition");
+                            if !partial_actions.is_empty() {
+                                actions.push((bin_index, partial_actions));
+                            }
+                            buffered_metrics.add(&partial_metrics);
+                            total_metrics.add(&partial_metrics);
+                        }
+                        false
+                    }
+                    _ = tokio::time::sleep(commit_wait.unwrap_or_default()), if commit_wait.is_some() => true,
+                }
+            };
 
             let now = Instant::now();
-            let mature = match min_commit_interval {
-                None => false,
-                Some(i) => now.duration_since(last_commit) > i,
-            };
+            let mature = already_mature
+                || timer_fired
+                || match min_commit_interval {
+                    None => false,
+                    Some(interval) => now.duration_since(last_commit) > interval,
+                };
             if !actions.is_empty() && (mature || end) {
-                let actions = std::mem::take(&mut actions);
+                // Bins finish out of order, but the add actions must land in
+                // plan order. The next compaction reads that order back to
+                // keep neighbouring files together.
+                let mut finished = std::mem::take(&mut actions);
+                finished.sort_unstable_by_key(|(bin_index, _)| *bin_index);
+                let actions: Vec<Action> = finished
+                    .into_iter()
+                    .flat_map(|(_, bin_actions)| bin_actions)
+                    .collect();
                 last_commit = now;
 
                 let mut properties = CommitProperties::default();
@@ -2295,5 +2339,482 @@ pub(super) mod zorder {
             // Verify it worked
             assert_eq!(metrics.num_files_added, 1);
         }
+    }
+}
+
+/// Compaction used to publish bins in plan order and only checked
+/// `min_commit_interval` when that stream yielded. A slow bin at the head of
+/// the window then held finished bins out of the log until it completed.
+#[cfg(test)]
+mod compaction_commit_tests {
+    use std::collections::{BTreeSet, HashSet};
+    use std::fmt::{self, Debug, Display};
+    use std::num::NonZeroU64;
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+
+    use arrow_array::{Int32Array, RecordBatch};
+    use arrow_schema::{DataType as ArrowDataType, Field, Schema as ArrowSchema};
+    use async_trait::async_trait;
+    use bytes::Bytes;
+    use delta_kernel::Engine;
+    use futures::TryStreamExt;
+    use futures::stream::BoxStream;
+    use object_store::path::Path;
+    use object_store::{
+        CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta, ObjectStore,
+        PutMultipartOptions, PutOptions, PutPayload, PutResult,
+    };
+    use tokio::sync::watch;
+
+    use crate::DeltaTable;
+    use crate::kernel::{Action, Version};
+    use crate::logstore::{Committer, LogStore, LogStoreConfig, LogStoreRef, get_actions};
+    use crate::protocol::SaveMode;
+
+    /// How long a finished bin must wait before it may be committed. Longer
+    /// than rewriting two tiny files, so the commit is not due on the yield
+    /// itself.
+    const COMMIT_INTERVAL: Duration = Duration::from_millis(500);
+
+    struct ReadGate {
+        paths: Mutex<HashSet<String>>,
+        seen: Mutex<Vec<String>>,
+        blocked: watch::Sender<bool>,
+        release: watch::Sender<bool>,
+    }
+
+    impl ReadGate {
+        fn new() -> (Arc<Self>, watch::Receiver<bool>) {
+            let (blocked, blocked_rx) = watch::channel(false);
+            let (release, _) = watch::channel(false);
+            let gate = Arc::new(Self {
+                paths: Mutex::new(HashSet::new()),
+                seen: Mutex::new(Vec::new()),
+                blocked,
+                release,
+            });
+            (gate, blocked_rx)
+        }
+
+        fn release(&self) {
+            let _ = self.release.send(true);
+        }
+
+        async fn wait_if_gated(&self, location: &Path) {
+            let loc = location.as_ref().to_string();
+            {
+                let mut seen = self.seen.lock().unwrap();
+                if seen.len() < 40 {
+                    seen.push(loc.clone());
+                }
+            }
+            let gated = self
+                .paths
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|path| path_matches(&loc, path));
+            if !gated {
+                return;
+            }
+            let _ = self.blocked.send(true);
+            let mut release = self.release.subscribe();
+            let _ = release.wait_for(|released| *released).await;
+        }
+    }
+
+    struct ReleaseOnDrop(Arc<ReadGate>);
+
+    impl Drop for ReleaseOnDrop {
+        fn drop(&mut self) {
+            self.0.release();
+        }
+    }
+
+    fn path_matches(location: &str, gated: &str) -> bool {
+        location == gated
+            || location
+                .strip_suffix(gated)
+                .is_some_and(|prefix| prefix.is_empty() || prefix.ends_with('/'))
+    }
+
+    struct GatedStore {
+        inner: Arc<dyn ObjectStore>,
+        gate: Arc<ReadGate>,
+    }
+
+    impl Display for GatedStore {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("GatedStore")
+        }
+    }
+
+    impl Debug for GatedStore {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("GatedStore")
+        }
+    }
+
+    #[async_trait]
+    impl ObjectStore for GatedStore {
+        async fn put_opts(
+            &self,
+            location: &Path,
+            payload: PutPayload,
+            opts: PutOptions,
+        ) -> object_store::Result<PutResult> {
+            self.inner.put_opts(location, payload, opts).await
+        }
+
+        async fn put_multipart_opts(
+            &self,
+            location: &Path,
+            opts: PutMultipartOptions,
+        ) -> object_store::Result<Box<dyn MultipartUpload>> {
+            self.inner.put_multipart_opts(location, opts).await
+        }
+
+        async fn get_opts(
+            &self,
+            location: &Path,
+            options: GetOptions,
+        ) -> object_store::Result<GetResult> {
+            self.gate.wait_if_gated(location).await;
+            self.inner.get_opts(location, options).await
+        }
+
+        fn delete_stream(
+            &self,
+            locations: BoxStream<'static, object_store::Result<Path>>,
+        ) -> BoxStream<'static, object_store::Result<Path>> {
+            self.inner.delete_stream(locations)
+        }
+
+        fn list(
+            &self,
+            prefix: Option<&Path>,
+        ) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
+            self.inner.list(prefix)
+        }
+
+        async fn list_with_delimiter(
+            &self,
+            prefix: Option<&Path>,
+        ) -> object_store::Result<ListResult> {
+            self.inner.list_with_delimiter(prefix).await
+        }
+
+        async fn copy_opts(
+            &self,
+            from: &Path,
+            to: &Path,
+            options: CopyOptions,
+        ) -> object_store::Result<()> {
+            self.inner.copy_opts(from, to, options).await
+        }
+    }
+
+    struct GatedLogStore {
+        inner: LogStoreRef,
+        prefixed: Arc<GatedStore>,
+        root: Arc<GatedStore>,
+    }
+
+    #[async_trait]
+    impl LogStore for GatedLogStore {
+        fn name(&self) -> String {
+            "GatedLogStore".into()
+        }
+
+        async fn read_commit_entry(&self, version: Version) -> crate::DeltaResult<Option<Bytes>> {
+            self.inner.read_commit_entry(version).await
+        }
+
+        async fn get_latest_version(&self, start_version: Version) -> crate::DeltaResult<Version> {
+            self.inner.get_latest_version(start_version).await
+        }
+
+        fn object_store(&self) -> Arc<dyn ObjectStore> {
+            self.prefixed.clone()
+        }
+
+        fn root_object_store(&self) -> Arc<dyn ObjectStore> {
+            self.root.clone()
+        }
+
+        fn engine(&self) -> Arc<dyn Engine> {
+            self.inner.engine()
+        }
+
+        fn committer(&self) -> Arc<dyn Committer> {
+            self.inner.committer()
+        }
+
+        fn config(&self) -> &LogStoreConfig {
+            self.inner.config()
+        }
+    }
+
+    fn batch(schema: &Arc<ArrowSchema>, start: i32) -> RecordBatch {
+        let ids: Vec<i32> = (start..start + 50).collect();
+        RecordBatch::try_new(schema.clone(), vec![Arc::new(Int32Array::from(ids))]).unwrap()
+    }
+
+    /// Four small files planned as two bins of two, with reads of the first
+    /// planned bin held behind a gate.
+    struct TwoBinFixture {
+        inner: LogStoreRef,
+        gated_table: DeltaTable,
+        gate: Arc<ReadGate>,
+        blocked: watch::Receiver<bool>,
+        target: u64,
+        start_version: Version,
+        fast_paths: BTreeSet<String>,
+    }
+
+    async fn two_bin_fixture_with_first_bin_gated() -> TwoBinFixture {
+        let schema = Arc::new(ArrowSchema::new(vec![Field::new(
+            "id",
+            ArrowDataType::Int32,
+            false,
+        )]));
+        let mut table = DeltaTable::new_in_memory();
+        for start in [0, 100, 200, 300] {
+            table = table
+                .write(vec![batch(&schema, start)])
+                .with_save_mode(SaveMode::Append)
+                .await
+                .unwrap();
+        }
+
+        let snapshot = table.snapshot().unwrap().snapshot().clone();
+        let files: Vec<_> = snapshot
+            .file_views(table.log_store().as_ref(), None)
+            .try_collect()
+            .await
+            .unwrap();
+        assert_eq!(files.len(), 4, "expected one file per append");
+
+        let sizes: Vec<u64> = files.iter().map(|file| file.size() as u64).collect();
+        let first_pair = sizes[0] + sizes[1];
+        let second_pair = sizes[2] + sizes[3];
+        let first_three = first_pair + sizes[2];
+        assert!(
+            first_pair.max(second_pair) < first_three,
+            "cannot split four files into two bins of two, sizes={sizes:?}"
+        );
+        let target = first_pair.max(second_pair);
+
+        // file_views is newest first, which is the order compaction bins are planned.
+        // Blocking the first bin leaves the second bin free to finish.
+        let slow_paths: HashSet<String> = files[..2]
+            .iter()
+            .flat_map(|file| {
+                [
+                    file.path().into_owned(),
+                    file.object_store_path().to_string(),
+                ]
+            })
+            .collect();
+        let fast_paths: BTreeSet<String> = files[2..]
+            .iter()
+            .map(|file| file.path().into_owned())
+            .collect();
+
+        let (gate, blocked) = ReadGate::new();
+        *gate.paths.lock().unwrap() = slow_paths;
+        let inner = table.log_store();
+        let start_version = table.version().unwrap();
+        let gated = Arc::new(GatedLogStore {
+            prefixed: Arc::new(GatedStore {
+                inner: inner.object_store(),
+                gate: gate.clone(),
+            }),
+            root: Arc::new(GatedStore {
+                inner: inner.root_object_store(),
+                gate: gate.clone(),
+            }),
+            inner: inner.clone(),
+        });
+        let mut gated_table = DeltaTable::new(gated);
+        gated_table.load().await.unwrap();
+
+        TwoBinFixture {
+            inner,
+            gated_table,
+            gate,
+            blocked,
+            target,
+            start_version,
+            fast_paths,
+        }
+    }
+
+    async fn wait_until_blocked(gate: &ReadGate, blocked: &mut watch::Receiver<bool>) {
+        tokio::time::timeout(
+            Duration::from_secs(15),
+            blocked.wait_for(|is_blocked| *is_blocked),
+        )
+        .await
+        .unwrap_or_else(|_| {
+            panic!(
+                "timed out waiting for a read of the first compaction bin, saw {:?}",
+                gate.seen.lock().unwrap()
+            )
+        })
+        .unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn test_compact_commits_finished_bin_while_earlier_bin_is_blocked() {
+        let TwoBinFixture {
+            inner,
+            gated_table,
+            gate,
+            mut blocked,
+            target,
+            start_version,
+            fast_paths,
+        } = two_bin_fixture_with_first_bin_gated().await;
+        let _release = ReleaseOnDrop(gate.clone());
+
+        let optimize = tokio::spawn(async move {
+            gated_table
+                .optimize()
+                .with_target_size(NonZeroU64::new(target).unwrap())
+                .with_max_concurrent_tasks(2)
+                .with_min_commit_interval(COMMIT_INTERVAL)
+                .await
+        });
+
+        wait_until_blocked(&gate, &mut blocked).await;
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        let mut committed_at = None;
+        while tokio::time::Instant::now() < deadline {
+            match inner.get_latest_version(start_version).await {
+                Ok(latest) if latest > start_version => {
+                    committed_at = Some(latest);
+                    break;
+                }
+                Ok(_) | Err(_) => {}
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let committed_at = committed_at.unwrap_or_else(|| {
+            panic!(
+                "finished bin was not committed while the earlier bin was still blocked, saw {:?}",
+                gate.seen.lock().unwrap()
+            )
+        });
+
+        let bytes = inner
+            .read_commit_entry(committed_at)
+            .await
+            .unwrap()
+            .expect("commit just written");
+        let removed: BTreeSet<String> = get_actions(committed_at, &bytes)
+            .unwrap()
+            .into_iter()
+            .filter_map(|action| match action {
+                Action::Remove(remove) => Some(remove.path),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            removed, fast_paths,
+            "the commit while the first bin is blocked should remove only the finished bin"
+        );
+
+        gate.release();
+        let (optimized, metrics) = tokio::time::timeout(Duration::from_secs(30), optimize)
+            .await
+            .expect("optimize did not finish after the slow bin was released")
+            .expect("optimize task panicked")
+            .expect("optimize failed");
+        assert_eq!(metrics.num_files_added, 2);
+        assert_eq!(metrics.num_files_removed, 4);
+        assert_eq!(optimized.version().unwrap(), start_version + 2);
+    }
+
+    /// Bins can finish out of order, but a single commit must still list its
+    /// add actions in plan order. The next compaction plans from that order,
+    /// so a shuffled log breaks up neighbouring files.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn test_compact_commits_adds_in_plan_order_when_bins_finish_out_of_order() {
+        let TwoBinFixture {
+            inner,
+            gated_table,
+            gate,
+            mut blocked,
+            target,
+            start_version,
+            ..
+        } = two_bin_fixture_with_first_bin_gated().await;
+        let _release = ReleaseOnDrop(gate.clone());
+
+        let optimize = tokio::spawn(async move {
+            gated_table
+                .optimize()
+                .with_target_size(NonZeroU64::new(target).unwrap())
+                .with_max_concurrent_tasks(2)
+                .await
+        });
+
+        wait_until_blocked(&gate, &mut blocked).await;
+
+        // Let the second bin write its output before the first bin may read.
+        let store = inner.object_store();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            let data_files = store
+                .list(None)
+                .try_filter(|meta| {
+                    futures::future::ready(meta.location.as_ref().ends_with(".parquet"))
+                })
+                .try_collect::<Vec<_>>()
+                .await
+                .unwrap()
+                .len();
+            if data_files > 4 {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the unblocked bin never wrote its output"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+
+        gate.release();
+        let (optimized, metrics) = tokio::time::timeout(Duration::from_secs(30), optimize)
+            .await
+            .expect("optimize did not finish after the slow bin was released")
+            .expect("optimize task panicked")
+            .expect("optimize failed");
+        assert_eq!(metrics.num_files_added, 2);
+        let committed_at = start_version + 1;
+        assert_eq!(optimized.version().unwrap(), committed_at);
+
+        let bytes = inner
+            .read_commit_entry(committed_at)
+            .await
+            .unwrap()
+            .expect("commit just written");
+        let add_min_ids: Vec<i64> = get_actions(committed_at, &bytes)
+            .unwrap()
+            .into_iter()
+            .filter_map(|action| match action {
+                Action::Add(add) => {
+                    let stats: serde_json::Value =
+                        serde_json::from_str(add.stats.as_deref().unwrap()).unwrap();
+                    stats["minValues"]["id"].as_i64()
+                }
+                _ => None,
+            })
+            .collect();
+        // The first planned bin holds the two newest files, ids 200..350.
+        assert_eq!(add_min_ids, vec![200, 0]);
     }
 }

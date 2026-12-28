@@ -18,7 +18,10 @@ use parquet::file::properties::WriterProperties;
 use tracing::log::*;
 
 use super::window::{SinkFactory, WriteWindow};
-use super::{DeltaWriter, DeltaWriterError, WriteMode, ensure_legacy_writer_supports_table};
+use super::{
+    DeltaWriter, DeltaWriterError, WriteMode, ensure_legacy_writer_supports_properties,
+    ensure_legacy_writer_supports_table,
+};
 use crate::DeltaTable;
 use crate::datafile::writer::ArrowWriterOptions;
 use crate::datafile::{DeltaWriterProperties, WriterStatsConfig};
@@ -147,15 +150,18 @@ impl RecordBatchWriter {
         ))
     }
 
-    /// Creates a [`RecordBatchWriter`] to write data to an [`BlindDeltaTable`].
+    /// Creates a [`RecordBatchWriter`] to write data to a [`BlindDeltaTable`].
     ///
     /// This is optimized for append-only writes where file statistics are not needed
-    /// during table loading.
+    /// during table loading. Like [`Self::for_table`] and [`Self::try_new_checked`], it
+    /// rejects tables with column mapping enabled.
     ///
-    /// [`BlindDeltaTable`]: crate::table::AppendableDeltaTable
+    /// [`BlindDeltaTable`]: crate::table::BlindDeltaTable
     pub fn for_blind_appends(
         table: &crate::table::BlindDeltaTable,
     ) -> Result<Self, DeltaTableError> {
+        ensure_legacy_writer_supports_properties(table.table_properties(), "RecordBatchWriter")?;
+
         let metadata = table.metadata();
         let arrow_schema: ArrowSchema = (&metadata.parse_schema()?).try_into_arrow()?;
         let arrow_schema_ref = Arc::new(arrow_schema);
@@ -1416,6 +1422,45 @@ mod tests {
                     "cfg={cfg:?}: expected {expected} columns in {stat_key}, got {len}"
                 );
             }
+        }
+    }
+
+    /// The writer does not map logical column names to physical names, so it must reject the
+    /// table instead of writing files that readers cannot match to the schema.
+    #[rstest::rstest]
+    #[case::name("name", true)]
+    #[case::id("id", true)]
+    #[case::none("none", false)]
+    #[tokio::test]
+    async fn test_for_blind_appends_rejects_column_mapping(
+        #[case] mode: &str,
+        #[case] rejected: bool,
+    ) {
+        let table = DeltaTable::new_in_memory()
+            .create()
+            .with_columns(get_delta_schema().fields().cloned())
+            .with_configuration([
+                ("delta.minReaderVersion", Some("3")),
+                ("delta.minWriterVersion", Some("7")),
+                ("delta.columnMapping.mode", Some(mode)),
+            ])
+            .await
+            .unwrap();
+        let blind = crate::BlindDeltaTable::try_new_with_log_store(table.log_store())
+            .await
+            .unwrap();
+
+        let result = RecordBatchWriter::for_blind_appends(&blind);
+        if rejected {
+            assert!(
+                matches!(
+                    result,
+                    Err(DeltaTableError::UnsupportedColumnMapping { .. })
+                ),
+                "{result:?}"
+            );
+        } else {
+            result.unwrap();
         }
     }
 
