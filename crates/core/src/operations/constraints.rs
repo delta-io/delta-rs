@@ -10,8 +10,8 @@ use futures::StreamExt as _;
 use futures::future::BoxFuture;
 
 use crate::delta_datafusion::{
-    DataValidationExec, DeltaScanNext, DeltaSessionExt, Expression, constraints_to_exprs,
-    create_session, expr::fmt_expr_to_sql, into_expr,
+    DataValidationExec, DeltaScanNext, DeltaSessionExt, Expression, LossyLiterals,
+    constraints_to_exprs, create_session, expr::fmt_expr_to_sql,
 };
 use crate::kernel::transaction::{CommitBuilder, CommitProperties};
 use crate::kernel::{
@@ -136,15 +136,17 @@ impl std::future::IntoFuture for ConstraintBuilder {
                 let proivider = DeltaScanNext::builder()
                     .with_snapshot(snapshot.snapshot().clone())
                     .await?;
-                let schema = proivider.schema().to_dfschema()?;
+                let schema = proivider.schema().to_dfschema_ref()?;
 
                 // Create an Hashmap of the name to the processed expression
                 let mut constraints_sql_mapper = HashMap::with_capacity(this.check_constraints.len());
                 for (name, _) in configuration_key_mapper.iter() {
-                    let converted_expr = into_expr(
-                        this.check_constraints[name].clone(),
-                        &schema,
+                    // Keep lossy literal comparisons as written: the stored SQL is read back by
+                    // other engines, which must not see delta-rs specific casts.
+                    let converted_expr = this.check_constraints[name].resolve_with(
                         session.as_ref(),
+                        schema.clone(),
+                        LossyLiterals::Keep,
                     )?;
                     let constraint_sql = fmt_expr_to_sql(&converted_expr)?;
                     constraints_sql_mapper.insert(name, constraint_sql);
@@ -251,7 +253,7 @@ impl std::future::IntoFuture for ConstraintBuilder {
 mod tests {
     use std::sync::Arc;
 
-    use arrow_array::{Array, Decimal128Array, Int32Array, RecordBatch, StringArray};
+    use arrow_array::{Array, Decimal128Array, Float32Array, Int32Array, RecordBatch, StringArray};
     use arrow_schema::{DataType as ArrowDataType, Field, Schema as ArrowSchema};
     use datafusion::logical_expr::{col, lit};
     use std::collections::HashMap;
@@ -578,6 +580,84 @@ mod tests {
             .await?;
         let err = table.write(vec![decimal_batch(vec![4], vec![500])?]).await;
         assert!(err.is_err());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_add_constraint_keeps_fractional_literals() -> DeltaResult<()> {
+        let table = DeltaTable::new_in_memory()
+            .write(vec![decimal_batch(vec![9], vec![1100])?])
+            .await?;
+
+        let table = table
+            .add_constraint()
+            .with_constraint("min_id", "id >= 8.5")
+            .with_constraint("price_floor", "price > 10.505")
+            .await?;
+
+        assert_eq!(
+            get_constraint(&table, "delta.constraints.min_id"),
+            "id >= 8.5"
+        );
+        assert_eq!(
+            get_constraint(&table, "delta.constraints.price_floor"),
+            "price > 10.505"
+        );
+
+        let table = table
+            .write(vec![decimal_batch(vec![9], vec![1051])?])
+            .await?;
+        assert!(
+            table
+                .clone()
+                .write(vec![decimal_batch(vec![8], vec![1100])?])
+                .await
+                .is_err()
+        );
+        assert!(
+            table
+                .write(vec![decimal_batch(vec![9], vec![1050])?])
+                .await
+                .is_err()
+        );
+        Ok(())
+    }
+
+    fn float_batch(values: Vec<f32>) -> DeltaResult<RecordBatch> {
+        let schema = Arc::new(ArrowSchema::new(vec![Field::new(
+            "value",
+            ArrowDataType::Float32,
+            true,
+        )]));
+        Ok(RecordBatch::try_new(
+            schema,
+            vec![Arc::new(Float32Array::from(values))],
+        )?)
+    }
+
+    #[tokio::test]
+    async fn test_float_constraint_compares_integer_literal_in_double() -> DeltaResult<()> {
+        // 16777217 is not a FLOAT, and 16777216 is the FLOAT it rounds to. Spark compares a
+        // FLOAT column with an integer in DOUBLE, so 16777216 is not equal to it.
+        let table = DeltaTable::new_in_memory()
+            .write(vec![float_batch(vec![1.0])?])
+            .await?
+            .add_constraint()
+            .with_constraint("not_exact", "value != 16777217")
+            .await?;
+        assert_eq!(
+            get_constraint(&table, "delta.constraints.not_exact"),
+            "value != 16777217"
+        );
+        table.write(vec![float_batch(vec![16_777_216.0])?]).await?;
+
+        let result = DeltaTable::new_in_memory()
+            .write(vec![float_batch(vec![16_777_216.0])?])
+            .await?
+            .add_constraint()
+            .with_constraint("exact", "value = 16777217")
+            .await;
+        assert!(result.is_err());
         Ok(())
     }
 
