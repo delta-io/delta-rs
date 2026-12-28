@@ -73,10 +73,12 @@ with TemporaryDirectory() as directory:
 ```
 
 The caller supplies files compatible with the table's schema, partitioning and
-protocol; the commit does not read Parquet to validate them. Currently only
-`numRecords` is preserved from the supplied statistics. The handle observes its
-own commits; open a new handle to see changes from other writers. See the API
-reference for conflict and retry behavior.
+protocol; the commit does not read Parquet to validate them. Statistics follow
+the kernel transaction's statistics schema, retaining row counts and supported
+min/max values and null counts. Malformed JSON or undecodable fields fail before
+log publication; invalid date, timestamp and decimal values become null. The
+handle observes its own commits; open a new handle to see changes from other
+writers. See the API reference for conflict and retry behavior.
 
 ## Generated column expressions
 

@@ -75,10 +75,15 @@ class BlindDeltaTable:
         CommitFailedError
             A competing commit invalidated this snapshot. Reopen the table and
             reconsider the append against its current schema before retrying.
+        DeltaError
+            Statistics cannot be decoded.
 
         Notes
         -----
-        Currently only ``numRecords`` is retained from ``AddAction.stats``.
+        Statistics follow the kernel transaction's statistics schema, retaining
+        row counts and supported min/max values and null counts. Malformed JSON
+        or undecodable fields fail before log publication; invalid date,
+        timestamp and decimal values become null.
         The Rust commit loop allows up to 15 attempts for retryable I/O errors.
         This limit is fixed; commit conflicts return immediately.
         Repeated calls do not deduplicate files. Other errors can occur after

@@ -9,7 +9,7 @@ from arro3.core import Array, DataType, Table
 from arro3.io import write_parquet
 
 from deltalake import BlindDeltaTable, DeltaTable, QueryBuilder
-from deltalake.exceptions import CommitFailedError, TableNotFoundError
+from deltalake.exceptions import CommitFailedError, DeltaError, TableNotFoundError
 from deltalake.schema import Field, Schema, StructType
 from deltalake.transaction import AddAction
 
@@ -173,6 +173,27 @@ def test_invalid_add_action_does_not_commit(tmp_path: Path, changes, error, mess
     assert table.version() == 0
     assert not (tmp_path / "_delta_log" / f"{1:020}.json").exists()
     assert table.commit([add]) == 1
+
+
+def test_malformed_statistics_does_not_commit(tmp_path: Path):
+    DeltaTable.create(tmp_path, Schema([Field("id", "long")]))
+    table = BlindDeltaTable(tmp_path)
+    first = _write_add(tmp_path, "first.parquet", [1])
+    second = _write_add(tmp_path, "second.parquet", [2])
+    log_dir = tmp_path / "_delta_log"
+    original_log = {path.name: path.read_bytes() for path in log_dir.glob("*.json")}
+
+    with pytest.raises(DeltaError) as error:
+        table.commit([first, replace(second, stats="{not-json")])
+
+    assert not isinstance(error.value, CommitFailedError)
+    assert table.version() == 0
+    assert {
+        path.name: path.read_bytes() for path in log_dir.glob("*.json")
+    } == original_log
+    assert table.commit([first, second]) == 1
+    assert table.version() == 1
+    assert _read_ids(tmp_path) == [1, 2]
 
 
 @pytest.mark.timeout(timeout=20, method="thread")
