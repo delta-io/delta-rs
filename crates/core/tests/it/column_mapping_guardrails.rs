@@ -352,6 +352,172 @@ async fn column_mapping_schema_overwrite_changes_partitioning() -> TestResult {
     Ok(())
 }
 
+/// Walks one column-mapped table through three writes: create with no partition columns, a schema
+/// overwrite that adds `region` and makes it the partition column, then a schema overwrite that
+/// moves the partitioning to `Company Very Short`. The full data set is read back after every
+/// write, and the existing columns keep their ids throughout.
+#[cfg(feature = "datafusion")]
+#[tokio::test]
+async fn column_mapping_partition_evolution_roundtrip() -> TestResult {
+    use std::sync::Arc;
+
+    use arrow_array::{Int32Array, RecordBatch, StringArray};
+    use arrow_schema::{DataType as ArrowDataType, Field, Schema};
+    use deltalake_core::operations::write::SchemaMode;
+    use deltalake_core::protocol::SaveMode;
+
+    let temp_dir = tempfile::tempdir()?;
+    let table_url =
+        Url::from_directory_path(temp_dir.path().join("partition_evolution_cm")).unwrap();
+
+    // Create the table with three columns and no partition columns.
+    let table = deltalake_core::DeltaTableBuilder::from_url(table_url)?
+        .build()?
+        .create()
+        .with_columns([
+            StructField::nullable("Company Very Short", DataType::STRING),
+            StructField::nullable("Super Name", DataType::STRING),
+            StructField::nullable("seats", DataType::INTEGER),
+        ])
+        .with_configuration([("delta.columnMapping.mode", Some("name"))])
+        .await?;
+    let before = table.snapshot()?.schema();
+    assert!(table.snapshot()?.metadata().partition_columns().is_empty());
+
+    // Write 1: append to the unpartitioned table.
+    let table = table
+        .write(vec![RecordBatch::try_new(
+            Arc::new(Schema::new(vec![
+                Field::new("Company Very Short", ArrowDataType::Utf8, true),
+                Field::new("Super Name", ArrowDataType::Utf8, true),
+                Field::new("seats", ArrowDataType::Int32, true),
+            ])),
+            vec![
+                Arc::new(StringArray::from(vec!["BMS", "BMS", "BME"])),
+                Arc::new(StringArray::from(vec![
+                    "Anthony Johnson",
+                    "Nathan Bennett",
+                    "Timothy Lamb",
+                ])),
+                Arc::new(Int32Array::from(vec![10, 4, 7])),
+            ],
+        )?])
+        .await?;
+    assert!(table.snapshot()?.metadata().partition_columns().is_empty());
+
+    let batches = read_all(&table).await?;
+    assert_batches_sorted_eq! {
+        [
+            "+--------------------+-----------------+-------+",
+            "| Company Very Short | Super Name      | seats |",
+            "+--------------------+-----------------+-------+",
+            "| BME                | Timothy Lamb    | 7     |",
+            "| BMS                | Anthony Johnson | 10    |",
+            "| BMS                | Nathan Bennett  | 4     |",
+            "+--------------------+-----------------+-------+",
+        ],
+        &batches
+    };
+
+    // Write 2: schema overwrite adds `region` and makes it the partition column. Partitioning
+    // changes are only allowed on a full overwrite, so the batch carries the whole data set.
+    let full_data = RecordBatch::try_new(
+        Arc::new(Schema::new(vec![
+            Field::new("Company Very Short", ArrowDataType::Utf8, true),
+            Field::new("Super Name", ArrowDataType::Utf8, true),
+            Field::new("seats", ArrowDataType::Int32, true),
+            Field::new("region", ArrowDataType::Utf8, true),
+        ])),
+        vec![
+            Arc::new(StringArray::from(vec!["BMS", "BMS", "BME", "BMS"])),
+            Arc::new(StringArray::from(vec![
+                "Anthony Johnson",
+                "Nathan Bennett",
+                "Timothy Lamb",
+                "New Customer",
+            ])),
+            Arc::new(Int32Array::from(vec![10, 4, 7, 1])),
+            Arc::new(StringArray::from(vec!["EU", "US", "US", "EU"])),
+        ],
+    )?;
+    let table = table
+        .write(vec![full_data.clone()])
+        .with_save_mode(SaveMode::Overwrite)
+        .with_schema_mode(SchemaMode::Overwrite)
+        .with_partition_columns(["region"])
+        .await?;
+
+    assert_eq!(
+        table.snapshot()?.metadata().partition_columns(),
+        &["region"]
+    );
+    let schema = table.snapshot()?.schema();
+    for name in ["Company Very Short", "Super Name", "seats"] {
+        assert_eq!(schema.field(name), before.field(name));
+    }
+    assert_eq!(
+        schema
+            .field("region")
+            .and_then(StructField::column_mapping_id),
+        Some(4)
+    );
+
+    let batches = read_all(&table).await?;
+    assert_batches_sorted_eq! {
+        [
+            "+--------------------+-----------------+-------+--------+",
+            "| Company Very Short | Super Name      | seats | region |",
+            "+--------------------+-----------------+-------+--------+",
+            "| BME                | Timothy Lamb    | 7     | US     |",
+            "| BMS                | Anthony Johnson | 10    | EU     |",
+            "| BMS                | Nathan Bennett  | 4     | US     |",
+            "| BMS                | New Customer    | 1     | EU     |",
+            "+--------------------+-----------------+-------+--------+",
+        ],
+        &batches
+    };
+
+    // Write 3: overwrite again, moving the partitioning from `region` to `Company Very Short`.
+    let table = table
+        .write(vec![full_data])
+        .with_save_mode(SaveMode::Overwrite)
+        .with_schema_mode(SchemaMode::Overwrite)
+        .with_partition_columns(["Company Very Short"])
+        .await?;
+
+    assert_eq!(
+        table.snapshot()?.metadata().partition_columns(),
+        &["Company Very Short"]
+    );
+    let schema = table.snapshot()?.schema();
+    for name in ["Company Very Short", "Super Name", "seats"] {
+        assert_eq!(schema.field(name), before.field(name));
+    }
+    assert_eq!(
+        schema
+            .field("region")
+            .and_then(StructField::column_mapping_id),
+        Some(4)
+    );
+
+    let batches = read_all(&table).await?;
+    assert_batches_sorted_eq! {
+        [
+            "+--------------------+-----------------+-------+--------+",
+            "| Company Very Short | Super Name      | seats | region |",
+            "+--------------------+-----------------+-------+--------+",
+            "| BME                | Timothy Lamb    | 7     | US     |",
+            "| BMS                | Anthony Johnson | 10    | EU     |",
+            "| BMS                | Nathan Bennett  | 4     | US     |",
+            "| BMS                | New Customer    | 1     | EU     |",
+            "+--------------------+-----------------+-------+--------+",
+        ],
+        &batches
+    };
+
+    Ok(())
+}
+
 /// A schema overwrite with other columns keeps the id and physical name of the column that
 /// stays and gives the added column a new id.
 #[cfg(feature = "datafusion")]
