@@ -35,6 +35,7 @@ use url::Url;
 use super::builder::ensure_table_uri;
 use super::config::TablePropertiesExt;
 use crate::DeltaResult;
+use crate::kernel::models::actions::serde_path::encode_path;
 use crate::kernel::{Add, Metadata, Protocol, Snapshot};
 use crate::logstore::{LogStoreRef, ObjectStoreRef, StorageConfig};
 
@@ -200,6 +201,9 @@ impl BlindDeltaTable {
 
     /// Append files and return the committed table version.
     ///
+    /// Pass literal storage paths in `Add.path`, as returned by a writer's `flush`.
+    /// Paths are URI-encoded for the log; do not pre-encode them.
+    ///
     /// Statistics use the kernel transaction's statistics schema and JSON conversion rules.
     /// Malformed JSON or undecodable fields fail before publication; invalid date,
     /// timestamp and decimal values become null.
@@ -209,7 +213,7 @@ impl BlindDeltaTable {
 
     /// Atomically commit files and application transaction IDs.
     ///
-    /// Uses [`Self::commit`]'s statistics rules, retains IDs across retries, and updates
+    /// Uses [`Self::commit`]'s path and statistics rules, retains IDs across retries, and updates
     /// this handle to the returned commit version. On
     /// [`crate::DeltaTableError::VersionAlreadyExists`], reopen the table and check
     /// [`Self::transaction_version`] before retrying.
@@ -300,8 +304,9 @@ fn adds_to_record_batch(adds: &[Add], stats_schema: KernelSchemaRef) -> DeltaRes
     use arrow::array::{ArrayRef, Int64Array, MapBuilder, StringArray, StringBuilder};
     use arrow::datatypes::{DataType, Field, Fields, Schema};
 
-    let paths: Vec<&str> = adds.iter().map(|a| a.path.as_str()).collect();
-    let path_array: ArrayRef = Arc::new(arrow::array::StringArray::from(paths));
+    let path_array: ArrayRef = Arc::new(StringArray::from_iter_values(
+        adds.iter().map(|add| encode_path(&add.path)),
+    ));
 
     let mut map_builder = MapBuilder::new(None, StringBuilder::new(), StringBuilder::new());
     for add in adds {
@@ -820,6 +825,44 @@ mod tests {
     }
 
     #[test]
+    fn test_adds_to_record_batch_encodes_paths() {
+        use arrow::array::AsArray;
+
+        let cases = [
+            (
+                "hour=2023-01-01T12%3A00%3A00.000000Z/part.parquet",
+                "hour=2023-01-01T12%253A00%253A00.000000Z/part.parquet",
+            ),
+            ("part%252F.parquet", "part%25252F.parquet"),
+            (
+                "part with space#?.parquet",
+                "part%20with%20space%23%3F.parquet",
+            ),
+            ("café.parquet", "caf%C3%A9.parquet"),
+        ];
+        let adds: Vec<_> = cases
+            .iter()
+            .map(|(path, _)| Add {
+                path: (*path).to_string(),
+                ..Default::default()
+            })
+            .collect();
+        let stats_schema = Arc::new(
+            StructType::try_new([StructField::new("numRecords", DataType::LONG, true)]).unwrap(),
+        );
+        let batch = adds_to_record_batch(&adds, stats_schema).unwrap();
+        let paths = batch.column_by_name("path").unwrap().as_string::<i32>();
+
+        for (index, (_, expected)) in cases.iter().enumerate() {
+            assert_eq!(paths.value(index), *expected);
+            assert_eq!(
+                serde_json::to_value(&adds[index]).unwrap()["path"],
+                *expected
+            );
+        }
+    }
+
+    #[test]
     fn test_adds_to_record_batch_preserves_nested_statistics() {
         use arrow::array::{Array, AsArray};
         use arrow::datatypes::{Decimal128Type, Int64Type};
@@ -1210,6 +1253,78 @@ mod tests {
 
         let new_version = blind.commit(adds).await.unwrap();
         assert_eq!(new_version, 1);
+    }
+
+    #[tokio::test]
+    async fn test_blind_commit_encoded_partition_path_is_readable() {
+        use crate::datafile::DataFileReader;
+        use crate::datafile::reader::ParquetFileReader;
+        use crate::writer::{DeltaWriter, RecordBatchWriter};
+        use arrow::array::{Int32Array, TimestampMicrosecondArray};
+        use futures::TryStreamExt;
+
+        let table = CreateBuilder::new()
+            .with_location("memory:///")
+            .with_columns(vec![
+                StructField::new("id", DataType::INTEGER, true),
+                StructField::new("hour", DataType::TIMESTAMP, true),
+            ])
+            .with_partition_columns(vec!["hour"])
+            .await
+            .unwrap();
+        let log_store = table.log_store();
+        let mut blind = BlindDeltaTable::try_new_with_log_store(log_store.clone())
+            .await
+            .unwrap();
+        let mut writer = RecordBatchWriter::for_blind_appends(&blind).unwrap();
+        let batch = RecordBatch::try_new(
+            writer.arrow_schema(),
+            vec![
+                Arc::new(Int32Array::from(vec![42])),
+                Arc::new(
+                    TimestampMicrosecondArray::from(vec![1_672_574_400_000_000])
+                        .with_timezone("UTC"),
+                ),
+            ],
+        )
+        .unwrap();
+        writer.write(batch).await.unwrap();
+        let adds = writer.flush().await.unwrap();
+        assert_eq!(adds.len(), 1);
+        assert!(
+            adds[0]
+                .path
+                .starts_with("hour=2023-01-01T12%3A00%3A00.000000Z/")
+        );
+        let expected = serde_json::to_value(&adds[0]).unwrap();
+        let version = blind.commit(adds).await.unwrap();
+
+        let mut reopened = crate::DeltaTable::new(log_store.clone());
+        reopened.load().await.unwrap();
+        let files = reopened.get_files_by_partitions(&[]).await.unwrap();
+        assert_eq!(files.len(), 1);
+        let batches: Vec<RecordBatch> = ParquetFileReader::new(reopened.object_store())
+            .read_file(files[0].clone())
+            .await
+            .unwrap()
+            .try_collect()
+            .await
+            .unwrap();
+        assert_eq!(batches.len(), 1);
+        assert_eq!(batches[0].num_rows(), 1);
+        assert_eq!(
+            batches[0].column_by_name("id").unwrap().as_ref(),
+            &Int32Array::from(vec![42])
+        );
+
+        let bytes = log_store.read_commit_entry(version).await.unwrap().unwrap();
+        let actions: Vec<serde_json::Value> = serde_json::Deserializer::from_slice(&bytes)
+            .into_iter()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        let committed = actions.iter().find_map(|action| action.get("add")).unwrap();
+        assert_eq!(committed["path"], expected["path"]);
+        assert_eq!(committed["partitionValues"], expected["partitionValues"]);
     }
 
     #[tokio::test]
