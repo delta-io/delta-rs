@@ -14,22 +14,6 @@ use crate::DeltaResult;
 /// The table property with the largest column id the table has assigned so far.
 pub(crate) const COLUMN_MAPPING_MAX_COLUMN_ID: &str = "delta.columnMapping.maxColumnId";
 
-/// Every annotation that only means something on a column-mapped table.
-const COLUMN_MAPPING_KEYS: [ColumnMetadataKey; 5] = [
-    ColumnMetadataKey::ColumnMappingId,
-    ColumnMetadataKey::ColumnMappingPhysicalName,
-    ColumnMetadataKey::ColumnMappingNestedIds,
-    ColumnMetadataKey::ParquetFieldId,
-    ColumnMetadataKey::ParquetFieldNestedIds,
-];
-
-/// The annotations that are stored in the table schema.
-const ASSIGNED_KEYS: [ColumnMetadataKey; 3] = [
-    ColumnMetadataKey::ColumnMappingId,
-    ColumnMetadataKey::ColumnMappingPhysicalName,
-    ColumnMetadataKey::ColumnMappingNestedIds,
-];
-
 struct DropColumnMappingMetadata;
 
 impl<'a> SchemaTransform<'a> for DropColumnMappingMetadata {
@@ -37,7 +21,13 @@ impl<'a> SchemaTransform<'a> for DropColumnMappingMetadata {
 
     fn transform_struct_field(&mut self, field: &'a StructField) -> Cow<'a, StructField> {
         let mut field = self.recurse_into_struct_field(field).into_owned();
-        for key in &COLUMN_MAPPING_KEYS {
+        for key in [
+            ColumnMetadataKey::ColumnMappingId,
+            ColumnMetadataKey::ColumnMappingPhysicalName,
+            ColumnMetadataKey::ColumnMappingNestedIds,
+            ColumnMetadataKey::ParquetFieldId,
+            ColumnMetadataKey::ParquetFieldNestedIds,
+        ] {
             field.metadata.remove(key.as_ref());
         }
         Cow::Owned(field)
@@ -51,9 +41,27 @@ pub(crate) fn drop_column_mapping_metadata(schema: &StructType) -> StructType {
         .into_owned()
 }
 
+/// Gives every field of `schema` that has no column id or physical name a new one.
+///
+/// The fields that are annotated keep their annotations. New column ids are counted from the
+/// larger of `max_column_id` and the ids in `schema`. Returns the schema with the new
+/// `delta.columnMapping.maxColumnId`.
+pub(crate) fn assign_missing_column_mapping(
+    schema: &StructType,
+    max_column_id: Option<i64>,
+    mode: ColumnMappingMode,
+) -> DeltaResult<(StructType, i64)> {
+    let mut max_id = find_max_column_id_in_schema(schema)
+        .max(max_column_id)
+        .unwrap_or(0);
+    let schema = assign_column_mapping_metadata(schema, &mut max_id, false)?;
+    validate_schema_column_mapping(&schema, mode)?;
+    Ok((schema, max_id))
+}
+
 /// Which fields of the current table schema hand their column id and physical name to the field
 /// with the same path in the new schema.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy)]
 pub(crate) enum ColumnMappingReuse {
     /// Every field that is still there. The existing data files stay in the table, so their
     /// columns must keep resolving.
@@ -75,71 +83,47 @@ pub(crate) fn assign_column_mapping(
     mode: ColumnMappingMode,
     reuse: ColumnMappingReuse,
 ) -> DeltaResult<(StructType, i64)> {
-    let schema = reuse_struct(schema, Some(current), reuse)?;
+    let schema = reuse_struct(&drop_column_mapping_metadata(schema), current, reuse)?;
     let max_column_id = find_max_column_id_in_schema(current).max(max_column_id);
     assign_missing_column_mapping(&schema, max_column_id, mode)
 }
 
-/// Gives every field of `schema` that has no column id or physical name a new one.
-///
-/// The fields that are annotated keep their annotations. New column ids are counted from the
-/// larger of `max_column_id` and the ids in `schema`. Returns the schema with the new
-/// `delta.columnMapping.maxColumnId`.
-pub(crate) fn assign_missing_column_mapping(
-    schema: &StructType,
-    max_column_id: Option<i64>,
-    mode: ColumnMappingMode,
-) -> DeltaResult<(StructType, i64)> {
-    let mut max_id = find_max_column_id_in_schema(schema)
-        .max(max_column_id)
-        .unwrap_or(0);
-    let schema = assign_column_mapping_metadata(schema, &mut max_id, false)?;
-    validate_schema_column_mapping(&schema, mode)?;
-    Ok((schema, max_id))
-}
-
 fn reuse_struct(
     schema: &StructType,
-    current: Option<&StructType>,
+    current: &StructType,
     reuse: ColumnMappingReuse,
 ) -> DeltaResult<StructType> {
     let fields = schema
         .fields()
-        .map(|field| {
-            let current = current.and_then(|current| current.field(field.name()));
-            reuse_field(field, current, reuse)
+        .map(|field| match current.field(field.name()) {
+            Some(current) => reuse_field(field, current, reuse),
+            None => Ok(field.clone()),
         })
         .collect::<DeltaResult<Vec<_>>>()?;
     Ok(StructType::try_new(fields)?)
 }
 
+/// `field` carries no annotations, `current` is the field of the table schema at the same path.
 fn reuse_field(
     field: &StructField,
-    current: Option<&StructField>,
+    current: &StructField,
     reuse: ColumnMappingReuse,
 ) -> DeltaResult<StructField> {
     let mut new_field = field.clone();
-    for key in &COLUMN_MAPPING_KEYS {
-        new_field.metadata.remove(key.as_ref());
-    }
-    new_field.data_type = reuse_type(
-        field.data_type(),
-        current.map(StructField::data_type),
-        reuse,
-    )?;
+    new_field.data_type = reuse_type(field.data_type(), current.data_type(), reuse)?;
 
-    let Some(current) = current else {
-        return Ok(new_field);
-    };
     let reused = match reuse {
         ColumnMappingReuse::Always => true,
         ColumnMappingReuse::UnchangedType => {
-            reuse_type(current.data_type(), None, reuse)?
-                == reuse_type(field.data_type(), None, reuse)?
+            *DropColumnMappingMetadata.transform(current.data_type()) == *field.data_type()
         }
     };
     if reused {
-        for key in &ASSIGNED_KEYS {
+        for key in [
+            ColumnMetadataKey::ColumnMappingId,
+            ColumnMetadataKey::ColumnMappingPhysicalName,
+            ColumnMetadataKey::ColumnMappingNestedIds,
+        ] {
             if let Some(value) = current.metadata.get(key.as_ref()) {
                 new_field
                     .metadata
@@ -152,41 +136,25 @@ fn reuse_field(
 
 fn reuse_type(
     data_type: &DataType,
-    current: Option<&DataType>,
+    current: &DataType,
     reuse: ColumnMappingReuse,
 ) -> DeltaResult<DataType> {
-    Ok(match data_type {
-        DataType::Struct(fields) => {
-            let current = match current {
-                Some(DataType::Struct(current)) => Some(current.as_ref()),
-                _ => None,
-            };
+    Ok(match (data_type, current) {
+        (DataType::Struct(fields), DataType::Struct(current)) => {
             DataType::Struct(Box::new(reuse_struct(fields, current, reuse)?))
         }
-        DataType::Array(array) => {
-            let current = match current {
-                Some(DataType::Array(current)) => Some(current.element_type()),
-                _ => None,
-            };
+        (DataType::Array(array), DataType::Array(current)) => {
             DataType::Array(Box::new(ArrayType::new(
-                reuse_type(array.element_type(), current, reuse)?,
+                reuse_type(array.element_type(), current.element_type(), reuse)?,
                 array.contains_null(),
             )))
         }
-        DataType::Map(map) => {
-            let (current_key, current_value) = match current {
-                Some(DataType::Map(current)) => {
-                    (Some(current.key_type()), Some(current.value_type()))
-                }
-                _ => (None, None),
-            };
-            DataType::Map(Box::new(MapType::new(
-                reuse_type(map.key_type(), current_key, reuse)?,
-                reuse_type(map.value_type(), current_value, reuse)?,
-                map.value_contains_null(),
-            )))
-        }
-        other => other.clone(),
+        (DataType::Map(map), DataType::Map(current)) => DataType::Map(Box::new(MapType::new(
+            reuse_type(map.key_type(), current.key_type(), reuse)?,
+            reuse_type(map.value_type(), current.value_type(), reuse)?,
+            map.value_contains_null(),
+        ))),
+        _ => data_type.clone(),
     })
 }
 
