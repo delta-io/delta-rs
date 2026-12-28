@@ -1,4 +1,3 @@
-use std::collections::HashMap;
 use std::sync::Arc;
 
 use deltalake::{
@@ -8,6 +7,7 @@ use deltalake::{
 use pyo3::prelude::*;
 use pyo3_arrow::PyRecordBatchReader;
 
+use crate::session::PySessionConfig;
 use crate::{RawDeltaTable, convert_stream_to_reader, error::PythonError, utils::rt};
 
 /// PyQueryBuilder supports the _experimental_ `QueryBuilder` Python interface which allows users
@@ -24,13 +24,11 @@ pub(crate) struct PyQueryBuilder {
 impl PyQueryBuilder {
     #[new]
     #[pyo3(signature = (session_config = None))]
-    pub fn new(session_config: Option<HashMap<String, String>>) -> PyResult<Self> {
-        let delta_ctx = match session_config {
-            Some(overrides) => DeltaSessionContext::new_with_session_overrides(&overrides)
-                .map_err(PythonError::from)?,
-            None => DeltaSessionContext::new(),
+    pub fn new(session_config: Option<PySessionConfig>) -> PyResult<Self> {
+        let ctx = match session_config {
+            Some(session_config) => session_config.delta_context().map_err(PythonError::from)?,
+            None => DeltaSessionContext::new().into_inner(),
         };
-        let ctx = delta_ctx.into_inner();
 
         Ok(PyQueryBuilder { ctx })
     }

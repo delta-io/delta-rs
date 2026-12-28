@@ -1,5 +1,6 @@
 import warnings
 from datetime import date, datetime
+from decimal import Decimal
 from typing import Any
 
 
@@ -16,7 +17,9 @@ def encode_partition_value(val: Any) -> str:
     elif isinstance(val, date):
         return val.isoformat()
     elif isinstance(val, bytes):
-        return val.decode("unicode_escape", "backslashreplace")
+        return "".join(f"\\u{byte:04X}" for byte in val)
+    elif isinstance(val, Decimal):
+        return format(val, "f")
     else:
         raise ValueError(f"Could not encode partition value for type: {val}")
 
