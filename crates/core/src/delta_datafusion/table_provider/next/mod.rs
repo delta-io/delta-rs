@@ -43,6 +43,7 @@ use serde::{Deserialize, Serialize};
 use url::Url;
 
 pub use self::scan::DeltaScanExec;
+pub(crate) use self::scan::DeltaScanMetaExec;
 pub(crate) use self::scan::KernelScanPlan;
 use self::scan::ProjectedScanContract;
 pub(crate) use self::scan::RuntimeFileFilter;

@@ -78,7 +78,7 @@ use url::Url;
 
 pub use self::exec::DeltaScanExec;
 use self::exec::DvExecutionState;
-use self::exec_meta::DeltaScanMetaExec;
+pub(crate) use self::exec_meta::DeltaScanMetaExec;
 pub(crate) use self::plan::{KernelScanPlan, ProjectedScanContract, supports_filters_pushdown};
 use self::replay::{ScanFileContext, ScanFileStream};
 pub(crate) use self::runtime_filter::RuntimeFileFilter;
@@ -151,7 +151,11 @@ pub(super) async fn execution_plan(
     .await?;
 
     let file_id_field = scan_plan.contract.file_id_field.clone();
-    if scan_plan.is_metadata_only() && !scan_plan.contract.retain_row_index {
+    // A runtime filter only skips files of a Parquet scan.
+    if scan_plan.is_metadata_only()
+        && !scan_plan.contract.retain_row_index
+        && runtime_filter.is_none()
+    {
         let map_file = |(file_index, f): (usize, &ScanFileContext)| {
             Ok((
                 compact_internal_file_id(file_index),
