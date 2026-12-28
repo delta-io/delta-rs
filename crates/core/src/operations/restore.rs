@@ -619,31 +619,44 @@ mod tests {
 
     #[tokio::test]
     async fn restore_keeps_stats_from_a_checkpoint_with_only_struct_stats() -> DeltaResult<()> {
-        // The checkpoint at version 10 of this table holds the stats only as `stats_parsed`.
-        let table_name = "delta-1.2.1-only-struct-stats";
-        let file = "part-00000-7a509247-4f58-4453-9202-51d75dee59af-c000.snappy.parquet";
-        let tmp_dir = tempfile::TempDir::new().unwrap();
-        fs_extra::dir::copy(
-            format!("../test/tests/data/{table_name}"),
-            tmp_dir.path(),
-            &Default::default(),
-        )
-        .unwrap();
-        let table_uri = crate::ensure_table_uri(tmp_dir.path().join(table_name).to_str().unwrap())?;
-        let mut table = crate::open_table(table_uri).await?;
+        // The checkpoint at version 1 of this table holds the stats only as `stats_parsed`.
+        let file = "struct-stats.parquet";
+        let mut table = DeltaTable::new_in_memory()
+            .create()
+            .with_columns([StructField::new(
+                "id".to_string(),
+                DataType::Primitive(PrimitiveType::Integer),
+                true,
+            )])
+            .with_configuration([
+                ("delta.checkpoint.writeStatsAsJson", Some("false")),
+                ("delta.checkpoint.writeStatsAsStruct", Some("true")),
+            ])
+            .await?;
+        let mut add = crate::test_utils::make_test_add(file, &[], 1_725_000_000_000);
+        add.stats = Some(
+            r#"{"numRecords":1,"minValues":{"id":0},"maxValues":{"id":0},"nullCount":{"id":0}}"#
+                .to_string(),
+        );
+        commit_actions(&table, vec![Action::Add(add)]).await?;
+        table.load().await?;
+        crate::checkpoints::create_checkpoint(&table).await?;
 
-        // Remove a file of the checkpoint from the table and keep its Parquet file, so the
-        // restore has to add the file back.
+        // Remove the file of the checkpoint from the table, so the restore has to add it back.
         let remove = Remove {
             path: file.to_string(),
             data_change: true,
-            deletion_timestamp: Some(1_725_000_000_000),
+            deletion_timestamp: Some(1_725_000_001_000),
             ..Default::default()
         };
         commit_actions(&table, vec![Action::Remove(remove)]).await?;
         table.load().await?;
 
-        let (table, metrics) = table.restore().with_version_to_restore(10).await?;
+        let (table, metrics) = table
+            .restore()
+            .with_version_to_restore(1)
+            .with_ignore_missing_files(true)
+            .await?;
         assert_eq!(metrics.num_restored_file, 1);
 
         let version = table.version().unwrap();
@@ -662,9 +675,9 @@ mod tests {
         let stats: serde_json::Value =
             serde_json::from_str(restored.stats.as_deref().expect("the add has stats"))?;
         assert_eq!(stats["numRecords"], 1);
-        assert_eq!(stats["minValues"]["integer"], 0);
-        assert_eq!(stats["maxValues"]["integer"], 0);
-        assert_eq!(stats["nullCount"]["integer"], 0);
+        assert_eq!(stats["minValues"]["id"], 0);
+        assert_eq!(stats["maxValues"]["id"], 0);
+        assert_eq!(stats["nullCount"]["id"], 0);
 
         Ok(())
     }
