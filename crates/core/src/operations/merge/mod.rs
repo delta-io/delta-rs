@@ -60,7 +60,6 @@ use datafusion::{
 
 use delta_kernel::engine::arrow_conversion::{TryIntoArrow as _, TryIntoKernel as _};
 use delta_kernel::schema::ColumnMetadataKey;
-use delta_kernel::table_features::ColumnMappingMode;
 use filter::{
     DEFAULT_STREAMING_FILTER_BUFFER, try_construct_early_filter,
     try_construct_streaming_early_filter,
@@ -1756,8 +1755,10 @@ async fn execute(
         .or_else(|| find_node::<DeltaScanExec>(&write))
         .ok_or_else(err)?;
 
+    // The files are written against the schema that this commit defines.
+    let table_configuration = schema_delta.applied_to(snapshot.table_configuration())?;
     let (mut actions, write_plan_metrics) = write_execution_plan_v2(
-        snapshot.table_configuration(),
+        &table_configuration,
         &state,
         write,
         log_store.object_store(),
@@ -2068,14 +2069,6 @@ impl std::future::IntoFuture for MergeBuilder {
         Box::pin(async move {
             let snapshot = resolve_snapshot(&this.log_store, this.snapshot.clone(), None).await?;
             PROTOCOL.can_write_to(&snapshot)?;
-
-            if this.merge_schema
-                && snapshot.table_configuration().column_mapping_mode() != ColumnMappingMode::None
-            {
-                return Err(DeltaTableError::Generic(
-                    "Schema evolution on column-mapped tables is not yet supported".to_string(),
-                ));
-            }
 
             let parent = this.log_store.clone();
             let (snapshot, metrics) = with_operation(&parent, |log_store| async move {

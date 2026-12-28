@@ -1144,11 +1144,12 @@ async fn column_mapping_datafusion_insert_roundtrips() -> TestResult {
     Ok(())
 }
 
-/// `MERGE ... with_merge_schema(true)` on a column-mapped table must be rejected: that path builds
-/// replacement metadata without assigning column-mapping ids / physical names / maxColumnId.
+/// A merge with schema evolution adds the new column under a new id and physical name: the file
+/// it does not rewrite reads the column back as null, the updated and inserted rows keep their
+/// value.
 #[cfg(feature = "datafusion")]
 #[tokio::test(flavor = "multi_thread")]
-async fn column_mapping_merge_schema_evolution_rejected() -> TestResult {
+async fn column_mapping_merge_schema_evolution_roundtrip() -> TestResult {
     use std::sync::Arc;
 
     use arrow_array::{Int32Array, RecordBatch, StringArray};
@@ -1156,47 +1157,90 @@ async fn column_mapping_merge_schema_evolution_rejected() -> TestResult {
     use datafusion::prelude::{SessionContext, col};
 
     let (_tmp, url) = create_kernel_cm_table(&[("delta.columnMapping.mode", "name")]).await?;
-    let table = open_table(url).await?;
+    let mut table = open_table(url).await?;
 
-    // Source carries an extra column, so with_merge_schema(true) attempts to evolve the schema.
-    let source_schema = Arc::new(ArrowSchema::new(vec![
+    let table_schema = Arc::new(ArrowSchema::new(vec![
         Field::new("id", ArrowDataType::Int32, true),
         Field::new("value", ArrowDataType::Utf8, true),
-        Field::new("extra", ArrowDataType::Utf8, true),
     ]));
+    // One file per row, so that the merge leaves the file of id 1 as it is.
+    for (id, value) in [(1, "a"), (2, "b")] {
+        let batch = RecordBatch::try_new(
+            table_schema.clone(),
+            vec![
+                Arc::new(Int32Array::from(vec![id])),
+                Arc::new(StringArray::from(vec![value])),
+            ],
+        )?;
+        table = table.write(vec![batch]).await?;
+    }
+    let before = table.snapshot()?.schema();
+
     let source_batch = RecordBatch::try_new(
-        source_schema,
+        Arc::new(ArrowSchema::new(vec![
+            Field::new("id", ArrowDataType::Int32, true),
+            Field::new("value", ArrowDataType::Utf8, true),
+            Field::new("extra", ArrowDataType::Utf8, true),
+        ])),
         vec![
-            Arc::new(Int32Array::from(vec![1])),
-            Arc::new(StringArray::from(vec!["x"])),
-            Arc::new(StringArray::from(vec!["new"])),
+            Arc::new(Int32Array::from(vec![2, 3])),
+            Arc::new(StringArray::from(vec!["x", "y"])),
+            Arc::new(StringArray::from(vec!["updated", "inserted"])),
         ],
     )?;
-    let ctx = SessionContext::new();
-    let source = ctx.read_batch(source_batch)?;
+    let source = SessionContext::new().read_batch(source_batch)?;
 
-    let result = table
+    let (table, _metrics) = table
         .merge(source, col("target.id").eq(col("source.id")))
         .with_source_alias("source")
         .with_target_alias("target")
         .with_merge_schema(true)
+        .when_matched_update(|update| {
+            update
+                .update("value", col("source.value"))
+                .update("extra", col("source.extra"))
+        })?
         .when_not_matched_insert(|insert| {
             insert
                 .set("id", col("source.id"))
                 .set("value", col("source.value"))
                 .set("extra", col("source.extra"))
         })?
-        .await;
+        .await?;
 
-    let err =
-        result.expect_err("merge schema evolution should be rejected on column-mapped tables");
-    match err {
-        DeltaTableError::Generic(message) => assert_eq!(
-            message,
-            "Schema evolution on column-mapped tables is not yet supported"
-        ),
-        other => panic!("expected a Generic schema-evolution error, got: {other:?}"),
+    let snapshot = table.snapshot()?;
+    let schema = snapshot.schema();
+    for name in ["id", "value"] {
+        assert_eq!(schema.field(name), before.field(name));
     }
+    assert_eq!(
+        schema
+            .field("extra")
+            .and_then(StructField::column_mapping_id),
+        Some(3)
+    );
+    assert_eq!(
+        snapshot
+            .metadata()
+            .configuration()
+            .get("delta.columnMapping.maxColumnId")
+            .map(String::as_str),
+        Some("3")
+    );
+
+    let batches = read_all(&table).await?;
+    assert_batches_sorted_eq! {
+        [
+            "+----+-------+----------+",
+            "| id | value | extra    |",
+            "+----+-------+----------+",
+            "| 1  | a     |          |",
+            "| 2  | x     | updated  |",
+            "| 3  | y     | inserted |",
+            "+----+-------+----------+",
+        ],
+        &batches
+    };
 
     Ok(())
 }

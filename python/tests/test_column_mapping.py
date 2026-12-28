@@ -3,8 +3,7 @@
 Most of these round-trips run against the
 Spark-written, name-mode, string-partitioned fixture copied into a temp dir. They cover
 append/overwrite/delete/merge under the logical schema (the data is stored under physical
-``col-<uuid>`` names on disk), schema evolution in writes, and assert that schema evolution
-in merges is rejected.
+``col-<uuid>`` names on disk) and schema evolution in writes and merges.
 """
 
 import pathlib
@@ -225,8 +224,9 @@ def test_column_mapping_write_schema_overwrite(
     ]
 
 
-def test_column_mapping_merge_schema_evolution_rejected(tmp_path: pathlib.Path):
-    """Schema-evolving merge (merge_schema=True) is rejected on column-mapped tables."""
+def test_column_mapping_merge_schema_evolution(tmp_path: pathlib.Path):
+    """A merge with schema evolution adds the new column: the existing rows read it back as
+    null."""
     table_uri = _column_mapping_table(tmp_path)
     source = Table(
         {
@@ -243,22 +243,27 @@ def test_column_mapping_merge_schema_evolution_rejected(tmp_path: pathlib.Path):
             ),
         }
     )
-    with pytest.raises(
-        DeltaError,
-        match="Schema evolution on column-mapped tables is not yet supported",
-    ):
-        (
-            DeltaTable(table_uri)
-            .merge(
-                source=source,
-                predicate='t."Super Name" = s."Super Name"',
-                source_alias="s",
-                target_alias="t",
-                merge_schema=True,
-            )
-            .when_not_matched_insert_all()
-            .execute()
+    (
+        DeltaTable(table_uri)
+        .merge(
+            source=source,
+            predicate='t."Super Name" = s."Super Name"',
+            source_alias="s",
+            target_alias="t",
+            merge_schema=True,
         )
+        .when_not_matched_insert_all()
+        .execute()
+    )
+
+    assert _cm_read(table_uri, '"Super Name"', '"Super Name", extra') == [
+        {"Super Name": "Anthony Johnson", "extra": None},
+        {"Super Name": "Merged Row", "extra": 1},
+        {"Super Name": "Mr. Daniel Ferguson MD", "extra": None},
+        {"Super Name": "Nathan Bennett", "extra": None},
+        {"Super Name": "Stephanie Mcgrath", "extra": None},
+        {"Super Name": "Timothy Lamb", "extra": None},
+    ]
 
 
 def _new_column_mapping_table(tmp_path: pathlib.Path, configuration=None) -> str:
