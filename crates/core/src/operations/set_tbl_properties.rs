@@ -12,7 +12,9 @@ use futures::future::BoxFuture;
 use crate::DeltaResult;
 use crate::DeltaTable;
 use crate::errors::DeltaTableError;
-use crate::kernel::schema::column_mapping::assign_missing_column_mapping;
+use crate::kernel::schema::column_mapping::{
+    COLUMN_MAPPING_MAX_COLUMN_ID, assign_missing_column_mapping,
+};
 use crate::kernel::transaction::CommitProperties;
 use crate::kernel::{
     Action, ColumnMetadataKey, EagerSnapshot, Metadata, MetadataExt as _, MetadataValue,
@@ -124,10 +126,9 @@ fn apply_column_mapping_mode(
                 requested_mode,
             )?;
 
-            Ok(metadata.with_schema(Arc::new(schema))?.add_config_key(
-                "delta.columnMapping.maxColumnId".to_string(),
-                max_id.to_string(),
-            )?)
+            Ok(metadata
+                .with_schema(Arc::new(schema))?
+                .add_config_key(COLUMN_MAPPING_MAX_COLUMN_ID.to_string(), max_id.to_string())?)
         }
         _ => Err(DeltaTableError::Generic(format!(
             "Changing delta.columnMapping.mode from {current_mode:?} to {requested_mode:?} is not \

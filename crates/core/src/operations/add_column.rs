@@ -6,7 +6,9 @@ use futures::future::BoxFuture;
 use itertools::Itertools;
 use std::sync::Arc;
 
-use crate::kernel::schema::column_mapping::assign_missing_column_mapping;
+use crate::kernel::schema::column_mapping::{
+    COLUMN_MAPPING_MAX_COLUMN_ID, assign_missing_column_mapping,
+};
 use crate::kernel::schema::merge_delta_struct;
 use crate::kernel::transaction::CommitProperties;
 use crate::kernel::{
@@ -85,10 +87,8 @@ fn plan_add_column_actions(
             column_mapping_mode,
         )?;
         new_table_schema = schema;
-        metadata = metadata.add_config_key(
-            "delta.columnMapping.maxColumnId".to_string(),
-            max_id.to_string(),
-        )?;
+        metadata = metadata
+            .add_config_key(COLUMN_MAPPING_MAX_COLUMN_ID.to_string(), max_id.to_string())?;
     }
 
     let current_protocol = snapshot.protocol;

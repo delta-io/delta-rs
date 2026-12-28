@@ -11,6 +11,9 @@ use delta_kernel::transforms::{SchemaTransform, transform_output_type};
 use super::{ArrayType, ColumnMetadataKey, DataType, MapType, StructField, StructType};
 use crate::DeltaResult;
 
+/// The table property with the largest column id the table has assigned so far.
+pub(crate) const COLUMN_MAPPING_MAX_COLUMN_ID: &str = "delta.columnMapping.maxColumnId";
+
 /// Every annotation that only means something on a column-mapped table.
 const COLUMN_MAPPING_KEYS: [ColumnMetadataKey; 5] = [
     ColumnMetadataKey::ColumnMappingId,

@@ -11,7 +11,7 @@ use serde_json::Value;
 
 use crate::errors::{DeltaResult, DeltaTableError};
 use crate::kernel::schema::column_mapping::{
-    assign_missing_column_mapping, drop_column_mapping_metadata,
+    COLUMN_MAPPING_MAX_COLUMN_ID, assign_missing_column_mapping, drop_column_mapping_metadata,
 };
 use crate::kernel::transaction::{CommitBuilder, CommitProperties, TableReference};
 use crate::kernel::{Action, DataType, MetadataExt, ProtocolExt as _, StructField, StructType};
@@ -333,10 +333,7 @@ impl CreateBuilder {
                 replaced_max_column_id,
                 column_mapping_mode,
             )?;
-            configuration.insert(
-                "delta.columnMapping.maxColumnId".to_string(),
-                max_id.to_string(),
-            );
+            configuration.insert(COLUMN_MAPPING_MAX_COLUMN_ID.to_string(), max_id.to_string());
             mapped
         };
 

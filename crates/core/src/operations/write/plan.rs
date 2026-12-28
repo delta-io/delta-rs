@@ -34,7 +34,9 @@ use crate::delta_datafusion::{
 };
 use crate::errors::{DeltaResult, DeltaTableError};
 use crate::kernel::schema::cast::{merge_arrow_schema, normalize_for_delta};
-use crate::kernel::schema::column_mapping::{ColumnMappingReuse, assign_column_mapping};
+use crate::kernel::schema::column_mapping::{
+    COLUMN_MAPPING_MAX_COLUMN_ID, ColumnMappingReuse, assign_column_mapping,
+};
 use crate::kernel::{
     Action, ActiveAddOptions, Add, AddStatsPolicy, DataCheck as _, DeletionVectorDescriptor,
     EagerSnapshot, Metadata, MetadataExt as _, Protocol, ProtocolExt as _, Remove, Snapshot,
@@ -873,7 +875,7 @@ fn schema_delta_for_prepared_source(
     )?;
     if let Some(max_column_id) = max_column_id {
         metadata = metadata.add_config_key(
-            "delta.columnMapping.maxColumnId".to_string(),
+            COLUMN_MAPPING_MAX_COLUMN_ID.to_string(),
             max_column_id.to_string(),
         )?;
     }
