@@ -1075,8 +1075,6 @@ async fn column_mapping_datafusion_insert_roundtrips() -> TestResult {
 
 /// `MERGE ... with_merge_schema(true)` on a column-mapped table must be rejected: that path builds
 /// replacement metadata without assigning column-mapping ids / physical names / maxColumnId.
-/// Currently FAILS: the merge schema-evolution path is not guarded (the WriteBuilder guard does
-/// not cover it), so it does not produce the expected error.
 #[cfg(feature = "datafusion")]
 #[tokio::test(flavor = "multi_thread")]
 async fn column_mapping_merge_schema_evolution_rejected() -> TestResult {

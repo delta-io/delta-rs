@@ -3,7 +3,8 @@
 Most of these round-trips run against the
 Spark-written, name-mode, string-partitioned fixture copied into a temp dir. They cover
 append/overwrite/delete/merge under the logical schema (the data is stored under physical
-``col-<uuid>`` names on disk) and assert that schema evolution is rejected.
+``col-<uuid>`` names on disk), schema evolution in writes, and assert that schema evolution
+in merges is rejected.
 """
 
 import pathlib
@@ -43,14 +44,17 @@ def _cm_data(companies: list[str], names: list[str]) -> Table:
     )
 
 
-def _cm_read(table_uri: str, order_by: str) -> list[dict]:
-    """Read the fixture's two logical columns back via QueryBuilder as a list of row dicts."""
+def _cm_read(
+    table_uri: str,
+    order_by: str,
+    columns: str = '"Company Very Short", "Super Name"',
+) -> list[dict]:
+    """Read `columns`, by default the fixture's two logical columns, back via QueryBuilder as a
+    list of row dicts."""
     result = (
         QueryBuilder()
         .register("tbl", DeltaTable(table_uri))
-        .execute(
-            f'select "Company Very Short", "Super Name" from tbl order by {order_by}'
-        )
+        .execute(f"select {columns} from tbl order by {order_by}")
         .read_all()
     )
     return result.to_struct_array().to_pylist()
@@ -185,13 +189,7 @@ def test_column_mapping_write_schema_merge(tmp_path: pathlib.Path):
     )
     write_deltalake(table_uri, evolving, mode="append", schema_mode="merge")
 
-    result = (
-        QueryBuilder()
-        .register("tbl", DeltaTable(table_uri))
-        .execute('select "Super Name", extra from tbl order by "Super Name"')
-        .read_all()
-    )
-    assert result.to_struct_array().to_pylist() == [
+    assert _cm_read(table_uri, '"Super Name"', '"Super Name", extra') == [
         {"Super Name": "Anthony Johnson", "extra": None},
         {"Super Name": "Mr. Daniel Ferguson MD", "extra": None},
         {"Super Name": "Nathan Bennett", "extra": None},
