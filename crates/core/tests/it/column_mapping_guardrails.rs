@@ -420,6 +420,77 @@ async fn column_mapping_schema_overwrite_changes_columns() -> TestResult {
     Ok(())
 }
 
+/// A schema overwrite with a predicate keeps the files the predicate does not match, so a column
+/// with a new type keeps its id and physical name and those files stay readable.
+#[cfg(feature = "datafusion")]
+#[tokio::test]
+async fn column_mapping_schema_overwrite_with_predicate_keeps_columns() -> TestResult {
+    use std::sync::Arc;
+
+    use arrow_array::{ArrayRef, Int32Array, Int64Array, RecordBatch, StringArray};
+    use arrow_schema::{DataType as ArrowDataType, Field, Schema};
+    use datafusion::prelude::{col, lit};
+    use deltalake_core::operations::write::SchemaMode;
+    use deltalake_core::protocol::SaveMode;
+
+    fn batch(id: &str, value: ArrayRef) -> TestResult<RecordBatch> {
+        let schema = Schema::new(vec![
+            Field::new("id", ArrowDataType::Utf8, true),
+            Field::new("value", value.data_type().clone(), true),
+        ]);
+        Ok(RecordBatch::try_new(
+            Arc::new(schema),
+            vec![Arc::new(StringArray::from(vec![id])), value],
+        )?)
+    }
+
+    let table = DeltaTable::new_in_memory()
+        .create()
+        .with_columns([
+            StructField::nullable("id", DataType::STRING),
+            StructField::nullable("value", DataType::INTEGER),
+        ])
+        .with_configuration([("delta.columnMapping.mode", Some("name"))])
+        .await?;
+    let table = table
+        .write(vec![batch("A", Arc::new(Int32Array::from(vec![1])))?])
+        .await?;
+    let table = table
+        .write(vec![batch("B", Arc::new(Int32Array::from(vec![2])))?])
+        .await?;
+    let before = table.snapshot()?.schema();
+
+    let table = table
+        .write(vec![batch("A", Arc::new(Int64Array::from(vec![10])))?])
+        .with_save_mode(SaveMode::Overwrite)
+        .with_schema_mode(SchemaMode::Overwrite)
+        .with_replace_where(col("id").eq(lit("A")))
+        .await?;
+
+    let schema = table.snapshot()?.schema();
+    let value = schema.field("value").ok_or("value field is missing")?;
+    assert_eq!(value.data_type(), &DataType::LONG);
+    assert_eq!(
+        Some(value.metadata()),
+        before.field("value").map(StructField::metadata)
+    );
+
+    let batches = read_all(&table).await?;
+    assert_batches_sorted_eq! {
+        [
+            "+----+-------+",
+            "| id | value |",
+            "+----+-------+",
+            "| A  | 10    |",
+            "| B  | 2     |",
+            "+----+-------+",
+        ],
+        &batches
+    };
+
+    Ok(())
+}
+
 #[tokio::test]
 async fn column_mapping_guardrails_legacy_writers_reject() -> TestResult {
     let (_temp_dir, table_path, table) = copied_column_mapping_table().await?;

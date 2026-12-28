@@ -448,6 +448,7 @@ pub(super) fn prepare_write(input: WritePreparationInput<'_>) -> DeltaResult<Pre
         schema_mode,
         schema_drift,
         new_schema.as_deref(),
+        predicate.is_some(),
     )?;
 
     let exact_validation = resolve_exact_validation(session, &insert_plan, predicate)?;
@@ -795,6 +796,7 @@ fn metadata_with_schema_and_partition_columns(
     Ok(serde_json::from_value(value)?)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn schema_delta_for_prepared_source(
     snapshot: Option<&EagerSnapshot>,
     insert_plan: &LogicalPlan,
@@ -803,6 +805,7 @@ fn schema_delta_for_prepared_source(
     schema_mode: Option<SchemaMode>,
     schema_drift: bool,
     new_schema: Option<&Schema>,
+    has_predicate: bool,
 ) -> DeltaResult<SchemaDelta> {
     let Some(snapshot) = snapshot else {
         return Ok(SchemaDelta::default());
@@ -832,9 +835,9 @@ fn schema_delta_for_prepared_source(
     let (schema_struct, max_column_id) = if column_mapping_mode == ColumnMappingMode::None {
         (schema_struct, None)
     } else {
-        // An overwrite replaces every data file, a merge keeps them.
+        // Only an overwrite without a predicate replaces every data file.
         let reuse = match schema_mode {
-            Some(SchemaMode::Overwrite) => ColumnMappingReuse::UnchangedType,
+            Some(SchemaMode::Overwrite) if !has_predicate => ColumnMappingReuse::UnchangedType,
             _ => ColumnMappingReuse::Always,
         };
         let (schema, max_column_id) = assign_column_mapping(
