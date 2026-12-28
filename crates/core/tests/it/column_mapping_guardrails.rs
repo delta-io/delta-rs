@@ -753,9 +753,8 @@ async fn column_mapping_guardrails_add_feature_still_allows_column_mapping() -> 
 }
 
 /// Writing change data to a column-mapped table is correct: the `_change_data` files use physical
-/// column names, and a column-mapping-aware reader (here kernel's `TableChanges`) resolves them
-/// back to the logical schema. This is the round-trip delta-rs's own (CM-unaware) `load_cdf`
-/// cannot yet do — proving the write side is spec-correct independent of that reader gap.
+/// column names, and another column-mapping-aware reader (here kernel's `TableChanges`) resolves
+/// them back to the logical schema.
 #[cfg(feature = "datafusion")]
 #[tokio::test(flavor = "multi_thread")]
 async fn column_mapping_cdf_write_is_kernel_readable() -> TestResult {
