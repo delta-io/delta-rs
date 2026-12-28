@@ -35,6 +35,7 @@ use url::Url;
 use super::builder::ensure_table_uri;
 use super::config::TablePropertiesExt;
 use crate::DeltaResult;
+use crate::kernel::models::actions::serde_path::encode_path;
 use crate::kernel::{Add, Metadata, Protocol, Snapshot};
 use crate::logstore::{LogStoreRef, ObjectStoreRef, StorageConfig};
 
@@ -200,6 +201,9 @@ impl BlindDeltaTable {
 
     /// Append files and return the committed table version.
     ///
+    /// Pass literal storage paths in `Add.path`, as returned by a writer's `flush`.
+    /// Paths are URI-encoded for the log; do not pre-encode them.
+    ///
     /// Statistics use the kernel transaction's statistics schema and JSON conversion rules.
     /// Malformed JSON or undecodable fields fail before publication; invalid date,
     /// timestamp and decimal values become null.
@@ -209,7 +213,7 @@ impl BlindDeltaTable {
 
     /// Atomically commit files and application transaction IDs.
     ///
-    /// Uses [`Self::commit`]'s statistics rules, retains IDs across retries, and updates
+    /// Uses [`Self::commit`]'s path and statistics rules, retains IDs across retries, and updates
     /// this handle to the returned commit version. On
     /// [`crate::DeltaTableError::VersionAlreadyExists`], reopen the table and check
     /// [`Self::transaction_version`] before retrying.
@@ -300,8 +304,9 @@ fn adds_to_record_batch(adds: &[Add], stats_schema: KernelSchemaRef) -> DeltaRes
     use arrow::array::{ArrayRef, Int64Array, MapBuilder, StringArray, StringBuilder};
     use arrow::datatypes::{DataType, Field, Fields, Schema};
 
-    let paths: Vec<&str> = adds.iter().map(|a| a.path.as_str()).collect();
-    let path_array: ArrayRef = Arc::new(arrow::array::StringArray::from(paths));
+    let path_array: ArrayRef = Arc::new(StringArray::from_iter_values(
+        adds.iter().map(|add| encode_path(&add.path)),
+    ));
 
     let mut map_builder = MapBuilder::new(None, StringBuilder::new(), StringBuilder::new());
     for add in adds {
