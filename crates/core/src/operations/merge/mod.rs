@@ -1775,7 +1775,10 @@ async fn execute(
 
     metrics.rewrite_time_ms = write_plan_metrics.write_time_ms;
     metrics.scan_time_ms = write_plan_metrics.scan_time_ms;
-    metrics.num_target_files_added = actions.len();
+    metrics.num_target_files_added = actions
+        .iter()
+        .filter(|action| matches!(action, Action::Add(_)))
+        .count();
 
     let survivors = barrier
         .downcast_ref::<MergeBarrierExec>()
