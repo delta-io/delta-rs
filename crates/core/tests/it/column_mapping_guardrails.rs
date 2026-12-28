@@ -518,6 +518,207 @@ async fn column_mapping_partition_evolution_roundtrip() -> TestResult {
     Ok(())
 }
 
+#[cfg(feature = "datafusion")]
+fn assert_partition_mismatch(err: &DeltaTableError) {
+    assert!(
+        err.to_string()
+            .contains("Specified table partitioning does not match table partitioning"),
+        "expected a partition mismatch rejection, got: {err}"
+    );
+}
+
+/// Reopens the table and asserts that it is still exactly the partitioned base state: same
+/// version, partition columns, schema, data files and rows.
+#[cfg(feature = "datafusion")]
+async fn assert_partitioned_base_state(
+    table_url: &Url,
+    table_path: &Path,
+    version: deltalake_core::kernel::Version,
+    schema: &deltalake_core::kernel::SchemaRef,
+    files: &BTreeSet<PathBuf>,
+) -> TestResult {
+    let table = open_table(table_url.clone()).await?;
+    assert_eq!(
+        table.snapshot()?.version(),
+        version,
+        "a rejected write must not commit"
+    );
+    assert_eq!(
+        table.snapshot()?.metadata().partition_columns(),
+        &["region"]
+    );
+    assert_eq!(
+        &table.snapshot()?.schema(),
+        schema,
+        "a rejected write must not change the schema"
+    );
+    assert_eq!(
+        &collect_data_files(table_path)?,
+        files,
+        "a rejected write must not write data files"
+    );
+
+    let batches = read_all(&table).await?;
+    assert_batches_sorted_eq! {
+        [
+            "+--------------------+-----------------+-------+--------+",
+            "| Company Very Short | Super Name      | seats | region |",
+            "+--------------------+-----------------+-------+--------+",
+            "| BME                | Timothy Lamb    | 7     | US     |",
+            "| BMS                | Anthony Johnson | 10    | EU     |",
+            "| BMS                | Nathan Bennett  | 4     | US     |",
+            "+--------------------+-----------------+-------+--------+",
+        ],
+        &batches
+    };
+    Ok(())
+}
+
+/// A non-overwrite write that tries to change the partition columns is rejected before anything
+/// is committed, whether or not it also evolves the schema. After each rejection the table keeps
+/// its version, partitioning, schema, data files and rows, and a later valid append with schema
+/// merge still succeeds.
+#[cfg(feature = "datafusion")]
+#[tokio::test]
+async fn column_mapping_append_partition_change_is_rejected_without_side_effects() -> TestResult {
+    use std::sync::Arc;
+
+    use arrow_array::{Int32Array, RecordBatch, StringArray};
+    use arrow_schema::{DataType as ArrowDataType, Field, Schema};
+    use deltalake_core::operations::write::SchemaMode;
+    use deltalake_core::protocol::SaveMode;
+
+    let temp_dir = tempfile::tempdir()?;
+    let table_path = temp_dir.path().join("append_partition_change_cm");
+    let table_url = Url::from_directory_path(&table_path).unwrap();
+    let table = deltalake_core::DeltaTableBuilder::from_url(table_url.clone())?
+        .build()?
+        .create()
+        .with_columns([
+            StructField::nullable("Company Very Short", DataType::STRING),
+            StructField::nullable("Super Name", DataType::STRING),
+            StructField::nullable("seats", DataType::INTEGER),
+            StructField::nullable("region", DataType::STRING),
+        ])
+        .with_partition_columns(["region"])
+        .with_configuration([("delta.columnMapping.mode", Some("name"))])
+        .await?;
+
+    let base = RecordBatch::try_new(
+        Arc::new(Schema::new(vec![
+            Field::new("Company Very Short", ArrowDataType::Utf8, true),
+            Field::new("Super Name", ArrowDataType::Utf8, true),
+            Field::new("seats", ArrowDataType::Int32, true),
+            Field::new("region", ArrowDataType::Utf8, true),
+        ])),
+        vec![
+            Arc::new(StringArray::from(vec!["BMS", "BMS", "BME"])),
+            Arc::new(StringArray::from(vec![
+                "Anthony Johnson",
+                "Nathan Bennett",
+                "Timothy Lamb",
+            ])),
+            Arc::new(Int32Array::from(vec![10, 4, 7])),
+            Arc::new(StringArray::from(vec!["EU", "US", "US"])),
+        ],
+    )?;
+    let table = table.write(vec![base.clone()]).await?;
+    assert_eq!(
+        table.snapshot()?.metadata().partition_columns(),
+        &["region"]
+    );
+
+    let version = table.snapshot()?.version();
+    let schema = table.snapshot()?.schema();
+    let files = collect_data_files(&table_path)?;
+    assert_partitioned_base_state(&table_url, &table_path, version, &schema, &files).await?;
+
+    // Batch with a new `extra` column and one new row, used by the schema-evolving attempt and by
+    // the final valid append.
+    let new_customer = RecordBatch::try_new(
+        Arc::new(Schema::new(vec![
+            Field::new("Company Very Short", ArrowDataType::Utf8, true),
+            Field::new("Super Name", ArrowDataType::Utf8, true),
+            Field::new("seats", ArrowDataType::Int32, true),
+            Field::new("region", ArrowDataType::Utf8, true),
+            Field::new("extra", ArrowDataType::Int32, true),
+        ])),
+        vec![
+            Arc::new(StringArray::from(vec!["BMS"])),
+            Arc::new(StringArray::from(vec!["New Customer"])),
+            Arc::new(Int32Array::from(vec![1])),
+            Arc::new(StringArray::from(vec!["EU"])),
+            Arc::new(Int32Array::from(vec![5])),
+        ],
+    )?;
+
+    // Attempt 1: append with schema merge that adds `extra` and changes the partitioning.
+    let table = open_table(table_url.clone()).await?;
+    let err = table
+        .write(vec![new_customer.clone()])
+        .with_save_mode(SaveMode::Append)
+        .with_schema_mode(SchemaMode::Merge)
+        .with_partition_columns(["Company Very Short"])
+        .await
+        .expect_err("append with schema merge must not change partition columns");
+    assert_partition_mismatch(&err);
+    assert_partitioned_base_state(&table_url, &table_path, version, &schema, &files).await?;
+
+    // Attempt 2: plain append that changes the partitioning.
+    let table = open_table(table_url.clone()).await?;
+    let err = table
+        .write(vec![base.clone()])
+        .with_save_mode(SaveMode::Append)
+        .with_partition_columns(["Company Very Short"])
+        .await
+        .expect_err("append must not change partition columns");
+    assert_partition_mismatch(&err);
+    assert_partitioned_base_state(&table_url, &table_path, version, &schema, &files).await?;
+
+    // Attempt 3: plain append that drops all partitioning.
+    let table = open_table(table_url.clone()).await?;
+    let err = table
+        .write(vec![base.clone()])
+        .with_save_mode(SaveMode::Append)
+        .with_partition_columns(std::iter::empty::<&str>())
+        .await
+        .expect_err("append must not remove partition columns");
+    assert_partition_mismatch(&err);
+    assert_partitioned_base_state(&table_url, &table_path, version, &schema, &files).await?;
+
+    // The table is still usable: a valid append with schema merge, keeping `region` as the
+    // partition column, commits and reads back in full.
+    let table = open_table(table_url.clone()).await?;
+    let table = table
+        .write(vec![new_customer])
+        .with_save_mode(SaveMode::Append)
+        .with_schema_mode(SchemaMode::Merge)
+        .with_partition_columns(["region"])
+        .await?;
+    assert_eq!(
+        table.snapshot()?.metadata().partition_columns(),
+        &["region"]
+    );
+    assert_eq!(table.snapshot()?.schema().fields().count(), 5);
+
+    let batches = read_all(&table).await?;
+    assert_batches_sorted_eq! {
+        [
+            "+--------------------+-----------------+-------+--------+-------+",
+            "| Company Very Short | Super Name      | seats | region | extra |",
+            "+--------------------+-----------------+-------+--------+-------+",
+            "| BME                | Timothy Lamb    | 7     | US     |       |",
+            "| BMS                | Anthony Johnson | 10    | EU     |       |",
+            "| BMS                | Nathan Bennett  | 4     | US     |       |",
+            "| BMS                | New Customer    | 1     | EU     | 5     |",
+            "+--------------------+-----------------+-------+--------+-------+",
+        ],
+        &batches
+    };
+
+    Ok(())
+}
+
 /// A schema overwrite with other columns keeps the id and physical name of the column that
 /// stays and gives the added column a new id.
 #[cfg(feature = "datafusion")]
