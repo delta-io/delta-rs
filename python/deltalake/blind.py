@@ -50,7 +50,9 @@ class BlindDeltaTable:
         Parameters
         ----------
         add_actions : list[AddAction]
-            Table-relative files with accurate metadata and ``data_change=True``.
+            Files with accurate metadata and ``data_change=True``. ``path`` may be
+            relative to the table root, an absolute URI path, or a URL. Supply
+            literal path characters; URI encoding is applied on commit.
             Files must match the table schema and protocol; contents are not read.
 
         Returns

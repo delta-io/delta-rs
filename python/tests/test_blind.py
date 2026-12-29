@@ -3,6 +3,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from pathlib import Path
 from threading import Barrier
+from urllib.parse import unquote, urlsplit
 
 import pytest
 from arro3.core import Array, DataType, Table
@@ -76,6 +77,32 @@ def test_storage_options_select_local_backend_root(tmp_path: Path):
     assert table.commit([_write_add(table_path, "part.parquet", [42])]) == 1
     assert DeltaTable(table_path).version() == 1
     assert _read_ids(table_path) == [42]
+
+
+@pytest.mark.parametrize("path_kind", ["relative", "absolute-uri-path", "file-url"])
+def test_commit_path_forms(tmp_path: Path, path_kind: str):
+    DeltaTable.create(tmp_path, Schema([Field("id", "long")]))
+    add = _write_add(tmp_path, "nested/part space%3A.parquet", [42])
+    file_uri = (tmp_path / add.path).as_uri()
+    # Remove only the escaping added by as_uri(); commit takes literal characters.
+    paths = {
+        "relative": add.path,
+        "absolute-uri-path": unquote(urlsplit(file_uri).path),
+        "file-url": unquote(file_uri),
+    }
+    add = replace(add, path=paths[path_kind])
+
+    version = BlindDeltaTable(tmp_path).commit([add])
+
+    actions = [
+        json.loads(line)
+        for line in (tmp_path / "_delta_log" / f"{version:020}.json")
+        .read_text()
+        .splitlines()
+    ]
+    committed = next(action["add"] for action in actions if "add" in action)
+    assert unquote(committed["path"]) == add.path
+    assert _read_ids(tmp_path) == [42]
 
 
 @pytest.mark.parametrize("partition", ["west", None], ids=["value", "null"])
