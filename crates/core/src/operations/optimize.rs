@@ -1995,10 +1995,10 @@ pub(super) mod zorder {
                     "| int | str | int_large |",
                     "+-----+-----+-----------+",
                     "| 5   |     | 5         |",
-                    "| 4   | x   | 40        |",
-                    "| 2   | x   | 2000      |",
                     "| 3   | a   | 300       |",
                     "| 1   | a   | 10000     |",
+                    "| 4   | x   | 40        |",
+                    "| 2   | x   | 2000      |",
                     "+-----+-----+-----------+",
                 ];
 
@@ -2241,8 +2241,10 @@ pub(super) mod zorder {
                 // `num_columns` bits, offset by `col_pos` when interleaving.
                 // So if there are 3 columns, and we are the second column, then
                 // we place values at index: 1, 4, 7, 10, etc.
-                let bit_pos = (bit_i * num_columns) + col_pos;
-                let out_pos = (row_offset * 8) + bit_pos;
+                // Keys compare from the most significant bit of each byte, while bit
+                // indices start at the least significant one, hence the `^ 7`.
+                let bit_pos = ((bit_i ^ 7) * num_columns) + col_pos;
+                let out_pos = (row_offset * 8) + (bit_pos ^ 7);
                 // Safety: we pre-sized the output vector in the outer function
                 unsafe { set_bit_raw(out.as_mut_ptr(), out_pos) };
             }
@@ -2305,11 +2307,11 @@ pub(super) mod zorder {
             assert_eq!(
                 data.value_data(),
                 &[
-                    28, 0, 0, 133, 128, 13, 130, 0, 9, 128, 4, 9, 128, 32, 9, 2, 0, 9, 130, 4, 1,
-                    16, 32, 9, 18, 32, 9, 147, 36, 73, 16, 36, 1, 0, 0, 1, 2, 0, 8, 0, 0, 1, 144,
-                    4, 9, 2, 0, 9, 28, 0, 0, 26, 129, 13, 2, 0, 9, 128, 32, 9, 0, 0, 0, 0, 0, 0, 0,
-                    0, 0, 0, 0, 0, 0, 0, 0, 19, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-                    0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+                    0, 0, 49, 27, 0, 133, 9, 0, 130, 9, 4, 128, 9, 32, 128, 9, 0, 2, 1, 4, 130, 9,
+                    32, 16, 9, 32, 18, 73, 36, 150, 1, 36, 16, 1, 0, 0, 8, 0, 2, 1, 0, 0, 9, 4,
+                    144, 9, 0, 2, 0, 0, 49, 27, 0, 114, 9, 0, 2, 9, 32, 128, 0, 0, 0, 0, 0, 0, 0,
+                    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 22, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+                    0, 0, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
                     0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0
                 ]
             );
