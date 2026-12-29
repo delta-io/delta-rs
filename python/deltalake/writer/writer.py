@@ -1,9 +1,11 @@
 from __future__ import annotations
 
+import json
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import (
     TYPE_CHECKING,
+    Any,
     Literal,
     overload,
 )
@@ -31,7 +33,7 @@ def write_deltalake(
     data: ArrowStreamExportable | ArrowArrayExportable | Sequence[ArrowArrayExportable],
     *,
     partition_by: list[str] | str | None = ...,
-    mode: Literal["error", "append", "ignore"] = ...,
+    mode: Literal["error", "append"] = ...,
     name: str | None = ...,
     description: str | None = ...,
     configuration: Mapping[str, str | None] | None = ...,
@@ -43,7 +45,28 @@ def write_deltalake(
     commit_properties: CommitProperties | None = ...,
     post_commithook_properties: PostCommitHookProperties | None = ...,
     session_config: SessionConfig | Mapping[str, SessionConfigValue] | None = ...,
-) -> None: ...
+) -> dict[str, Any]: ...
+
+
+@overload
+def write_deltalake(
+    table_or_uri: str | Path | DeltaTable,
+    data: ArrowStreamExportable | ArrowArrayExportable | Sequence[ArrowArrayExportable],
+    *,
+    partition_by: list[str] | str | None = ...,
+    mode: Literal["ignore"],
+    name: str | None = ...,
+    description: str | None = ...,
+    configuration: Mapping[str, str | None] | None = ...,
+    format_options: Mapping[str, str] | None = ...,
+    schema_mode: Literal["merge", "overwrite"] | None = ...,
+    storage_options: dict[str, str] | None = ...,
+    target_file_size: int | None = ...,
+    writer_properties: WriterProperties | None = ...,
+    commit_properties: CommitProperties | None = ...,
+    post_commithook_properties: PostCommitHookProperties | None = ...,
+    session_config: SessionConfig | Mapping[str, SessionConfigValue] | None = ...,
+) -> dict[str, Any] | None: ...
 
 
 @overload
@@ -65,7 +88,7 @@ def write_deltalake(
     commit_properties: CommitProperties | None = ...,
     post_commithook_properties: PostCommitHookProperties | None = ...,
     session_config: SessionConfig | Mapping[str, SessionConfigValue] | None = ...,
-) -> None: ...
+) -> dict[str, Any]: ...
 
 
 def write_deltalake(
@@ -86,7 +109,7 @@ def write_deltalake(
     commit_properties: CommitProperties | None = None,
     post_commithook_properties: PostCommitHookProperties | None = None,
     session_config: SessionConfig | Mapping[str, SessionConfigValue] | None = None,
-) -> None:
+) -> dict[str, Any] | None:
     """Write to a Delta Lake table
 
     If the table does not already exist, it will be created.
@@ -120,6 +143,17 @@ def write_deltalake(
             [DataFusion configuration settings](https://datafusion.apache.org/user-guide/configs.html). They are
             applied on top of the deltalake defaults. For example, `SessionConfig().with_target_partitions(1)`
             writes the rows in the order of the input.
+
+    Returns:
+        The metrics recorded for the write in the table history, or None if ``mode="ignore"`` skipped the write because the table already exists.
+
+    Example:
+        ```python
+        from deltalake import write_deltalake
+
+        metrics = write_deltalake("tmp/my-table", data)
+        metrics["num_added_rows"]
+        ```
     """
     session_config = _resolve_session_config(session_config)
     table, table_uri = try_get_table_and_table_uri(table_or_uri, storage_options)
@@ -131,7 +165,7 @@ def write_deltalake(
         partition_by = [partition_by]
 
     if table is not None and mode == "ignore":
-        return
+        return None
 
     if isinstance(data, Sequence):
         data = RecordBatchReader.from_batches(data[0].schema, data)  # type: ignore
@@ -149,7 +183,7 @@ def write_deltalake(
     )
 
     if table:
-        table._table.write(
+        metrics = table._table.write(
             data=data,
             batch_schema=compatible_delta_schema,
             partition_by=partition_by,
@@ -167,7 +201,7 @@ def write_deltalake(
             session_config=session_config,
         )
     else:
-        write_deltalake_rust(
+        metrics = write_deltalake_rust(
             table_uri=table_uri,
             data=data,
             batch_schema=compatible_delta_schema,
@@ -186,3 +220,5 @@ def write_deltalake(
             post_commithook_properties=post_commithook_properties,
             session_config=session_config,
         )
+
+    return json.loads(metrics)

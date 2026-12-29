@@ -2218,8 +2218,8 @@ impl RawDeltaTable {
         commit_properties: Option<PyCommitProperties>,
         post_commithook_properties: Option<PyPostCommitHookProperties>,
         session_config: Option<PySessionConfig>,
-    ) -> PyResult<()> {
-        let table = py.detach(|| {
+    ) -> PyResult<String> {
+        let (table, metrics) = py.detach(|| {
             let save_mode = mode.parse().map_err(PythonError::from)?;
 
             let mut builder = WriteBuilder::new(
@@ -2298,13 +2298,13 @@ impl RawDeltaTable {
                 builder = builder.with_commit_properties(commit_properties);
             };
 
-            rt().block_on(builder.into_future())
+            rt().block_on(builder.execute_with_metrics())
                 .map_err(PythonError::from)
                 .map_err(PyErr::from)
         })?;
 
         self.set_state(table.state)?;
-        Ok(())
+        serde_json::to_string(&metrics).map_err(to_rt_err)
     }
 
     #[pyo3(signature = (session=None))]
@@ -3187,7 +3187,7 @@ fn write_to_deltalake(
     commit_properties: Option<PyCommitProperties>,
     post_commithook_properties: Option<PyPostCommitHookProperties>,
     session_config: Option<PySessionConfig>,
-) -> PyResult<()> {
+) -> PyResult<String> {
     let raw_table: DeltaResult<RawDeltaTable> = py.detach(|| {
         let options = storage_options.clone().unwrap_or_default();
         let table_url = deltalake::table::builder::ensure_table_uri(&table_uri)?;

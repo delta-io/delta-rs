@@ -34,6 +34,37 @@ partition columns. This is only supported for full table overwrites. Overwrites
 that use a `predicate` (also known as `replaceWhere`) must keep the existing
 partition columns because they replace only a subset of the table.
 
+## Inspecting what was written
+
+`write_deltalake` returns the metrics of the write, the same ones that are recorded
+under `operationMetrics` in the table history:
+
+``` python
+>>> write_deltalake('path/to/table', df, mode='append')
+{'num_added_files': 1, 'num_removed_files': 0, 'num_partitions': 0, 'num_added_rows': 3, 'execution_time_ms': 12, 'num_retries': 0}
+```
+
+- `num_added_files` and `num_removed_files`: data files added to and removed from the table.
+- `num_partitions`: distinct partitions the added files belong to, `0` if the table is not partitioned.
+- `num_added_rows`: rows in the data passed to the write. An overwrite with a `predicate` may also
+  rewrite existing rows, which are not counted.
+- `execution_time_ms`: time spent on the write before the commit.
+- `num_retries`: commit attempts that had to be retried because of concurrent writers.
+
+With `mode='ignore'`, the return value is `None` if the table already exists, because nothing is written.
+
+To get the version that the write created, pass a `DeltaTable` instead of a path. The write
+updates it to the new version:
+
+``` python
+>>> dt = DeltaTable('path/to/table')
+>>> metrics = write_deltalake(dt, df, mode='append')
+>>> dt.version()
+```
+
+In Rust, `table.write(batches).await?` returns the table, and
+`table.write(batches).execute_with_metrics().await?` returns the table and its `WriteMetrics`.
+
 ## Generated column expressions
 
 delta-rs evaluates generated column expressions using
