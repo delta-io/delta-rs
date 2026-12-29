@@ -61,7 +61,9 @@ class BlindDeltaTable:
         Raises
         ------
         CommitFailedError
-            Version conflict. Reopen and recheck the table schema before retrying.
+            The commit version already exists. If an earlier attempt hit a transient
+            storage error, it may have been published: check the log at the
+            reported version for these paths before appending them again.
 
         Notes
         -----
