@@ -853,7 +853,7 @@ mod tests {
                 "part with space#?.parquet",
                 "part%20with%20space%23%3F.parquet",
             ),
-            ("café.parquet", "caf%C3%A9.parquet"),
+            ("éclair.parquet", "%C3%A9clair.parquet"),
         ];
         let adds: Vec<_> = cases
             .iter()
