@@ -1216,7 +1216,7 @@ impl Snapshot {
                         HistoryCommitType::Published,
                     )
                 }
-                Err(err) => Err(err),
+                Err(err) => Err(err.into()),
             }
         })
         .await
