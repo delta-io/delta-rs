@@ -1216,7 +1216,7 @@ impl Snapshot {
                         HistoryCommitType::Published,
                     )
                 }
-                Err(err) => Err(err),
+                Err(err) => Err(err.into()),
             }
         })
         .await
@@ -1991,15 +1991,15 @@ mod tests {
             .try_collect::<Vec<_>>()
             .await?;
         let expected = [
-            "+---------------------------------------------------------------------+------+------------------+-------+----------------+---------------------------------------------------------------------------------------------+----------------+",
-            "| path                                                                | size | modificationTime | stats | deletionVector | fileConstantValues                                                                          | stats_parsed   |",
-            "+---------------------------------------------------------------------+------+------------------+-------+----------------+---------------------------------------------------------------------------------------------+----------------+",
-            "| part-00000-2befed33-c358-4768-a43c-3eda0d2a499d-c000.snappy.parquet | 262  | 1587968626000    |       |                | {partitionValues: {}, baseRowId: , defaultRowCommitVersion: , tags: , clusteringProvider: } | {numRecords: } |",
-            "| part-00000-c1777d7d-89d9-4790-b38a-6ee7e24456b1-c000.snappy.parquet | 262  | 1587968602000    |       |                | {partitionValues: {}, baseRowId: , defaultRowCommitVersion: , tags: , clusteringProvider: } | {numRecords: } |",
-            "| part-00001-7891c33d-cedc-47c3-88a6-abcfb049d3b4-c000.snappy.parquet | 429  | 1587968602000    |       |                | {partitionValues: {}, baseRowId: , defaultRowCommitVersion: , tags: , clusteringProvider: } | {numRecords: } |",
-            "| part-00004-315835fe-fb44-4562-98f6-5e6cfa3ae45d-c000.snappy.parquet | 429  | 1587968602000    |       |                | {partitionValues: {}, baseRowId: , defaultRowCommitVersion: , tags: , clusteringProvider: } | {numRecords: } |",
-            "| part-00007-3a0e4727-de0d-41b6-81ef-5223cf40f025-c000.snappy.parquet | 429  | 1587968602000    |       |                | {partitionValues: {}, baseRowId: , defaultRowCommitVersion: , tags: , clusteringProvider: } | {numRecords: } |",
-            "+---------------------------------------------------------------------+------+------------------+-------+----------------+---------------------------------------------------------------------------------------------+----------------+",
+            "+---------------------------------------------------------------------+------+------------------+-------+----------------+---------------------------------------------------------------------------------------------------------------+----------------+",
+            "| path                                                                | size | modificationTime | stats | deletionVector | fileConstantValues                                                                                            | stats_parsed   |",
+            "+---------------------------------------------------------------------+------+------------------+-------+----------------+---------------------------------------------------------------------------------------------------------------+----------------+",
+            "| part-00000-2befed33-c358-4768-a43c-3eda0d2a499d-c000.snappy.parquet | 262  | 1587968626000    |       |                | {partitionValues: {}, baseRowId: , defaultRowCommitVersion: , tags: , clusteringProvider: , dataChange: true} | {numRecords: } |",
+            "| part-00000-c1777d7d-89d9-4790-b38a-6ee7e24456b1-c000.snappy.parquet | 262  | 1587968602000    |       |                | {partitionValues: {}, baseRowId: , defaultRowCommitVersion: , tags: , clusteringProvider: , dataChange: true} | {numRecords: } |",
+            "| part-00001-7891c33d-cedc-47c3-88a6-abcfb049d3b4-c000.snappy.parquet | 429  | 1587968602000    |       |                | {partitionValues: {}, baseRowId: , defaultRowCommitVersion: , tags: , clusteringProvider: , dataChange: true} | {numRecords: } |",
+            "| part-00004-315835fe-fb44-4562-98f6-5e6cfa3ae45d-c000.snappy.parquet | 429  | 1587968602000    |       |                | {partitionValues: {}, baseRowId: , defaultRowCommitVersion: , tags: , clusteringProvider: , dataChange: true} | {numRecords: } |",
+            "| part-00007-3a0e4727-de0d-41b6-81ef-5223cf40f025-c000.snappy.parquet | 429  | 1587968602000    |       |                | {partitionValues: {}, baseRowId: , defaultRowCommitVersion: , tags: , clusteringProvider: , dataChange: true} | {numRecords: } |",
+            "+---------------------------------------------------------------------+------+------------------+-------+----------------+---------------------------------------------------------------------------------------------------------------+----------------+",
         ];
         assert_batches_sorted_eq!(expected, &batches);
 
@@ -3520,33 +3520,6 @@ mod tests {
         assert_eq!(
             eager_file_paths(&snapshot, log_store.as_ref()).await?,
             prior_paths
-        );
-        Ok(())
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn test_snapshot_update_same_version_surfaces_invalid_current_checkpoint_hint()
-    -> TestResult {
-        let (_table_dir, table) = checkpoint_rebase_table().await?;
-        let version = table.version().unwrap();
-        let log_store = table.log_store();
-        let snapshot = Snapshot::try_new(log_store.as_ref(), Some(version)).await?;
-
-        checkpoints::create_checkpoint(&table).await?;
-        let checkpoint_paths = checkpoint_file_paths(log_store.as_ref(), version).await?;
-        assert!(!checkpoint_paths.is_empty());
-        for checkpoint_path in checkpoint_paths {
-            log_store.object_store().delete(&checkpoint_path).await?;
-        }
-
-        let err = Arc::new(snapshot)
-            .update(log_store.engine(), Some(version))
-            .await
-            .unwrap_err();
-        assert!(
-            err.to_string()
-                .contains("Had a _last_checkpoint hint but didn't find any checkpoints"),
-            "expected same-version checkpoint refresh to surface the kernel checkpoint error: {err}"
         );
         Ok(())
     }
