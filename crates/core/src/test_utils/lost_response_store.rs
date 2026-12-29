@@ -2,6 +2,7 @@
 //! loop when its own commit is reported as a conflict.
 
 use std::fmt::{Display, Formatter};
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use futures::stream::BoxStream;
@@ -19,6 +20,14 @@ pub(crate) struct LostResponseStore {
     inner: InMemory,
     /// When set, the next create-only put lands but reports `AlreadyExists`.
     pub(crate) lose_next_create: AtomicBool,
+    lost_responses: Mutex<Vec<Path>>,
+}
+
+impl LostResponseStore {
+    /// Returns the locations of the puts that landed but reported `AlreadyExists`.
+    pub(crate) fn lost_responses(&self) -> Vec<Path> {
+        self.lost_responses.lock().unwrap().clone()
+    }
 }
 
 impl Display for LostResponseStore {
@@ -39,6 +48,7 @@ impl ObjectStore for LostResponseStore {
             && self.lose_next_create.swap(false, Ordering::SeqCst);
         let result = self.inner.put_opts(location, payload, opts).await?;
         if lose_response {
+            self.lost_responses.lock().unwrap().push(location.clone());
             return Err(object_store::Error::AlreadyExists {
                 path: location.to_string(),
                 source: "the retried put found the object".into(),

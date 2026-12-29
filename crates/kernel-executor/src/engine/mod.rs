@@ -385,4 +385,52 @@ mod tests {
         })
         .await;
     }
+
+    /// Regression for delta-rs#4990: a file whose float min/max stats are `-0.0` must not be
+    /// skipped for `f = 0`. The kernel's arrow evaluator normalizes zeros before comparing.
+    #[test]
+    fn skipping_predicate_keeps_negative_zero_stats() {
+        use delta_kernel::arrow::array::{ArrayRef, Float64Array, StructArray};
+        use delta_kernel::arrow::datatypes::{DataType as ArrowType, Field, Fields, Schema};
+        use delta_kernel::engine::arrow_expression::evaluate_expression::evaluate_predicate;
+        use delta_kernel::expressions::{ColumnName, Expression, Predicate, Scalar};
+
+        let f = Arc::new(Field::new("f", ArrowType::Float64, true));
+        let struct_f = ArrowType::Struct(Fields::from(vec![f.clone()]));
+        let values = |name: &str| Arc::new(Field::new(name, struct_f.clone(), true));
+        let stat = |v: f64| {
+            Arc::new(StructArray::from(vec![(
+                f.clone(),
+                Arc::new(Float64Array::from(vec![v])) as ArrayRef,
+            )])) as ArrayRef
+        };
+        let stats = StructArray::from(vec![
+            (values("maxValues"), stat(-0.0)),
+            (values("minValues"), stat(-0.0)),
+        ]);
+        let schema = Arc::new(Schema::new(vec![Field::new(
+            "stats_parsed",
+            stats.data_type().clone(),
+            true,
+        )]));
+        let batch = delta_kernel::arrow::array::RecordBatch::try_new(
+            schema,
+            vec![Arc::new(stats) as ArrayRef],
+        )
+        .unwrap();
+
+        // Data-skipping shape for `f = 0`: maxValues.f >= 0 AND minValues.f <= 0.
+        let max_col = Expression::Column(ColumnName::new(["stats_parsed", "maxValues", "f"]));
+        let min_col = Expression::Column(ColumnName::new(["stats_parsed", "minValues", "f"]));
+        let pred = Predicate::and(
+            Predicate::ge(max_col, Scalar::Double(0.0)),
+            Predicate::le(min_col, Scalar::Double(0.0)),
+        );
+
+        let kept = evaluate_predicate(&pred, &batch, false).unwrap();
+        assert!(
+            kept.value(0),
+            "file with -0.0 stats must not be skipped for f = 0"
+        );
+    }
 }

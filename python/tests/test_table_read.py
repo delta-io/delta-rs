@@ -5,6 +5,7 @@ import shutil
 import time
 from concurrent.futures import Executor, ProcessPoolExecutor, ThreadPoolExecutor
 from datetime import date, datetime, timezone
+from decimal import Decimal
 from pathlib import Path
 from threading import Barrier, Thread
 from typing import Any
@@ -1326,7 +1327,9 @@ def test_issue_1653_filter_bool_partition(tmp_path: Path):
         ("string", "string"),
         (date(2023, 10, 17), "2023-10-17"),
         (datetime(2023, 10, 17, 12, 34, 56), "2023-10-17 12:34:56"),
-        (b"bytes", "bytes"),
+        (b"a\xff", "\\u0061\\u00FF"),
+        (Decimal("1.50"), "1.50"),
+        (Decimal("1E+3"), "1000"),
         ([True, False], ["true", "false"]),
         ([1, 2], ["1", "2"]),
         ([1.5, 2.5], ["1.5", "2.5"]),
@@ -1336,7 +1339,7 @@ def test_issue_1653_filter_bool_partition(tmp_path: Path):
             [datetime(2023, 10, 17, 12, 34, 56), datetime(2023, 10, 18, 12, 34, 56)],
             ["2023-10-17 12:34:56", "2023-10-18 12:34:56"],
         ),
-        ([b"bytes", b"testbytes"], ["bytes", "testbytes"]),
+        ([b"a", b"\x00"], ["\\u0061", "\\u0000"]),
     ],
 )
 def test_encode_partition_value(input_value: Any, expected: str) -> None:
@@ -1344,6 +1347,57 @@ def test_encode_partition_value(input_value: Any, expected: str) -> None:
         assert [encode_partition_value(val) for val in input_value] == expected
     else:
         assert encode_partition_value(input_value) == expected
+
+
+@pytest.mark.pyarrow
+@pytest.mark.parametrize(
+    "arrow_type, values",
+    [
+        ("binary", [b"ab", b"\xff\x01"]),
+        ("decimal", [Decimal("1.50"), Decimal("2.00")]),
+    ],
+)
+def test_file_pruning_predicate_value_types(
+    tmp_path: Path, arrow_type: str, values: list[Any]
+):
+    import pyarrow as pa
+
+    types = {"binary": pa.binary(), "decimal": pa.decimal128(5, 2)}
+    data = pa.table({"p": pa.array(values, types[arrow_type]), "x": [0, 1]})
+    write_deltalake(tmp_path, data, partition_by="p")
+    dt = DeltaTable(tmp_path)
+
+    for value in values:
+        assert len(dt.file_uris(file_pruning_predicate=[("p", "=", value)])) == 1
+    assert len(dt.file_uris(file_pruning_predicate=[("p", "in", values)])) == 2
+
+
+@pytest.mark.pyarrow
+@pytest.mark.parametrize(
+    "arrow_type, values",
+    [
+        ("binary", [b"ab", b"\xff\x01", b"\\n"]),
+        ("decimal", [Decimal("1.50"), Decimal("2.00")]),
+        ("double", [1.5, float("inf"), float("-inf")]),
+    ],
+)
+def test_datafusion_engine_filter_value_types(
+    tmp_path: Path, arrow_type: str, values: list[Any]
+):
+    import pyarrow as pa
+
+    types = {
+        "binary": pa.binary(),
+        "decimal": pa.decimal128(5, 2),
+        "double": pa.float64(),
+    }
+    data = pa.table({"x": pa.array(values, types[arrow_type])})
+    write_deltalake(tmp_path, data)
+    dt = DeltaTable(tmp_path)
+
+    for value in values:
+        result = dt.to_pyarrow_table(filters=[("x", "=", value)], engine="datafusion")
+        assert result["x"].to_pylist() == [value]
 
 
 def test_partitions_partitioned_table():

@@ -1,10 +1,16 @@
 from __future__ import annotations
 
 import logging
+from collections.abc import Mapping
 
 from arro3.core import RecordBatchReader
 
 from deltalake._internal import PyQueryBuilder
+from deltalake.session import (
+    SessionConfig,
+    SessionConfigValue,
+    _resolve_session_config,
+)
 from deltalake.table import DeltaTable
 
 logger = logging.getLogger(__name__)
@@ -19,7 +25,10 @@ class QueryBuilder:
     ```
     """
 
-    def __init__(self, session_config: dict[str, str] | None = None) -> None:
+    def __init__(
+        self,
+        session_config: SessionConfig | Mapping[str, SessionConfigValue] | None = None,
+    ) -> None:
         """Create a QueryBuilder, optionally overriding the DataFusion session config.
 
         Example:
@@ -29,10 +38,11 @@ class QueryBuilder:
             ```
 
         Args:
-            session_config: [DataFusion configuration settings](https://datafusion.apache.org/user-guide/configs.html)
+            session_config: a `SessionConfig` or a mapping of
+                [DataFusion configuration settings](https://datafusion.apache.org/user-guide/configs.html),
                 applied on top of the defaults deltalake tunes for Delta tables.
         """
-        self._query_builder = PyQueryBuilder(session_config)
+        self._query_builder = PyQueryBuilder(_resolve_session_config(session_config))
 
     def register(self, table_name: str, delta_table: DeltaTable) -> QueryBuilder:
         """Add a table to the query builder instance by name. Table `DeltaTable`
