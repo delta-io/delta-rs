@@ -382,9 +382,8 @@ impl ConvertToDeltaBuilder {
 
             actions.push(
                 Add {
-                    path: percent_decode_str(file.location.as_ref())
-                        .decode_utf8()?
-                        .to_string(),
+                    // The key of the file as is. The log encodes it when the action is serialized
+                    path: file.location.to_string(),
                     size: i64::try_from(file.size)?,
                     partition_values: partition_values
                         .into_iter()
@@ -533,6 +532,7 @@ mod tests {
     use delta_kernel::expressions::Scalar;
     use futures::StreamExt;
     use itertools::Itertools;
+    use object_store::ObjectStoreExt as _;
     use parquet::arrow::ArrowWriter;
     use pretty_assertions::assert_eq;
     use std::fs::File;
@@ -800,9 +800,9 @@ mod tests {
             path,
             0,
             vec![
-                "x=A/A/part-00007-b350e235-2832-45df-9918-6cab4f7578f7.c000.snappy.parquet"
+                "x=A%2FA/part-00007-b350e235-2832-45df-9918-6cab4f7578f7.c000.snappy.parquet"
                     .to_string(),
-                "x=B B/part-00015-e9abbc6f-85e9-457b-be8e-e9f5b8a22890.c000.snappy.parquet"
+                "x=B%20B/part-00015-e9abbc6f-85e9-457b-be8e-e9f5b8a22890.c000.snappy.parquet"
                     .to_string(),
             ],
             vec![
@@ -1377,6 +1377,54 @@ mod tests {
             .unwrap();
         assert_eq!(files.len(), 1);
         serde_json::from_str(&files[0].stats().unwrap()).unwrap()
+    }
+
+    #[tokio::test]
+    async fn test_convert_to_delta_keeps_encoded_paths() {
+        let paths = [
+            "p=United States/part-0.parquet",
+            "p=United%20States/part-1.parquet",
+            "p=a%252Fb/part-2.parquet",
+        ];
+        let root = tempdir().expect("Failed to create a temp directory");
+        write_parquet_files(root.path(), &paths);
+
+        let table = ConvertToDeltaBuilder::new()
+            .with_log_store(log_store(root.path().to_str().unwrap()))
+            .with_partition_schema(vec![schema_field("p", PrimitiveType::String, true)])
+            .await
+            .expect("Failed to convert to Delta table");
+
+        let files: Vec<_> = table
+            .snapshot()
+            .unwrap()
+            .snapshot()
+            .file_views(&table.log_store(), None)
+            .try_collect()
+            .await
+            .unwrap();
+        let object_store = table.log_store().object_store();
+        let mut found = Vec::new();
+        for file in &files {
+            let location = file.object_store_path();
+            object_store
+                .head(&location)
+                .await
+                .expect("The logged path should exist");
+            let Some(Scalar::Struct(values)) = file.partition_values().map(Scalar::Struct) else {
+                panic!("Missing partition values");
+            };
+            found.push((location.to_string(), values.values()[0].clone()));
+        }
+        found.sort_by(|(a, _), (b, _)| a.cmp(b));
+        assert_eq!(
+            found,
+            [
+                (paths[0].to_string(), Scalar::String("United States".into())),
+                (paths[1].to_string(), Scalar::String("United States".into())),
+                (paths[2].to_string(), Scalar::String("a%2Fb".into())),
+            ]
+        );
     }
 
     #[tokio::test]

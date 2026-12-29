@@ -3703,3 +3703,30 @@ def test_remove_action_constructor():
         repr(full)
         == "RemoveAction(path=part-b.parquet, data_change=True, deletion_timestamp=456, size=10, partition_values={'ds': '2026-01-01'})"
     )
+
+
+@pytest.mark.pyarrow
+def test_issue_5050_checkpoint_compression(tmp_path: pathlib.Path):
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    from deltalake import DeltaTable, write_deltalake
+
+    write_deltalake(tmp_path, pa.table({"id": [1, 2, 3]}))
+
+    table = DeltaTable(tmp_path)
+    table.create_checkpoint()
+
+    log = tmp_path / "_delta_log"
+    checkpoint = json.loads((log / "_last_checkpoint").read_text())
+    checkpoint_path = log / f"{checkpoint['version']:020d}.checkpoint.parquet"
+    metadata = pq.ParquetFile(checkpoint_path).metadata
+
+    codecs = sorted(
+        {
+            metadata.row_group(i).column(j).compression
+            for i in range(metadata.num_row_groups)
+            for j in range(metadata.row_group(i).num_columns)
+        }
+    )
+    assert "SNAPPY" in codecs

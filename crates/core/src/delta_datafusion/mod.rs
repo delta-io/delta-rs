@@ -74,6 +74,7 @@ pub(crate) use data_validation::{
     DataValidationExec, ValidationCheck, constraints_to_exprs, validation_predicates,
 };
 pub(crate) use find_files::*;
+pub(crate) use table_provider::next::DeltaScanMetaExec;
 pub(crate) use table_provider::next::RuntimeFileFilter;
 pub(crate) use table_provider::next::normalize_path_as_file_id;
 pub use table_provider::{

@@ -12,7 +12,7 @@ import pytest
 from arro3.core import Array, DataType, Table
 from arro3.core import Field as ArrowField
 
-from deltalake import DeltaTable, TableFeatures, write_deltalake
+from deltalake import DeltaTable, Field, TableFeatures, write_deltalake
 from deltalake.exceptions import DeltaError
 from deltalake.query import QueryBuilder
 
@@ -123,6 +123,48 @@ def test_column_mapping_merge_roundtrip(tmp_path: pathlib.Path):
     ]
 
 
+def test_column_mapping_add_columns(tmp_path: pathlib.Path):
+    """Add a column to a column-mapped table: the existing rows read it back as null and a later
+    append can write it."""
+    table_uri = _column_mapping_table(tmp_path)
+    DeltaTable(table_uri).alter.add_columns([Field("new_col", "integer")])
+
+    configuration = DeltaTable(table_uri).metadata().configuration
+    assert configuration["delta.columnMapping.maxColumnId"] == "3"
+
+    data = Table(
+        {
+            "Company Very Short": Array(
+                ["BMS"],
+                ArrowField("Company Very Short", type=DataType.string(), nullable=True),
+            ),
+            "Super Name": Array(
+                ["New Customer"],
+                ArrowField("Super Name", type=DataType.string(), nullable=True),
+            ),
+            "new_col": Array(
+                [1], ArrowField("new_col", type=DataType.int32(), nullable=True)
+            ),
+        }
+    )
+    write_deltalake(table_uri, data, mode="append")
+
+    result = (
+        QueryBuilder()
+        .register("tbl", DeltaTable(table_uri))
+        .execute('select "Super Name", new_col from tbl order by "Super Name"')
+        .read_all()
+    )
+    assert result.to_struct_array().to_pylist() == [
+        {"Super Name": "Anthony Johnson", "new_col": None},
+        {"Super Name": "Mr. Daniel Ferguson MD", "new_col": None},
+        {"Super Name": "Nathan Bennett", "new_col": None},
+        {"Super Name": "New Customer", "new_col": 1},
+        {"Super Name": "Stephanie Mcgrath", "new_col": None},
+        {"Super Name": "Timothy Lamb", "new_col": None},
+    ]
+
+
 def test_column_mapping_write_schema_evolution_rejected(tmp_path: pathlib.Path):
     """Schema evolution via write (schema_mode='merge') is rejected on column-mapped tables."""
     table_uri = _column_mapping_table(tmp_path)
@@ -192,6 +234,28 @@ def _new_column_mapping_table(tmp_path: pathlib.Path, configuration=None) -> str
         configuration={"delta.columnMapping.mode": "name", **(configuration or {})},
     )
     return table_uri
+
+
+def test_create_overwrite_with_column_mapped_schema(tmp_path: pathlib.Path):
+    """Overwriting a table with the schema read from a column-mapped table keeps the column ids
+    and physical names when column mapping stays enabled."""
+    table_uri = _new_column_mapping_table(tmp_path)
+    schema = DeltaTable(table_uri).schema()
+
+    table = DeltaTable.create(
+        table_uri,
+        schema=schema,
+        mode="overwrite",
+        configuration={"delta.columnMapping.mode": "name"},
+    )
+
+    assert table.schema() == schema
+    assert table.metadata().configuration["delta.columnMapping.maxColumnId"] == "2"
+
+    write_deltalake(table_uri, _cm_data(["BMS"], ["New Customer"]), mode="append")
+    assert _cm_read(table_uri, '"Super Name"') == [
+        {"Company Very Short": "BMS", "Super Name": "New Customer"},
+    ]
 
 
 def _assert_column_mapping_feature(table_uri: str) -> None:
@@ -303,6 +367,66 @@ def test_enable_column_mapping_on_existing_table(tmp_path: pathlib.Path):
     configuration = DeltaTable(table_uri).metadata().configuration
     assert configuration["delta.columnMapping.mode"] == "name"
     assert configuration["delta.columnMapping.maxColumnId"] == "2"
+
+
+def test_column_mapping_drop_column(tmp_path: pathlib.Path):
+    """Dropping a column on a column-mapped table removes it from the schema while the
+    surviving column still reads back every row."""
+    table_uri = _column_mapping_table(tmp_path)
+    dt = DeltaTable(table_uri)
+
+    dt.alter.drop_columns("Super Name")
+
+    assert dt.schema().to_arrow().names == ["Company Very Short"]
+    last_commit = next(dt.history(1))
+    assert last_commit["operation"] == "DROP COLUMNS"
+    assert last_commit["operationParameters"] == {"columns": '["Super Name"]'}
+
+    result = (
+        QueryBuilder()
+        .register("tbl", DeltaTable(table_uri))
+        .execute('select "Company Very Short" from tbl order by "Company Very Short"')
+        .read_all()
+    )
+    assert result.to_struct_array().to_pylist() == [
+        {"Company Very Short": "BME"},
+        {"Company Very Short": "BMS"},
+        {"Company Very Short": "BMS"},
+        {"Company Very Short": "BMS"},
+        {"Company Very Short": "BMS"},
+    ]
+
+
+def test_column_mapping_drop_partition_column_rejected(tmp_path: pathlib.Path):
+    """A partition column is encoded in the file layout, so it cannot be dropped."""
+    table_uri = _column_mapping_table(tmp_path)
+    dt = DeltaTable(table_uri)
+
+    with pytest.raises(DeltaError, match="partition column"):
+        dt.alter.drop_columns("Company Very Short")
+
+
+def test_column_mapping_drop_all_columns_rejected(tmp_path: pathlib.Path):
+    """A table must keep at least one column."""
+    table_uri = _column_mapping_table(tmp_path)
+    dt = DeltaTable(table_uri)
+
+    with pytest.raises(DeltaError, match="at least one column"):
+        dt.alter.drop_columns(["Company Very Short", "Super Name"])
+
+
+def test_column_mapping_drop_missing_column(tmp_path: pathlib.Path):
+    """A missing column raises by default, and is a no-op when raise_if_not_exists=False."""
+    table_uri = _column_mapping_table(tmp_path)
+    dt = DeltaTable(table_uri)
+    version_before = dt.version()
+
+    with pytest.raises(DeltaError, match="does_not_exist"):
+        dt.alter.drop_columns("does_not_exist")
+
+    dt.alter.drop_columns("does_not_exist", raise_if_not_exists=False)
+    assert dt.version() == version_before
+    assert dt.schema().to_arrow().names == ["Company Very Short", "Super Name"]
 
 
 @pytest.mark.parametrize("z_order", [False, True])

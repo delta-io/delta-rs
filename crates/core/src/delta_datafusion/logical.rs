@@ -134,6 +134,10 @@ impl UserDefinedLogicalNodeCore for MetricObserver {
         }
     }
 
+    fn necessary_children_exprs(&self, output_columns: &[usize]) -> Option<Vec<Vec<usize>>> {
+        self.enable_pushdown.then(|| vec![output_columns.to_vec()])
+    }
+
     fn fmt_for_explain(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
         write!(f, "MetricObserver id={}", self.id)
     }
