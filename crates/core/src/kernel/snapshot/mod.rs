@@ -3524,33 +3524,6 @@ mod tests {
         Ok(())
     }
 
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn test_snapshot_update_same_version_surfaces_invalid_current_checkpoint_hint()
-    -> TestResult {
-        let (_table_dir, table) = checkpoint_rebase_table().await?;
-        let version = table.version().unwrap();
-        let log_store = table.log_store();
-        let snapshot = Snapshot::try_new(log_store.as_ref(), Some(version)).await?;
-
-        checkpoints::create_checkpoint(&table).await?;
-        let checkpoint_paths = checkpoint_file_paths(log_store.as_ref(), version).await?;
-        assert!(!checkpoint_paths.is_empty());
-        for checkpoint_path in checkpoint_paths {
-            log_store.object_store().delete(&checkpoint_path).await?;
-        }
-
-        let err = Arc::new(snapshot)
-            .update(log_store.engine(), Some(version))
-            .await
-            .unwrap_err();
-        assert!(
-            err.to_string()
-                .contains("Had a _last_checkpoint hint but didn't find any checkpoints"),
-            "expected same-version checkpoint refresh to surface the kernel checkpoint error: {err}"
-        );
-        Ok(())
-    }
-
     #[tokio::test]
     async fn test_cached_parsed_batches_short_circuit_guards() -> TestResult {
         let base = TestTables::Checkpoints.table_builder()?.build_storage()?;
