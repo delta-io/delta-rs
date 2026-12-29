@@ -73,24 +73,19 @@ with TemporaryDirectory() as directory:
     assert BlindDeltaTable(path).transaction_version("consumer") == 42
 ```
 
-The caller supplies files compatible with the table's schema, partitioning and
-protocol; the commit does not read Parquet to validate them. Statistics follow
-the kernel transaction's statistics schema, retaining row counts and supported
-min/max values and null counts. Malformed JSON or undecodable fields fail before
-log publication; invalid date, timestamp and decimal values become null. The
-handle observes its own commits; open a new handle to see changes from other
-writers. See the API reference for conflict and retry behavior.
+Supply files matching the table's schema, partitioning and protocol; commits
+do not validate Parquet contents. See the
+[API reference](../../api/transaction.md#deltalake.BlindDeltaTable)
+for statistics and retry behavior.
 
-The optional `app_transactions` records application versions atomically with the
-files. Use a stable application ID and increasing batch versions, reusing the
-same version for retries. After an uncertain error, reopen and check
-`transaction_version("consumer")`: if the result is at least `42`, skip that
-batch. Use a separate handle per concurrent writer, and check and commit on
-that handle; on a conflict, reopen and check again. Markers do not automatically
-deduplicate commits. Lookup returns `None`
-when no marker is retained, including after expiration; configure transaction
-retention to cover the recovery window. Leave `Transaction.last_updated` unset:
-the kernel records the commit timestamp.
+Optional `app_transactions` records batch markers atomically with the files.
+Use a stable application ID and increasing versions, reusing the version on
+retries. After an uncertain error, reopen and check `transaction_version`;
+skip batches whose version is already recorded or exceeded. Check and commit
+on the same handle, using a separate handle per concurrent writer. Markers do
+not automatically deduplicate writes. `None` can mean a missing or expired
+marker, so retention must cover the recovery window. Leave
+`Transaction.last_updated` unset; the kernel supplies it.
 
 ## Generated column expressions
 
