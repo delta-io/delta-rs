@@ -5,16 +5,16 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use delta_kernel::table_configuration::TableConfiguration;
-use delta_kernel::table_features::{
-    ColumnMappingMode, assign_column_mapping_metadata, find_max_column_id_in_schema,
-    validate_schema_column_mapping,
-};
+use delta_kernel::table_features::ColumnMappingMode;
 use delta_kernel::transforms::{SchemaTransform, transform_output_type};
 use futures::future::BoxFuture;
 
 use crate::DeltaResult;
 use crate::DeltaTable;
 use crate::errors::DeltaTableError;
+use crate::kernel::schema::column_mapping::{
+    COLUMN_MAPPING_MAX_COLUMN_ID, assign_missing_column_mapping,
+};
 use crate::kernel::transaction::CommitProperties;
 use crate::kernel::{
     Action, ColumnMetadataKey, EagerSnapshot, Metadata, MetadataExt as _, MetadataValue,
@@ -118,20 +118,17 @@ fn apply_column_mapping_mode(
             let table_schema = table_configuration.logical_schema();
             let schema = LogicalNamesAsPhysicalNames.transform_struct(table_schema.as_ref());
 
-            let mut max_id = find_max_column_id_in_schema(&schema)
-                .max(
-                    table_configuration
-                        .table_properties()
-                        .column_mapping_max_column_id,
-                )
-                .unwrap_or(0);
-            let schema = assign_column_mapping_metadata(&schema, &mut max_id, false)?;
-            validate_schema_column_mapping(&schema, requested_mode)?;
+            let (schema, max_id) = assign_missing_column_mapping(
+                &schema,
+                table_configuration
+                    .table_properties()
+                    .column_mapping_max_column_id,
+                requested_mode,
+            )?;
 
-            Ok(metadata.with_schema(Arc::new(schema))?.add_config_key(
-                "delta.columnMapping.maxColumnId".to_string(),
-                max_id.to_string(),
-            )?)
+            Ok(metadata
+                .with_schema(Arc::new(schema))?
+                .add_config_key(COLUMN_MAPPING_MAX_COLUMN_ID.to_string(), max_id.to_string())?)
         }
         _ => Err(DeltaTableError::Generic(format!(
             "Changing delta.columnMapping.mode from {current_mode:?} to {requested_mode:?} is not \

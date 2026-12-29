@@ -1,14 +1,14 @@
 //! Add a new column to a table
 
 use delta_kernel::schema::StructType;
-use delta_kernel::table_features::{
-    ColumnMappingMode, assign_column_mapping_metadata, find_max_column_id_in_schema,
-    validate_schema_column_mapping,
-};
+use delta_kernel::table_features::ColumnMappingMode;
 use futures::future::BoxFuture;
 use itertools::Itertools;
 use std::sync::Arc;
 
+use crate::kernel::schema::column_mapping::{
+    COLUMN_MAPPING_MAX_COLUMN_ID, assign_missing_column_mapping,
+};
 use crate::kernel::schema::merge_delta_struct;
 use crate::kernel::transaction::CommitProperties;
 use crate::kernel::{
@@ -78,20 +78,17 @@ fn plan_add_column_actions(
     // Existing fields keep their column id and physical name, only the added fields get new ones.
     let column_mapping_mode = snapshot.table_configuration.column_mapping_mode();
     if column_mapping_mode != ColumnMappingMode::None {
-        let mut max_id = find_max_column_id_in_schema(&new_table_schema)
-            .max(
-                snapshot
-                    .table_configuration
-                    .table_properties()
-                    .column_mapping_max_column_id,
-            )
-            .unwrap_or(0);
-        new_table_schema = assign_column_mapping_metadata(&new_table_schema, &mut max_id, false)?;
-        validate_schema_column_mapping(&new_table_schema, column_mapping_mode)?;
-        metadata = metadata.add_config_key(
-            "delta.columnMapping.maxColumnId".to_string(),
-            max_id.to_string(),
+        let (schema, max_id) = assign_missing_column_mapping(
+            &new_table_schema,
+            snapshot
+                .table_configuration
+                .table_properties()
+                .column_mapping_max_column_id,
+            column_mapping_mode,
         )?;
+        new_table_schema = schema;
+        metadata = metadata
+            .add_config_key(COLUMN_MAPPING_MAX_COLUMN_ID.to_string(), max_id.to_string())?;
     }
 
     let current_protocol = snapshot.protocol;
@@ -146,6 +143,8 @@ impl std::future::IntoFuture for AddColumnBuilder {
 
 #[cfg(test)]
 mod tests {
+    use delta_kernel::table_features::validate_schema_column_mapping;
+
     use super::*;
     use crate::kernel::DataType;
 

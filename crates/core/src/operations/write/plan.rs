@@ -18,6 +18,7 @@ use datafusion::logical_expr::{
 use datafusion::prelude::col;
 use delta_kernel::engine::arrow_conversion::TryIntoKernel as _;
 use delta_kernel::table_configuration::TableConfiguration;
+use delta_kernel::table_features::ColumnMappingMode;
 use futures::TryStreamExt as _;
 use itertools::Itertools as _;
 use uuid::Uuid;
@@ -33,10 +34,13 @@ use crate::delta_datafusion::{
 };
 use crate::errors::{DeltaResult, DeltaTableError};
 use crate::kernel::schema::cast::{merge_arrow_schema, normalize_for_delta};
+use crate::kernel::schema::column_mapping::{
+    COLUMN_MAPPING_MAX_COLUMN_ID, ColumnMappingReuse, assign_column_mapping,
+};
 use crate::kernel::{
     Action, ActiveAddOptions, Add, AddStatsPolicy, DataCheck as _, DeletionVectorDescriptor,
-    EagerSnapshot, Metadata, Protocol, ProtocolExt as _, Remove, Snapshot, StructType,
-    StructTypeExt,
+    EagerSnapshot, Metadata, MetadataExt as _, Protocol, ProtocolExt as _, Remove, Snapshot,
+    StructType, StructTypeExt,
 };
 use crate::logstore::LogStoreRef;
 use crate::operations::cdc::{CDC_COLUMN_NAME, should_write_cdc};
@@ -444,6 +448,7 @@ pub(super) fn prepare_write(input: WritePreparationInput<'_>) -> DeltaResult<Pre
         schema_mode,
         schema_drift,
         new_schema.as_deref(),
+        predicate.is_some(),
     )?;
 
     let exact_validation = resolve_exact_validation(session, &insert_plan, predicate)?;
@@ -791,6 +796,7 @@ fn metadata_with_schema_and_partition_columns(
     Ok(serde_json::from_value(value)?)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn schema_delta_for_prepared_source(
     snapshot: Option<&EagerSnapshot>,
     insert_plan: &LogicalPlan,
@@ -799,6 +805,7 @@ fn schema_delta_for_prepared_source(
     schema_mode: Option<SchemaMode>,
     schema_drift: bool,
     new_schema: Option<&Schema>,
+    has_predicate: bool,
 ) -> DeltaResult<SchemaDelta> {
     let Some(snapshot) = snapshot else {
         return Ok(SchemaDelta::default());
@@ -823,6 +830,28 @@ fn schema_delta_for_prepared_source(
         _ => insert_plan.schema().as_arrow().try_into_kernel()?,
     };
 
+    let table_configuration = snapshot.table_configuration();
+    let column_mapping_mode = table_configuration.column_mapping_mode();
+    let (schema_struct, max_column_id) = if column_mapping_mode == ColumnMappingMode::None {
+        (schema_struct, None)
+    } else {
+        // Only an overwrite without a predicate replaces every data file.
+        let reuse = match schema_mode {
+            Some(SchemaMode::Overwrite) if !has_predicate => ColumnMappingReuse::UnchangedType,
+            _ => ColumnMappingReuse::Always,
+        };
+        let (schema, max_column_id) = assign_column_mapping(
+            &schema_struct,
+            snapshot.schema().as_ref(),
+            table_configuration
+                .table_properties()
+                .column_mapping_max_column_id,
+            column_mapping_mode,
+            reuse,
+        )?;
+        (schema, Some(max_column_id))
+    };
+
     if &schema_struct == snapshot.schema().as_ref() && !partition_columns_changed {
         return Ok(SchemaDelta::default());
     }
@@ -842,11 +871,17 @@ fn schema_delta_for_prepared_source(
         .apply_column_metadata_to_protocol(&schema_struct)?
         .move_table_properties_into_features(&configuration);
 
-    let metadata = metadata_with_schema_and_partition_columns(
+    let mut metadata = metadata_with_schema_and_partition_columns(
         snapshot.metadata(),
         &schema_struct,
         partition_columns,
     )?;
+    if let Some(max_column_id) = max_column_id {
+        metadata = metadata.add_config_key(
+            COLUMN_MAPPING_MAX_COLUMN_ID.to_string(),
+            max_column_id.to_string(),
+        )?;
+    }
 
     Ok(SchemaDelta {
         metadata: Some(metadata),

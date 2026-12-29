@@ -3,7 +3,8 @@
 Most of these round-trips run against the
 Spark-written, name-mode, string-partitioned fixture copied into a temp dir. They cover
 append/overwrite/delete/merge under the logical schema (the data is stored under physical
-``col-<uuid>`` names on disk) and assert that schema evolution is rejected.
+``col-<uuid>`` names on disk), schema evolution in writes, and assert that schema evolution
+in merges is rejected.
 """
 
 import pathlib
@@ -43,14 +44,17 @@ def _cm_data(companies: list[str], names: list[str]) -> Table:
     )
 
 
-def _cm_read(table_uri: str, order_by: str) -> list[dict]:
-    """Read the fixture's two logical columns back via QueryBuilder as a list of row dicts."""
+def _cm_read(
+    table_uri: str,
+    order_by: str,
+    columns: str = '"Company Very Short", "Super Name"',
+) -> list[dict]:
+    """Read `columns`, by default the fixture's two logical columns, back via QueryBuilder as a
+    list of row dicts."""
     result = (
         QueryBuilder()
         .register("tbl", DeltaTable(table_uri))
-        .execute(
-            f'select "Company Very Short", "Super Name" from tbl order by {order_by}'
-        )
+        .execute(f"select {columns} from tbl order by {order_by}")
         .read_all()
     )
     return result.to_struct_array().to_pylist()
@@ -165,8 +169,8 @@ def test_column_mapping_add_columns(tmp_path: pathlib.Path):
     ]
 
 
-def test_column_mapping_write_schema_evolution_rejected(tmp_path: pathlib.Path):
-    """Schema evolution via write (schema_mode='merge') is rejected on column-mapped tables."""
+def test_column_mapping_write_schema_merge(tmp_path: pathlib.Path):
+    """A schema merge adds the new column: the existing rows read it back as null."""
     table_uri = _column_mapping_table(tmp_path)
     evolving = Table(
         {
@@ -183,11 +187,42 @@ def test_column_mapping_write_schema_evolution_rejected(tmp_path: pathlib.Path):
             ),
         }
     )
-    with pytest.raises(
-        DeltaError,
-        match="Schema evolution on column-mapped tables is not yet supported",
-    ):
-        write_deltalake(table_uri, evolving, mode="append", schema_mode="merge")
+    write_deltalake(table_uri, evolving, mode="append", schema_mode="merge")
+
+    assert _cm_read(table_uri, '"Super Name"', '"Super Name", extra') == [
+        {"Super Name": "Anthony Johnson", "extra": None},
+        {"Super Name": "Mr. Daniel Ferguson MD", "extra": None},
+        {"Super Name": "Nathan Bennett", "extra": None},
+        {"Super Name": "New Customer", "extra": 1},
+        {"Super Name": "Stephanie Mcgrath", "extra": None},
+        {"Super Name": "Timothy Lamb", "extra": None},
+    ]
+
+
+@pytest.mark.parametrize("partition_by", [None, ["Super Name"]])
+def test_column_mapping_write_schema_overwrite(
+    tmp_path: pathlib.Path, partition_by: list[str] | None
+):
+    """A schema overwrite with the same columns keeps their ids and physical names, also when
+    it changes the partitioning."""
+    table_uri = _column_mapping_table(tmp_path)
+    schema = DeltaTable(table_uri).schema()
+
+    write_deltalake(
+        table_uri,
+        _cm_data(["BMS"], ["New Customer"]),
+        mode="overwrite",
+        schema_mode="overwrite",
+        partition_by=partition_by,
+    )
+
+    table = DeltaTable(table_uri)
+    assert table.schema() == schema
+    if partition_by is not None:
+        assert table.metadata().partition_columns == partition_by
+    assert _cm_read(table_uri, '"Super Name"') == [
+        {"Company Very Short": "BMS", "Super Name": "New Customer"},
+    ]
 
 
 def test_column_mapping_merge_schema_evolution_rejected(tmp_path: pathlib.Path):
