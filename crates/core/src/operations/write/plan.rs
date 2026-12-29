@@ -113,9 +113,16 @@ impl SchemaDelta {
             )?;
         }
 
+        // The feature lists are sets: the rebuilt protocol lists them in an arbitrary order.
+        let protocol_changed = current_protocol.min_reader_version()
+            != new_protocol.min_reader_version()
+            || current_protocol.min_writer_version() != new_protocol.min_writer_version()
+            || current_protocol.reader_features_set() != new_protocol.reader_features_set()
+            || current_protocol.writer_features_set() != new_protocol.writer_features_set();
+
         Ok(Self {
             metadata: Some(metadata),
-            protocol: (current_protocol != &new_protocol).then_some(new_protocol),
+            protocol: protocol_changed.then_some(new_protocol),
         })
     }
 
