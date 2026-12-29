@@ -1701,6 +1701,71 @@ mod tests {
         }
 
         #[tokio::test]
+        async fn test_write_schema_evolution_timestamp_ntz_adds_writer_feature() {
+            use delta_kernel::table_features::TableFeature;
+
+            let table_schema = get_delta_schema();
+            let table_dir = tempfile::tempdir().unwrap();
+            let mut table = CreateBuilder::new()
+                .with_location(table_dir.path().to_str().unwrap())
+                .with_columns(table_schema.fields().cloned())
+                .await
+                .unwrap();
+            table.load().await.unwrap();
+            let mut writer = RecordBatchWriter::for_table(&table).unwrap();
+            writer.write(get_record_batch(None, false)).await.unwrap();
+            writer.flush_and_commit(&mut table).await.unwrap();
+
+            let evolved_schema = Arc::new(ArrowSchema::new(vec![
+                Field::new("id", DataType::Utf8, true),
+                Field::new("value", DataType::Int32, true),
+                Field::new("modified", DataType::Utf8, true),
+                Field::new(
+                    "created_at",
+                    DataType::Timestamp(arrow_schema::TimeUnit::Microsecond, None),
+                    true,
+                ),
+            ]));
+            let evolved = RecordBatch::try_new(
+                evolved_schema,
+                vec![
+                    Arc::new(StringArray::from(vec![Some("X"), Some("Y")])),
+                    Arc::new(Int32Array::from(vec![Some(10), Some(20)])),
+                    Arc::new(StringArray::from(vec![
+                        Some("2024-01-01"),
+                        Some("2024-01-02"),
+                    ])),
+                    Arc::new(arrow_array::TimestampMicrosecondArray::from(vec![
+                        Some(1_i64),
+                        Some(2),
+                    ])),
+                ],
+            )
+            .unwrap();
+            writer
+                .write_with_mode(evolved, WriteMode::MergeSchema)
+                .await
+                .unwrap();
+            let commit = writer.flush_and_commit(&mut table).await;
+            assert!(
+                commit.is_ok(),
+                "MergeSchema commit adding a timestamp_ntz column was rejected: {commit:?}"
+            );
+            table.load().await.unwrap();
+
+            let protocol = table.snapshot().unwrap().protocol();
+            assert!(
+                protocol
+                    .writer_features()
+                    .unwrap_or_default()
+                    .contains(&TableFeature::TimestampWithoutTimezone),
+                "protocol after MergeSchema write lacks timestampNtz: min_writer={} features={:?}",
+                protocol.min_writer_version(),
+                protocol.writer_features(),
+            );
+        }
+
+        #[tokio::test]
         async fn test_schema_evolution_not_dropped_by_trailing_default_write() {
             // Regression: a MergeSchema widening followed, in the same flush window,
             // by a Default write that already matches the widened schema must still
