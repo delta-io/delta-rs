@@ -2187,6 +2187,122 @@ mod tests {
         assert_eq!(with_all_null.null_count, 5);
     }
 
+    #[test]
+    fn test_stats_from_metadata_omits_bounds_when_row_group_missing_stats() {
+        use parquet::basic::{LogicalType, Type as PhysicalType};
+        use parquet::file::metadata::{ColumnChunkMetaData, RowGroupMetaData};
+        use parquet::file::statistics::ValueStatistics;
+        use parquet::schema::types::Type as SchemaType;
+
+        let col_type = Arc::new(
+            SchemaType::primitive_type_builder("s", PhysicalType::BYTE_ARRAY)
+                .with_logical_type(Some(LogicalType::String))
+                .build()
+                .unwrap(),
+        );
+        let schema_type = Arc::new(
+            SchemaType::group_type_builder("schema")
+                .with_fields(vec![col_type])
+                .build()
+                .unwrap(),
+        );
+        let schema_descr = Arc::new(SchemaDescriptor::new(schema_type));
+        let col_descr = schema_descr.column(0);
+
+        let make_rg = |num_rows: i64, stats: Option<Statistics>| {
+            let mut col_builder =
+                ColumnChunkMetaData::builder(col_descr.clone()).set_num_values(num_rows);
+            if let Some(s) = stats {
+                col_builder = col_builder.set_statistics(s);
+            }
+            RowGroupMetaData::builder(schema_descr.clone())
+                .set_num_rows(num_rows)
+                .add_column_metadata(col_builder.build().unwrap())
+                .build()
+                .unwrap()
+        };
+
+        let bounded = Statistics::ByteArray(ValueStatistics::new(
+            Some("a".into()),
+            Some("b".into()),
+            None,
+            Some(0),
+            false,
+        ));
+        let unbounded_non_null = Statistics::ByteArray(ValueStatistics::new(
+            None,
+            None,
+            None,
+            Some(0),
+            false,
+        ));
+        let all_null = Statistics::ByteArray(ValueStatistics::new(
+            None,
+            None,
+            None,
+            Some(2),
+            false,
+        ));
+
+        let no_partitions = IndexMap::new();
+        let no_cols: Option<Vec<&str>> = None;
+
+        // Missing statistics object on a non-empty row group omits bounds.
+        let rgs_none = vec![make_rg(2, Some(bounded.clone())), make_rg(2, None)];
+        let stats_none = stats_from_metadata(
+            &no_partitions,
+            schema_descr.clone(),
+            &rgs_none,
+            4,
+            DataSkippingNumIndexedCols::AllColumns,
+            &no_cols,
+        )
+        .unwrap();
+        assert!(!stats_none.min_values.contains_key("s"));
+        assert!(!stats_none.max_values.contains_key("s"));
+
+        // Present statistics with missing min/max and non-null values omits bounds.
+        let rgs_unbounded = vec![
+            make_rg(2, Some(bounded.clone())),
+            make_rg(2, Some(unbounded_non_null)),
+        ];
+        let stats_unbounded = stats_from_metadata(
+            &no_partitions,
+            schema_descr.clone(),
+            &rgs_unbounded,
+            4,
+            DataSkippingNumIndexedCols::AllColumns,
+            &no_cols,
+        )
+        .unwrap();
+        assert!(!stats_unbounded.min_values.contains_key("s"));
+        assert!(!stats_unbounded.max_values.contains_key("s"));
+
+        // All-null row group preserves the other row group's bounds.
+        let rgs_all_null = vec![make_rg(2, Some(bounded)), make_rg(2, Some(all_null))];
+        let stats_all_null = stats_from_metadata(
+            &no_partitions,
+            schema_descr,
+            &rgs_all_null,
+            4,
+            DataSkippingNumIndexedCols::AllColumns,
+            &no_cols,
+        )
+        .unwrap();
+        assert_eq!(
+            stats_all_null.min_values["s"].as_value().unwrap().as_str(),
+            Some("a")
+        );
+        assert_eq!(
+            stats_all_null.max_values["s"].as_value().unwrap().as_str(),
+            Some("b")
+        );
+        assert_eq!(
+            stats_all_null.null_count["s"].as_value(),
+            Some(2)
+        );
+    }
+
     #[tokio::test]
     async fn test_nested_struct_float_nan_omits_only_nan_leaf() {
         use crate::datafile::DeltaWriterProperties;
