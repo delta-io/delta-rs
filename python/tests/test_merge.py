@@ -3783,7 +3783,8 @@ def test_merge_schema_evolution_with_nanosecond_timestamps(
 ):
     """A schema-evolving merge that adds a new nanosecond timestamp
     column must truncate it to microseconds when the experimental nanosecond
-    timestamp feature is disabled (the default).
+    timestamp feature is disabled (the default). When it is enabled, the merge
+    adds the table features that the column needs.
     """
     import pyarrow as pa
 
@@ -3817,15 +3818,18 @@ def test_merge_schema_evolution_with_nanosecond_timestamps(
     if enable_nanos:
         if not _NANOSECOND_TIMESTAMPS:
             pytest.skip("Rust library not built with nanosecond-timestamps enabled")
-        # This currently errors because a merge doesn't automatically add
-        # the nanosecond timestamps feature to the table.
         enable_nanosecond_timestamps()
         try:
-            with pytest.raises(
-                DeltaError,
-                match="does not have the required 'timestampNanos' and 'timestampNtz' features",
-            ):
-                do_merge()
+            do_merge()
+
+            dt = DeltaTable(tmp_path)
+            assert dt.schema().to_arrow().field("ts").type == DataType.timestamp(
+                "ns", tz="UTC"
+            )
+            protocol = dt.protocol()
+            features = {"timestampNanos", "timestampNtz"}
+            assert features <= set(protocol.reader_features or [])
+            assert features <= set(protocol.writer_features or [])
         finally:
             _disable_nanosecond_timestamps()
 

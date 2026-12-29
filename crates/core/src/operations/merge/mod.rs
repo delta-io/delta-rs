@@ -59,7 +59,7 @@ use datafusion::{
 };
 
 use delta_kernel::engine::arrow_conversion::{TryIntoArrow as _, TryIntoKernel as _};
-use delta_kernel::schema::{ColumnMetadataKey, StructType};
+use delta_kernel::schema::ColumnMetadataKey;
 use filter::{
     DEFAULT_STREAMING_FILTER_BUFFER, try_construct_early_filter,
     try_construct_streaming_early_filter,
@@ -88,10 +88,11 @@ use crate::delta_datafusion::{
 };
 use crate::delta_datafusion::{Expression, into_expr, maybe_into_expr};
 use crate::kernel::schema::cast::{merge_arrow_field, merge_arrow_schema};
+use crate::kernel::schema::column_mapping::ColumnMappingReuse;
 use crate::kernel::transaction::{CommitBuilder, CommitProperties, PROTOCOL};
 use crate::kernel::{
-    Action, ActiveAddOptions, AddStatsPolicy, DataCheck as _, EagerSnapshot, MetadataExt,
-    StructTypeExt, new_metadata, resolve_snapshot,
+    ActiveAddOptions, AddStatsPolicy, DataCheck as _, EagerSnapshot, StructTypeExt,
+    resolve_snapshot,
 };
 use crate::logstore::with_operation;
 use crate::logstore::{LogStore, LogStoreRef};
@@ -99,12 +100,12 @@ use crate::operations::cdc::*;
 use crate::operations::common::assignment::{Assignments, resolve_assignment_key};
 use crate::operations::common::cast_expr;
 use crate::operations::merge::barrier::find_node;
+use crate::operations::write::SchemaDelta;
 use crate::operations::write::execution::write_execution_plan_v2;
 use crate::operations::write::generated_columns::{gc_is_enabled, recompute_generated_columns};
 use crate::protocol::{DeltaOperation, MergePredicate};
 use crate::table::state::DeltaTableState;
 use crate::{DeltaResult, DeltaTable, DeltaTableError};
-use delta_kernel::table_features::ColumnMappingMode;
 
 mod barrier;
 mod filter;
@@ -1139,7 +1140,7 @@ async fn execute(
     // merge_arrow_schema is used to tell whether the two schema can be merge but we use the operation statement to pick new columns
     // this avoid the side effect of adding unnecessary columns (eg. target.id = source.ID) "ID" will not be added since "id" exist in target and end user intended it to be "id"
     let mut new_schema = None;
-    let mut schema_action = None;
+    let mut schema_delta = SchemaDelta::default();
     if merge_schema {
         let logical_schema = snapshot.input_schema();
         // Use the table schema here. Scan-time encodings for partition columns should not
@@ -1163,18 +1164,12 @@ async fn execute(
         )?;
         let schema = Arc::new(schema_builder.finish());
         new_schema = Some(schema.clone());
-        let schema_struct: StructType = schema.try_into_kernel()?;
-        if &schema_struct != snapshot.schema().as_ref() {
-            let action = Action::Metadata(
-                new_metadata(
-                    &schema_struct,
-                    current_metadata.partition_columns(),
-                    snapshot.metadata().configuration(),
-                )?
-                .with_format_options(snapshot.metadata().format_options())?,
-            );
-            schema_action = Some(action);
-        }
+        schema_delta = SchemaDelta::try_new(
+            &snapshot,
+            schema.try_into_kernel()?,
+            current_metadata.partition_columns(),
+            ColumnMappingReuse::Always,
+        )?;
     }
 
     let matched = col(SOURCE_COLUMN)
@@ -1758,8 +1753,10 @@ async fn execute(
         .or_else(|| find_node::<DeltaScanExec>(&write))
         .ok_or_else(err)?;
 
+    // The files are written against the schema that this commit defines.
+    let table_configuration = schema_delta.applied_to(snapshot.table_configuration())?;
     let (mut actions, write_plan_metrics) = write_execution_plan_v2(
-        snapshot.table_configuration(),
+        &table_configuration,
         &state,
         write,
         log_store.object_store(),
@@ -1769,9 +1766,7 @@ async fn execute(
         None,
     )
     .await?;
-    if let Some(schema_metadata) = schema_action {
-        actions.push(schema_metadata);
-    }
+    actions.extend(schema_delta.into_actions());
 
     metrics.rewrite_time_ms = write_plan_metrics.write_time_ms;
     metrics.scan_time_ms = write_plan_metrics.scan_time_ms;
@@ -2072,14 +2067,6 @@ impl std::future::IntoFuture for MergeBuilder {
         Box::pin(async move {
             let snapshot = resolve_snapshot(&this.log_store, this.snapshot.clone(), None).await?;
             PROTOCOL.can_write_to(&snapshot)?;
-
-            if this.merge_schema
-                && snapshot.table_configuration().column_mapping_mode() != ColumnMappingMode::None
-            {
-                return Err(DeltaTableError::Generic(
-                    "Schema evolution on column-mapped tables is not yet supported".to_string(),
-                ));
-            }
 
             let parent = this.log_store.clone();
             let (snapshot, metrics) = with_operation(&parent, |log_store| async move {
@@ -5073,6 +5060,7 @@ mod tests {
     #[tokio::test]
     async fn test_merge_schema_evolution_simple_insert() {
         let (table, _) = setup().await;
+        let table_id = table.snapshot().unwrap().metadata().id().to_string();
 
         let schema = Arc::new(ArrowSchema::new(vec![
             Field::new("id", ArrowDataType::Utf8, true),
@@ -5137,6 +5125,7 @@ mod tests {
             &expected_schema_struct,
             table.snapshot().unwrap().schema().as_ref()
         );
+        assert_eq!(table.snapshot().unwrap().metadata().id(), table_id);
         assert_batches_sorted_eq!(&expected, &actual);
     }
 
@@ -6034,7 +6023,6 @@ mod tests {
     #[tokio::test]
     async fn test_merge_cdf_enabled_update_duplicate_with_noop_source_row_passes() {
         use crate::kernel::ProtocolInner;
-        use crate::operations::merge::Action;
 
         let delta_schema = get_delta_schema();
         let actions = vec![Action::Protocol(ProtocolInner::new(1, 4).as_kernel())];
@@ -8135,7 +8123,6 @@ mod tests {
     async fn test_merge_cdc_enabled_simple() {
         // Manually creating the desired table with the right minimum CDC features
         use crate::kernel::ProtocolInner;
-        use crate::operations::merge::Action;
 
         let schema = get_delta_schema();
 
@@ -8209,7 +8196,6 @@ mod tests {
     async fn test_merge_cdc_enabled_simple_with_schema_merge() {
         // Manually creating the desired table with the right minimum CDC features
         use crate::kernel::ProtocolInner;
-        use crate::operations::merge::Action;
 
         let schema = get_delta_schema();
 
@@ -8310,7 +8296,6 @@ mod tests {
     async fn test_merge_cdc_enabled_delete() {
         // Manually creating the desired table with the right minimum CDC features
         use crate::kernel::ProtocolInner;
-        use crate::operations::merge::Action;
 
         let schema = get_delta_schema();
 

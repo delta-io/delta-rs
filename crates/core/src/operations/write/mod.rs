@@ -74,6 +74,8 @@ pub(crate) mod metrics;
 mod plan;
 pub(crate) mod schema_evolution;
 
+pub(crate) use plan::SchemaDelta;
+
 /// Back-compat re-export: the writer types moved to [`crate::datafile::writer`].
 #[deprecated(note = "moved to deltalake_core::datafile::writer")]
 pub use crate::datafile::writer;

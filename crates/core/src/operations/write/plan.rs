@@ -49,19 +49,90 @@ use crate::protocol::SaveMode;
 
 /// Schema and protocol actions required before the sink executes the write.
 #[derive(Default)]
-pub(super) struct SchemaDelta {
+pub(crate) struct SchemaDelta {
     metadata: Option<Metadata>,
     protocol: Option<Protocol>,
 }
 
 impl SchemaDelta {
+    /// The change that gives the table `schema` and `partition_columns`. A column-mapped table
+    /// gets its column ids and physical names assigned to `schema` first.
+    pub(crate) fn try_new(
+        snapshot: &EagerSnapshot,
+        schema: StructType,
+        partition_columns: &[String],
+        reuse: ColumnMappingReuse,
+    ) -> DeltaResult<Self> {
+        let table_configuration = snapshot.table_configuration();
+        let column_mapping_mode = table_configuration.column_mapping_mode();
+        let (schema, max_column_id) = if column_mapping_mode == ColumnMappingMode::None {
+            (schema, None)
+        } else {
+            let (schema, max_column_id) = assign_column_mapping(
+                &schema,
+                snapshot.schema().as_ref(),
+                table_configuration
+                    .table_properties()
+                    .column_mapping_max_column_id,
+                column_mapping_mode,
+                reuse,
+            )?;
+            (schema, Some(max_column_id))
+        };
+
+        let partition_columns_changed =
+            snapshot.metadata().partition_columns() != partition_columns;
+        if &schema == snapshot.schema().as_ref() && !partition_columns_changed {
+            return Ok(Self::default());
+        }
+
+        if partition_columns_changed {
+            tracing::info!(
+                previous_partition_columns = ?snapshot.metadata().partition_columns(),
+                new_partition_columns = ?partition_columns,
+                "replacing table partition columns during schema overwrite"
+            );
+        }
+
+        let current_protocol = snapshot.protocol();
+        let configuration = snapshot.metadata().configuration().clone();
+        let new_protocol = current_protocol
+            .clone()
+            .apply_column_metadata_to_protocol(&schema)?
+            .move_table_properties_into_features(&configuration);
+
+        let mut metadata = metadata_with_schema_and_partition_columns(
+            snapshot.metadata(),
+            &schema,
+            partition_columns,
+        )?;
+        if let Some(max_column_id) = max_column_id {
+            metadata = metadata.add_config_key(
+                COLUMN_MAPPING_MAX_COLUMN_ID.to_string(),
+                max_column_id.to_string(),
+            )?;
+        }
+
+        // The feature lists are sets: the rebuilt protocol lists them in an arbitrary order.
+        let protocol_changed = current_protocol.min_reader_version()
+            != new_protocol.min_reader_version()
+            || current_protocol.min_writer_version() != new_protocol.min_writer_version()
+            || current_protocol.reader_features_set() != new_protocol.reader_features_set()
+            || current_protocol.writer_features_set() != new_protocol.writer_features_set();
+
+        Ok(Self {
+            metadata: Some(metadata),
+            protocol: protocol_changed.then_some(new_protocol),
+        })
+    }
+
     #[cfg(test)]
     fn is_empty(&self) -> bool {
         self.metadata.is_none() && self.protocol.is_none()
     }
 
     /// `base` with this delta applied: the configuration the sink must write against.
-    pub(super) fn applied_to(&self, base: &TableConfiguration) -> DeltaResult<TableConfiguration> {
+    pub(crate) fn applied_to(&self, base: &TableConfiguration) -> DeltaResult<TableConfiguration> {
         if self.metadata.is_none() && self.protocol.is_none() {
             return Ok(base.clone());
         }
@@ -77,7 +148,7 @@ impl SchemaDelta {
         )?)
     }
 
-    pub(super) fn into_actions(self) -> Vec<Action> {
+    pub(crate) fn into_actions(self) -> Vec<Action> {
         let mut actions = Vec::with_capacity(2);
         if let Some(metadata) = self.metadata {
             actions.push(metadata.into());
@@ -830,63 +901,12 @@ fn schema_delta_for_prepared_source(
         _ => insert_plan.schema().as_arrow().try_into_kernel()?,
     };
 
-    let table_configuration = snapshot.table_configuration();
-    let column_mapping_mode = table_configuration.column_mapping_mode();
-    let (schema_struct, max_column_id) = if column_mapping_mode == ColumnMappingMode::None {
-        (schema_struct, None)
-    } else {
-        // Only an overwrite without a predicate replaces every data file.
-        let reuse = match schema_mode {
-            Some(SchemaMode::Overwrite) if !has_predicate => ColumnMappingReuse::UnchangedType,
-            _ => ColumnMappingReuse::Always,
-        };
-        let (schema, max_column_id) = assign_column_mapping(
-            &schema_struct,
-            snapshot.schema().as_ref(),
-            table_configuration
-                .table_properties()
-                .column_mapping_max_column_id,
-            column_mapping_mode,
-            reuse,
-        )?;
-        (schema, Some(max_column_id))
+    // Only an overwrite without a predicate replaces every data file.
+    let reuse = match schema_mode {
+        Some(SchemaMode::Overwrite) if !has_predicate => ColumnMappingReuse::UnchangedType,
+        _ => ColumnMappingReuse::Always,
     };
-
-    if &schema_struct == snapshot.schema().as_ref() && !partition_columns_changed {
-        return Ok(SchemaDelta::default());
-    }
-
-    if partition_columns_changed {
-        tracing::info!(
-            previous_partition_columns = ?snapshot.metadata().partition_columns(),
-            new_partition_columns = ?partition_columns,
-            "replacing table partition columns during schema overwrite"
-        );
-    }
-
-    let current_protocol = snapshot.protocol();
-    let configuration = snapshot.metadata().configuration().clone();
-    let new_protocol = current_protocol
-        .clone()
-        .apply_column_metadata_to_protocol(&schema_struct)?
-        .move_table_properties_into_features(&configuration);
-
-    let mut metadata = metadata_with_schema_and_partition_columns(
-        snapshot.metadata(),
-        &schema_struct,
-        partition_columns,
-    )?;
-    if let Some(max_column_id) = max_column_id {
-        metadata = metadata.add_config_key(
-            COLUMN_MAPPING_MAX_COLUMN_ID.to_string(),
-            max_column_id.to_string(),
-        )?;
-    }
-
-    Ok(SchemaDelta {
-        metadata: Some(metadata),
-        protocol: (current_protocol != &new_protocol).then_some(new_protocol),
-    })
+    SchemaDelta::try_new(snapshot, schema_struct, partition_columns, reuse)
 }
 
 #[cfg(test)]
@@ -906,6 +926,7 @@ mod tests {
     use crate::DeltaTable;
     use crate::TableProperty;
     use crate::delta_datafusion::create_session;
+    use crate::kernel::{DataType as KernelDataType, StructField, StructType};
     use crate::operations::cdc::CDC_COLUMN_NAME;
     use crate::protocol::SaveMode;
     use crate::writer::test_utils::{
@@ -1067,6 +1088,56 @@ mod tests {
 
         assert!(prepared.schema_delta.is_empty());
         assert!(prepared.exact_validation.is_none());
+    }
+
+    /// A schema change that adds no table feature must leave the protocol alone. The table here
+    /// carries several writer features, and the rebuilt protocol lists them in a different order
+    /// from one call to the next, so the comparison in `SchemaDelta::try_new` reports a change
+    /// whenever the order differs from the stored one.
+    #[tokio::test]
+    async fn test_schema_delta_adds_no_protocol_action_for_plain_column() {
+        let table = DeltaTable::new_in_memory()
+            .create()
+            .with_columns([
+                StructField::nullable("id", KernelDataType::STRING),
+                StructField::nullable("value", KernelDataType::INTEGER),
+            ])
+            .with_configuration_property(TableProperty::ColumnMappingMode, Some("name"))
+            .with_configuration_property(TableProperty::EnableDeletionVectors, Some("true"))
+            .await
+            .unwrap();
+        let snapshot = table.snapshot().unwrap().snapshot();
+        assert!(
+            snapshot
+                .protocol()
+                .writer_features_set()
+                .is_some_and(|features| features.len() >= 2),
+            "precondition: the table needs at least two writer features"
+        );
+
+        let schema = StructType::try_new([
+            StructField::nullable("id", KernelDataType::STRING),
+            StructField::nullable("value", KernelDataType::INTEGER),
+            StructField::nullable("extra", KernelDataType::STRING),
+        ])
+        .unwrap();
+        let mut protocol_actions = 0;
+        for _ in 0..50 {
+            let delta =
+                SchemaDelta::try_new(snapshot, schema.clone(), &[], ColumnMappingReuse::Always)
+                    .unwrap();
+            if delta
+                .into_actions()
+                .iter()
+                .any(|action| matches!(action, Action::Protocol(_)))
+            {
+                protocol_actions += 1;
+            }
+        }
+        assert_eq!(
+            protocol_actions, 0,
+            "a plain column produced a protocol action in {protocol_actions} of 50 calls"
+        );
     }
 
     #[tokio::test]
