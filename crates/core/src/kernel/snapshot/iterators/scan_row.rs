@@ -985,6 +985,7 @@ mod tests {
                 StructField::nullable("partitionValues", partition_values),
                 StructField::nullable("baseRowId", DataType::LONG),
                 StructField::nullable("clusteringProvider", DataType::STRING),
+                StructField::nullable("dataChange", DataType::BOOLEAN),
             ])
             .expect("Failed to create SchemaRef for file_constant_values"),
         );
@@ -1066,6 +1067,10 @@ mod tests {
                     true,
                 )),
                 Arc::new(StringArray::from(vec![Option::<String>::None])) as ArrayRef,
+            ),
+            (
+                Arc::new(ArrowField::new("dataChange", ArrowDataType::Boolean, true)),
+                Arc::new(BooleanArray::from(vec![Option::<bool>::None])) as ArrayRef,
             ),
         ]);
 
