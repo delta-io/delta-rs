@@ -514,7 +514,6 @@ mod tests {
 
     use datafusion::common::stats::Precision;
     use delta_kernel::Engine;
-    use delta_kernel::engine_data::FilteredEngineData;
     use delta_kernel::scan::ScanMetadata;
     use delta_kernel::scan::state::{DvInfo, ScanFile};
     use futures::{TryStreamExt, stream};
@@ -591,21 +590,28 @@ mod tests {
     /// Drops trailing `true` entries. Missing entries are implicitly true,
     /// so the same rows stay selected with a shorter vector.
     fn with_short_selection_vector(metadata: ScanMetadata) -> DeltaResult<ScanMetadata> {
+        let source = metadata.partition_values_source();
         let (data, mut selection_vector) = metadata.scan_files.into_parts();
         while selection_vector.pop_if(|selected| *selected).is_some() {}
-        Ok(ScanMetadata {
-            scan_files: FilteredEngineData::try_new(data, selection_vector)?,
-            ..metadata
-        })
+        Ok(ScanMetadata::try_new(
+            data,
+            selection_vector,
+            metadata.scan_file_transforms,
+            source,
+        )?)
     }
 
     /// Selects non-file metadata rows too, triggering the row-count check.
     fn with_all_rows_selected(metadata: ScanMetadata) -> DeltaResult<ScanMetadata> {
+        let source = metadata.partition_values_source();
         let (data, _) = metadata.scan_files.into_parts();
-        Ok(ScanMetadata {
-            scan_files: FilteredEngineData::with_all_rows_selected(data),
-            ..metadata
-        })
+        // An empty selection vector selects every row.
+        Ok(ScanMetadata::try_new(
+            data,
+            Vec::new(),
+            metadata.scan_file_transforms,
+            source,
+        )?)
     }
 
     fn row_counts_by_file(files: &[ScanFileContext]) -> Vec<(String, Precision<usize>)> {

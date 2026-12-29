@@ -354,13 +354,22 @@ impl DeltaSessionContext {
 
     /// Create a DeltaSessionContext with the tuned defaults, applying `overrides` on top.
     pub fn new_with_session_overrides(overrides: &HashMap<String, String>) -> DeltaResult<Self> {
+        let runtime_env = RuntimeEnvBuilder::new().build_arc()?;
+        Self::new_with_session_overrides_and_runtime_env(overrides, runtime_env)
+    }
+
+    /// Create a DeltaSessionContext with the tuned defaults and a custom RuntimeEnv, applying
+    /// `overrides` on top.
+    pub fn new_with_session_overrides_and_runtime_env(
+        overrides: &HashMap<String, String>,
+        runtime_env: Arc<RuntimeEnv>,
+    ) -> DeltaResult<Self> {
         let mut config: SessionConfig = DeltaSessionConfig::default().into();
         let options = config.options_mut();
         for (key, value) in overrides {
             options.set(key, value)?;
         }
 
-        let runtime_env = RuntimeEnvBuilder::new().build_arc()?;
         Ok(Self::new_with_config_and_runtime(config, runtime_env))
     }
 
@@ -573,6 +582,34 @@ mod tests {
         let options = state.config().options();
         assert!(!options.sql_parser.enable_ident_normalization);
         assert_eq!(options.optimizer.hash_join_inlist_pushdown_max_size, 0);
+    }
+
+    #[test]
+    fn new_with_session_overrides_and_runtime_env_keeps_both() {
+        let overrides = HashMap::from([(
+            "datafusion.execution.batch_size".to_string(),
+            "7".to_string(),
+        )]);
+        let runtime_env = DeltaRuntimeEnvBuilder::new()
+            .with_max_spill_size(123)
+            .build();
+
+        let state = DeltaSessionContext::new_with_session_overrides_and_runtime_env(
+            &overrides,
+            Arc::clone(&runtime_env),
+        )
+        .unwrap()
+        .state();
+
+        assert_eq!(state.config().batch_size(), 7);
+        assert!(Arc::ptr_eq(state.runtime_env(), &runtime_env));
+        assert!(
+            !state
+                .config()
+                .options()
+                .sql_parser
+                .enable_ident_normalization
+        );
     }
 
     #[test]

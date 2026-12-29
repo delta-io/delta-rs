@@ -1,4 +1,5 @@
 import pathlib
+import shutil
 from datetime import timedelta
 from urllib.parse import urlparse
 
@@ -282,6 +283,38 @@ def test_zorder_rejects_target_size_larger_than_i64_max(
 
     with pytest.raises(ValueError, match="target_file_size must be between 1 and"):
         dt.optimize.z_order(["sold"], target_size=2**63)
+
+
+def test_zorder_max_input_bytes_per_bin(
+    tmp_path: pathlib.Path,
+    sample_table: Table,
+):
+    write_deltalake(tmp_path, sample_table, mode="append")
+    write_deltalake(tmp_path, sample_table, mode="append")
+    write_deltalake(tmp_path, sample_table, mode="append")
+
+    dt = DeltaTable(tmp_path)
+    file_size = max(dt.get_add_actions(flatten=True)["size_bytes"].to_pylist())
+    metrics = dt.optimize.z_order(["sold"], max_input_bytes_per_bin=file_size)
+
+    assert metrics["numFilesAdded"] == 3
+    assert metrics["numFilesRemoved"] == 3
+    assert metrics["maxBinSpanFiles"] == 1
+
+
+@pytest.mark.parametrize("limit", [0, -1])
+def test_zorder_rejects_non_positive_max_input_bytes_per_bin(
+    tmp_path: pathlib.Path,
+    sample_table: Table,
+    limit: int,
+):
+    write_deltalake(tmp_path, sample_table, mode="append")
+    dt = DeltaTable(tmp_path)
+
+    with pytest.raises(
+        ValueError, match="max_input_bytes_per_bin must be greater than 0"
+    ):
+        dt.optimize.z_order(["sold"], max_input_bytes_per_bin=limit)
 
 
 def test_compact_preserves_tail_locality_after_small_recent_appends(
@@ -582,6 +615,22 @@ def test_compact_with_spill_parameters(
     assert len(dt.file_uris()) <= old_num_files
 
 
+def test_compact_max_deleted_rows_ratio(tmp_path: pathlib.Path):
+    table_path = tmp_path / "table-with-dv-small"
+    shutil.copytree("../crates/test/tests/data/table-with-dv-small", table_path)
+    dt = DeltaTable(table_path)
+
+    with pytest.raises(Exception, match="max_deleted_rows_ratio"):
+        dt.optimize.compact(max_deleted_rows_ratio=1.5)
+
+    # The only file has a deletion vector, so the default ratio would rewrite it.
+    metrics = dt.optimize.compact(max_deleted_rows_ratio=1.0)
+    assert metrics["numFilesRemoved"] == 0
+
+    metrics = dt.optimize.compact()
+    assert metrics["numFilesRemoved"] == 1
+
+
 def test_z_order_with_spill_parameters(
     tmp_path: pathlib.Path,
     sample_table: Table,
@@ -603,3 +652,37 @@ def test_z_order_with_spill_parameters(
     assert last_action["operation"] == "OPTIMIZE"
     assert dt.version() == old_version + 1
     assert len(dt.file_uris()) == 1
+
+
+@pytest.mark.pyarrow
+def test_optimize_compact_preserves_empty_string_partition_values(
+    tmp_path: pathlib.Path,
+):
+    """https://github.com/delta-io/delta-rs/issues/4988
+
+    OPTIMIZE commits with dataChange: false and must not rewrite an
+    empty-string partition value as NULL.
+    """
+    import pyarrow as pa
+
+    for i in (1, 2):
+        write_deltalake(
+            tmp_path,
+            pa.table({"id": [i], "p": [""]}),
+            partition_by=["p"],
+            mode="append",
+        )
+
+    DeltaTable(tmp_path).optimize.compact()
+
+    def ids_where(predicate: str) -> list:
+        return (
+            QueryBuilder()
+            .register("tbl", DeltaTable(tmp_path))
+            .execute(f"select id from tbl where {predicate} order by id")
+            .read_all()["id"]
+            .to_pylist()
+        )
+
+    assert ids_where("p = ''") == [1, 2]
+    assert ids_where("p IS NULL") == []

@@ -113,8 +113,7 @@ fn classify_path(path: &Path) -> RecordedPathKind {
     if let Some(parsed) = dummy_url
         .join(path.as_ref())
         .ok()
-        .and_then(|url| ParsedLogPath::try_from(url).ok())
-        .flatten()
+        .and_then(ParsedLogPath::new)
     {
         return match parsed.file_type {
             LogPathFileType::Commit

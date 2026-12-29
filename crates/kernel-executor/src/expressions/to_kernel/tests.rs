@@ -5,7 +5,7 @@ use datafusion::{
     logical_expr::{binary_expr, col, lit},
 };
 use delta_kernel::expressions::{BinaryExpressionOp, JunctionPredicateOp, Scalar};
-use delta_kernel::schema::{ArrayType, MapType};
+use delta_kernel::schema::{ArrayType, MapType, StructType};
 
 fn assert_junction_expr(expr: &Expr, expected_op: JunctionPredicateOp, expected_children: usize) {
     let delta_expr = to_delta_expression(expr).unwrap();
@@ -731,7 +731,7 @@ fn test_struct_scalar_round_trip() {
     ];
     let set = Scalar::Struct(
         StructData::try_new(
-            fields.clone(),
+            Arc::new(StructType::try_new(fields.clone()).unwrap()),
             vec![Scalar::Integer(1), Scalar::Null(DataType::STRING)],
         )
         .unwrap(),
@@ -755,11 +755,14 @@ fn test_struct_scalar_with_null_collection_fields() {
     )));
     let scalar = Scalar::Struct(
         StructData::try_new(
-            vec![
-                StructField::nullable("a", DataType::INTEGER),
-                StructField::nullable("list", array.clone()),
-                StructField::nullable("map", map.clone()),
-            ],
+            Arc::new(
+                StructType::try_new([
+                    StructField::nullable("a", DataType::INTEGER),
+                    StructField::nullable("list", array.clone()),
+                    StructField::nullable("map", map.clone()),
+                ])
+                .unwrap(),
+            ),
             vec![Scalar::Integer(1), Scalar::Null(array), Scalar::Null(map)],
         )
         .unwrap(),

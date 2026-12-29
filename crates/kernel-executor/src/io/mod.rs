@@ -23,8 +23,8 @@ pub fn execute(executor: &DataFusionPlanExecutor, op: IoOperation) -> DeltaResul
         // The `StorageHandler` iterators are not `Send`, which `PlanResult` requires, so both
         // are drained here. Streaming them is a follow-up once the handlers return `Send`
         // iterators.
-        IoOperation::FileListing { url } => {
-            let files: Vec<_> = storage.list_from(&url)?.collect();
+        IoOperation::FileListing { url, end } => {
+            let files: Vec<_> = storage.list_from(&url, end.as_ref())?.collect();
             Ok(PlanResult::FileMeta(Box::new(files.into_iter())))
         }
         IoOperation::ReadBytes { files } => {

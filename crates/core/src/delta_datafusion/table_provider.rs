@@ -364,20 +364,23 @@ impl TableProviderBuilder {
         self
     }
 
-    /// Restrict reads to Add action paths. File metadata comes from the selected snapshot.
+    /// [Select files][Self::with_file_selection] from Add actions.
+    /// File metadata comes from the selected snapshot.
     pub fn with_adds(self, adds: impl IntoIterator<Item = Add>) -> Self {
         self.with_file_selection(next::FileSelection::from_adds(adds))
     }
 
-    /// Restrict reads to file paths.
+    /// [Select files][Self::with_file_selection] by path.
     pub fn with_file_paths(self, paths: impl IntoIterator<Item = impl Into<String>>) -> Self {
         self.with_file_selection(next::FileSelection::from_file_paths(paths))
     }
 
-    /// Restrict reads to a file selection resolved against the selected snapshot.
+    /// Select files to read from the snapshot.
     ///
-    /// Path validation runs during scan or deletion vector planning. Malformed paths, paths
-    /// outside the table root, and missing selected files are reported there.
+    /// Scan and deletion vector planning validate paths and apply the missing file policy.
+    ///
+    /// `INSERT OVERWRITE` rejects a selection even if it's empty or lists all active files.
+    /// You can still append with a runtime log store.
     pub fn with_file_selection(mut self, selection: next::FileSelection) -> Self {
         self.file_selection = Some(selection);
         self

@@ -286,11 +286,10 @@ impl CdfLoadBuilder {
             .iter()
             .find(|a| matches!(a, Action::CommitInfo(_)));
 
-        if let Some(Action::CommitInfo(CommitInfo {
-            timestamp: Some(latest_timestamp),
-            ..
-        })) = latest_version_commit
-            && starting_timestamp.timestamp_millis() > *latest_timestamp
+        if let Some(Action::CommitInfo(commit_info)) = latest_version_commit
+            && let Some(latest_timestamp) =
+                commit_info.in_commit_timestamp.or(commit_info.timestamp)
+            && starting_timestamp.timestamp_millis() > latest_timestamp
         {
             return if self.allow_out_of_range {
                 Ok((change_files, add_files, remove_files, resolved_pairs))
@@ -1344,6 +1343,34 @@ pub(crate) mod tests {
             "| Kate  | 36  | 1995      | insert       | 1               | 2023-05-12T06:50:06.883 |",
             "| Steve | 40  | 1986      | insert       | 1               | 2023-05-12T06:50:06.883 |",
             "+-------+-----+-----------+--------------+-----------------+-------------------------+",
+        ], &batches }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_start_at_latest_ict_is_not_rejected_by_stale_commit_timestamp() -> TestResult {
+        let ctx = SessionContext::new();
+        let table_path = Path::new("../test/tests/data/cdc_ict_table");
+        let latest_in_commit_timestamp = NaiveDateTime::from_str("2026-07-12T16:36:53.881")?;
+        let table_uri = Url::from_directory_path(std::fs::canonicalize(table_path)?).unwrap();
+        let table = DeltaTable::try_from_url(table_uri)
+            .await?
+            .scan_cdf()
+            .with_starting_timestamp(latest_in_commit_timestamp.and_utc())
+            .build(&ctx.state(), None)
+            .await?;
+
+        let batches = collect(table, ctx.task_ctx()).await?;
+        assert_batches_sorted_eq! {
+                            [
+            "+-------+-----+-----------+------------------+-----------------+-------------------------+",
+            "| name  | age | birthyear | _change_type     | _commit_version | _commit_timestamp       |",
+            "+-------+-----+-----------+------------------+-----------------+-------------------------+",
+            "| Kate  | 36  | 1995      | update_preimage  | 3               | 2026-07-12T16:36:53.881 |",
+            "| Kate  | 37  | 1995      | update_postimage | 3               | 2026-07-12T16:36:53.881 |",
+            "| Steve | 40  | 1986      | update_preimage  | 3               | 2026-07-12T16:36:53.881 |",
+            "| Steve | 41  | 1986      | update_postimage | 3               | 2026-07-12T16:36:53.881 |",
+            "+-------+-----+-----------+------------------+-----------------+-------------------------+",
         ], &batches }
         Ok(())
     }

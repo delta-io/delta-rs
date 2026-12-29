@@ -58,6 +58,8 @@ pub(crate) fn name(op: &Operator) -> &'static str {
         Operator::UnionAll(_) => "union_all",
         Operator::RelationSource(_) => "relation_source",
         Operator::WriteJson(_) => "write_json",
+        Operator::PrefixSum(_) => "prefix_sum",
+        Operator::WriteParquet(_) => "write_parquet",
     }
 }
 
@@ -312,6 +314,9 @@ fn lower_aggregate_function(agg: &Agg, input_schema: &DFSchema) -> DFResult<Expr
             input_schema,
             false,
         ),
+        Agg::FirstNonNull(_) => Err(DataFusionError::NotImplemented(
+            "lowering aggregate first_non_null to a DataFusion expression".to_string(),
+        )),
     }
 }
 
@@ -344,30 +349,20 @@ fn lower_non_null_by(
 /// `SyncPlanExecutor`, which compares type-specific Arrow row encodings without coercion.
 ///
 /// # Errors
-/// Returns an error if the key counts differ, a key cannot be lowered, or DataFusion rejects the
-/// join.
+/// Returns an error if a key cannot be lowered or DataFusion rejects the join.
 fn lower_semi_join(
     semi_join: &SemiJoin,
     probe: &Arc<LogicalPlan>,
     build: &Arc<LogicalPlan>,
 ) -> DFResult<LogicalPlan> {
-    if semi_join.probe_keys.len() != semi_join.build_keys.len() {
-        return Err(DataFusionError::Plan(format!(
-            "SemiJoin declares {} probe key(s), but {} build key(s)",
-            semi_join.probe_keys.len(),
-            semi_join.build_keys.len()
-        )));
-    }
-
     let probe_schema = probe.schema().as_ref();
     let build_schema = build.schema().as_ref();
     let join_keys: DFResult<Vec<_>> = semi_join
-        .probe_keys
+        .keys
         .iter()
-        .zip(&semi_join.build_keys)
-        .map(|(probe_key, build_key)| {
-            let probe_key = column_to_df_expr(probe_key, probe_schema)?;
-            let build_key = column_to_df_expr(build_key, build_schema)?;
+        .map(|key| {
+            let probe_key = column_to_df_expr(key.probe(), probe_schema)?;
+            let build_key = column_to_df_expr(key.build(), build_schema)?;
             Ok((probe_key, build_key))
         })
         .collect();

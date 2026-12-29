@@ -46,7 +46,7 @@ const DEFAULT_RANDOM_PREFIX_LENGTH: usize = 2;
 /// every write entry point — the DataFusion plan path (via [`ColumnMappingState::wrap_plan`]) and
 /// the `DeltaDataSink` stream path (via [`ColumnMappingState::transform_batch`]) — so they all
 /// emit physical names/ids, physical partition keys, and random-prefixed paths consistently.
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub(crate) struct ColumnMappingState {
     mode: ColumnMappingMode,
     /// Kernel table schema carrying the `delta.columnMapping.*` annotations.
@@ -429,7 +429,9 @@ fn physical_data_type(
             .with_metadata(metadata_without_field_id(entries));
             DataType::Map(Arc::new(new_entries), *sorted)
         }
-        KernelDataType::Primitive(_) | KernelDataType::Variant(_) => arrow_type.clone(),
+        KernelDataType::Primitive(_) | KernelDataType::Variant(_) | KernelDataType::File(_) => {
+            arrow_type.clone()
+        }
     }
 }
 

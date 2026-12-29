@@ -1,7 +1,8 @@
 name: Cleanup PR Caches
 
 on:
-  pull_request_target:
+  # Deletes caches by fixed ref built from an integer PR number; no PR code runs.
+  pull_request_target: # zizmor: ignore[dangerous-triggers]
     types:
       - closed
 

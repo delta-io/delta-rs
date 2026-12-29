@@ -1,8 +1,9 @@
 name: Upload to codecov
+description: Upload coverage report to Codecov
 inputs:
   token:
+    description: Codecov upload token
     required: true
-    type: string
 runs:
   using: "composite"
   steps:
