@@ -110,6 +110,8 @@ use crate::{DeltaResult, crate_version};
 
 pub use self::conflict_checker::CommitConflictError;
 pub use self::protocol::INSTANCE as PROTOCOL;
+#[cfg(feature = "float16-in-dev")]
+pub use self::protocol::{is_float16_enabled, set_float16_enabled};
 
 #[cfg(test)]
 pub(crate) mod application;
