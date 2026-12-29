@@ -70,6 +70,7 @@ class BlindDeltaTable:
         Statistics follow the kernel schema; decoding errors raise ``DeltaError``
         before publication. Retryable I/O allows 15 attempts; conflicts fail
         immediately. Commits are not deduplicated. Errors can occur after
-        publication: verify the commit outcome before retrying.
+        publication, and retrying a published batch can duplicate data.
+        Check the transaction log to verify the commit outcome before retrying.
         """
         return self._table.commit(add_actions)
