@@ -8,13 +8,14 @@ use arrow_schema::SchemaRef;
 use datafusion::catalog::Session;
 use datafusion::catalog::streaming::StreamingTable;
 use datafusion::common::tree_node::{Transformed, TreeNode};
-use datafusion::common::{ScalarValue, TableReference, exec_err};
+use datafusion::common::{DFSchema, ScalarValue, TableReference, exec_err};
 use datafusion::datasource::provider_as_source;
 use datafusion::execution::{SendableRecordBatchStream, TaskContext};
 use datafusion::functions_aggregate::expr_fn::{max, min};
 use datafusion::logical_expr::expr::{InList, Placeholder};
 use datafusion::logical_expr::{
-    Aggregate, Between, BinaryExpr, Expr, LogicalPlan, LogicalPlanBuilder, Operator, lit,
+    Aggregate, Between, BinaryExpr, Expr, ExprSchemable, LogicalPlan, LogicalPlanBuilder, Operator,
+    lit,
 };
 use datafusion::physical_plan::ExecutionPlan;
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
@@ -70,12 +71,30 @@ fn references_table(expr: &Expr, table: &TableReference) -> ReferenceTableCheck 
     }
 }
 
+fn expr_types_match(
+    source_expr: &Expr,
+    target_expr: &Expr,
+    schemas: Option<(&DFSchema, &DFSchema)>,
+) -> bool {
+    let Some((source_schema, target_schema)) = schemas else {
+        return true;
+    };
+    matches!(
+        (
+            source_expr.get_type(source_schema),
+            target_expr.get_type(target_schema),
+        ),
+        (Ok(source_ty), Ok(target_ty)) if source_ty == target_ty
+    )
+}
+
 fn construct_placeholder(
     binary: BinaryExpr,
     source_left: bool,
     is_partition_column: bool,
     column_name: String,
     placeholders: &mut Vec<PredicatePlaceholder>,
+    schemas: Option<(&DFSchema, &DFSchema)>,
 ) -> Option<Expr> {
     if is_partition_column {
         let placeholder_name = format!("{column_name}_{}", placeholders.len());
@@ -121,6 +140,11 @@ fn construct_placeholder(
                 } else {
                     (*binary.right, *binary.left)
                 };
+                // Range bounds computed from the source column are only ordered
+                // correctly against the target column when both share a type.
+                if !expr_types_match(&source_expr, &target_expr, schemas) {
+                    return None;
+                }
                 let replaced = Expr::Between(Between {
                     expr: target_expr.into(),
                     negated: false,
@@ -186,6 +210,7 @@ pub(crate) struct PredicatePlaceholder {
 /// This leaves us with a predicate that we can push into delta scan after expanding it out to
 /// a conjunction between the distinct partitions in the source input.
 ///
+#[cfg(test)]
 pub(crate) fn generalize_filter(
     predicate: Expr,
     partition_columns: &Vec<String>,
@@ -193,6 +218,26 @@ pub(crate) fn generalize_filter(
     target_name: &TableReference,
     placeholders: &mut Vec<PredicatePlaceholder>,
     with_placeholders: bool,
+) -> Option<Expr> {
+    generalize_filter_with_schemas(
+        predicate,
+        partition_columns,
+        source_name,
+        target_name,
+        placeholders,
+        with_placeholders,
+        None,
+    )
+}
+
+pub(crate) fn generalize_filter_with_schemas(
+    predicate: Expr,
+    partition_columns: &Vec<String>,
+    source_name: &TableReference,
+    target_name: &TableReference,
+    placeholders: &mut Vec<PredicatePlaceholder>,
+    with_placeholders: bool,
+    schemas: Option<(&DFSchema, &DFSchema)>,
 ) -> Option<Expr> {
     match predicate {
         Expr::BinaryExpr(binary) => {
@@ -207,6 +252,7 @@ pub(crate) fn generalize_filter(
                             partition_columns.contains(&left_target),
                             left_target,
                             placeholders,
+                            schemas,
                         );
                     }
                     return None;
@@ -221,27 +267,30 @@ pub(crate) fn generalize_filter(
                             partition_columns.contains(&right_target),
                             right_target,
                             placeholders,
+                            schemas,
                         );
                     }
                     return None;
                 }
             }
 
-            let left = generalize_filter(
+            let left = generalize_filter_with_schemas(
                 *binary.left,
                 partition_columns,
                 source_name,
                 target_name,
                 placeholders,
                 with_placeholders,
+                schemas,
             );
-            let right = generalize_filter(
+            let right = generalize_filter_with_schemas(
                 *binary.right,
                 partition_columns,
                 source_name,
                 target_name,
                 placeholders,
                 with_placeholders,
+                schemas,
             );
 
             match (left, right) {
@@ -267,13 +316,14 @@ pub(crate) fn generalize_filter(
             }
         }
         Expr::InList(in_list) => {
-            let compare_expr = generalize_filter(
+            let compare_expr = generalize_filter_with_schemas(
                 *in_list.expr,
                 partition_columns,
                 source_name,
                 target_name,
                 placeholders,
                 with_placeholders,
+                schemas,
             )?;
 
             let mut list_expr = Vec::new();
@@ -282,13 +332,14 @@ pub(crate) fn generalize_filter(
                     // If it's a literal just immediately push it in list_expr so we can avoid the unnecessary generalizing
                     Expr::Literal(_, _) => list_expr.push(item),
                     _ => {
-                        if let Some(item) = generalize_filter(
+                        if let Some(item) = generalize_filter_with_schemas(
                             item.clone(),
                             partition_columns,
                             source_name,
                             target_name,
                             placeholders,
                             with_placeholders,
+                            schemas,
                         ) {
                             list_expr.push(item)
                         }
@@ -345,14 +396,21 @@ pub(crate) async fn try_construct_early_filter(
     let partition_columns = table_metadata.partition_columns();
 
     let mut placeholders = Vec::default();
+    let source_schema =
+        DFSchema::try_from_qualified_schema(source_name.clone(), source.schema().as_arrow())?;
+    let target_schema = DFSchema::try_from_qualified_schema(
+        target_name.clone(),
+        table_snapshot.arrow_schema().as_ref(),
+    )?;
 
-    match generalize_filter(
+    match generalize_filter_with_schemas(
         join_predicate,
         &partition_columns.to_vec(),
         source_name,
         target_name,
         &mut placeholders,
         !streaming_source,
+        Some((&source_schema, &target_schema)),
     ) {
         None => Ok(None),
         Some(filter) => {
@@ -474,13 +532,20 @@ pub(crate) async fn try_construct_streaming_early_filter(
 ) -> DeltaResult<Option<StreamingEarlyFilter>> {
     let partition_columns = table_snapshot.metadata().partition_columns();
     let mut placeholders = Vec::default();
-    let Some(filter) = generalize_filter(
+    let source_schema =
+        DFSchema::try_from_qualified_schema(source_name.clone(), source.schema().as_arrow())?;
+    let target_schema = DFSchema::try_from_qualified_schema(
+        target_name.clone(),
+        table_snapshot.arrow_schema().as_ref(),
+    )?;
+    let Some(filter) = generalize_filter_with_schemas(
         join_predicate,
         &partition_columns.to_vec(),
         source_name,
         target_name,
         &mut placeholders,
         true,
+        Some((&source_schema, &target_schema)),
     ) else {
         return Ok(None);
     };
