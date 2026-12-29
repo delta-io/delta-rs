@@ -212,26 +212,47 @@ fn stats_from_metadata(
             continue;
         }
 
+        let is_binary = matches!(&column_descr.physical_type(), Type::BYTE_ARRAY)
+            && matches!(column_descr.logical_type_ref(), Some(LogicalType::String)).not();
+        if is_binary {
+            warn!(
+                "Skipping column {} because it's a binary field.",
+                &column_descr.name().to_string()
+            );
+            continue;
+        }
+        let logical_type = column_descr
+            .logical_type_ref()
+            .or(converted_to_logical_type(column_descr.converted_type()));
+
         let maybe_stats: Option<AggregatedStats> = row_group_metadata
             .iter()
-            .flat_map(|g| {
-                g.column(idx).statistics().into_iter().filter_map(|s| {
-                    let is_binary = matches!(&column_descr.physical_type(), Type::BYTE_ARRAY)
-                        && matches!(column_descr.logical_type_ref(), Some(LogicalType::String))
-                            .not();
-                    if is_binary {
-                        warn!(
-                            "Skipping column {} because it's a binary field.",
-                            &column_descr.name().to_string()
-                        );
-                        None
-                    } else {
-                        let logical_type = column_descr
-                            .logical_type_ref()
-                            .or(converted_to_logical_type(column_descr.converted_type()));
-                        Some(AggregatedStats::from((s, logical_type)))
+            .filter_map(|g| {
+                let col_meta = g.column(idx);
+                match col_meta.statistics() {
+                    Some(s) => {
+                        let mut agg = AggregatedStats::from((s, logical_type));
+                        // A row group with missing min/max invalidates the file bounds
+                        // unless it is provably empty or all-null.
+                        if !agg.has_nan && (agg.min.is_none() || agg.max.is_none()) {
+                            let num_values = col_meta.num_values();
+                            let is_all_null = num_values == 0
+                                || s.null_count_opt().is_some_and(|n| n as i64 >= num_values);
+                            if !is_all_null {
+                                agg.bounds_unknown = true;
+                            }
+                        }
+                        Some(agg)
                     }
-                })
+                    None if g.num_rows() > 0 => Some(AggregatedStats {
+                        min: None,
+                        max: None,
+                        null_count: 0,
+                        has_nan: false,
+                        bounds_unknown: true,
+                    }),
+                    None => None,
+                }
             })
             .reduce(|mut left, right| {
                 left += right;
@@ -567,6 +588,7 @@ struct AggregatedStats {
     pub max: Option<StatsScalar>,
     pub null_count: u64,
     pub has_nan: bool,
+    pub bounds_unknown: bool,
 }
 
 impl From<(&Statistics, Option<&LogicalType>)> for AggregatedStats {
@@ -584,6 +606,7 @@ impl From<(&Statistics, Option<&LogicalType>)> for AggregatedStats {
                 max: None,
                 null_count,
                 has_nan: true,
+                bounds_unknown: false,
             };
         }
         if stats.min_bytes_opt().is_some() && stats.max_bytes_opt().is_some() {
@@ -597,13 +620,16 @@ impl From<(&Statistics, Option<&LogicalType>)> for AggregatedStats {
                     max: None,
                     null_count,
                     has_nan: true,
+                    bounds_unknown: false,
                 };
             }
+            let bounds_unknown = min.is_none() || max.is_none();
             Self {
                 min,
                 max,
                 null_count,
                 has_nan: false,
+                bounds_unknown,
             }
         } else {
             Self {
@@ -611,6 +637,7 @@ impl From<(&Statistics, Option<&LogicalType>)> for AggregatedStats {
                 max: None,
                 null_count,
                 has_nan: false,
+                bounds_unknown: false,
             }
         }
     }
@@ -619,7 +646,8 @@ impl From<(&Statistics, Option<&LogicalType>)> for AggregatedStats {
 impl AddAssign for AggregatedStats {
     fn add_assign(&mut self, rhs: Self) {
         self.has_nan |= rhs.has_nan;
-        if self.has_nan {
+        self.bounds_unknown |= rhs.bounds_unknown;
+        if self.has_nan || self.bounds_unknown {
             self.min = None;
             self.max = None;
         } else {
@@ -2126,6 +2154,37 @@ mod tests {
             AggregatedStats::from((&simple_parquet_stat!(Statistics::Double, 998.0_f64), None));
         agg += AggregatedStats::from((&simple_parquet_stat!(Statistics::Double, f64::NAN), None));
         assert!(agg.has_nan && agg.min.is_none() && agg.max.is_none());
+    }
+
+    #[test]
+    fn test_unknown_row_group_bounds_invalidate_file_min_max() {
+        let mut with_unknown =
+            AggregatedStats::from((&simple_parquet_stat!(Statistics::Double, 1.0_f64), None));
+        with_unknown += AggregatedStats {
+            min: None,
+            max: None,
+            null_count: 0,
+            has_nan: false,
+            bounds_unknown: true,
+        };
+        assert!(with_unknown.bounds_unknown);
+        assert!(with_unknown.min.is_none());
+        assert!(with_unknown.max.is_none());
+
+        // An all-null row group has unknown=false and must preserve the other group's bounds.
+        let mut with_all_null =
+            AggregatedStats::from((&simple_parquet_stat!(Statistics::Double, 1.0_f64), None));
+        with_all_null += AggregatedStats {
+            min: None,
+            max: None,
+            null_count: 5,
+            has_nan: false,
+            bounds_unknown: false,
+        };
+        assert!(!with_all_null.bounds_unknown);
+        assert!(with_all_null.min.is_some());
+        assert!(with_all_null.max.is_some());
+        assert_eq!(with_all_null.null_count, 5);
     }
 
     #[tokio::test]
