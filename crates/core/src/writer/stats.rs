@@ -2229,20 +2229,10 @@ mod tests {
             Some(0),
             false,
         ));
-        let unbounded_non_null = Statistics::ByteArray(ValueStatistics::new(
-            None,
-            None,
-            None,
-            Some(0),
-            false,
-        ));
-        let all_null = Statistics::ByteArray(ValueStatistics::new(
-            None,
-            None,
-            None,
-            Some(2),
-            false,
-        ));
+        let unbounded_non_null =
+            Statistics::ByteArray(ValueStatistics::new(None, None, None, Some(0), false));
+        let all_null =
+            Statistics::ByteArray(ValueStatistics::new(None, None, None, Some(2), false));
 
         let no_partitions = IndexMap::new();
         let no_cols: Option<Vec<&str>> = None;
@@ -2297,10 +2287,7 @@ mod tests {
             stats_all_null.max_values["s"].as_value().unwrap().as_str(),
             Some("b")
         );
-        assert_eq!(
-            stats_all_null.null_count["s"].as_value(),
-            Some(2)
-        );
+        assert_eq!(stats_all_null.null_count["s"].as_value(), Some(2));
     }
 
     #[tokio::test]
