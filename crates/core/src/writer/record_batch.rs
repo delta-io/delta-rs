@@ -1464,6 +1464,115 @@ mod tests {
         }
     }
 
+    async fn blind_table_and_writer() -> (crate::BlindDeltaTable, RecordBatchWriter) {
+        let table = DeltaTable::new_in_memory()
+            .create()
+            .with_columns(get_delta_schema().fields().cloned())
+            .await
+            .unwrap();
+        let blind = crate::BlindDeltaTable::try_new_with_log_store(table.log_store())
+            .await
+            .unwrap();
+        let writer = RecordBatchWriter::for_blind_appends(&blind).unwrap();
+        (blind, writer)
+    }
+
+    async fn write_merge_schema(
+        writer: &mut RecordBatchWriter,
+        batch: RecordBatch,
+        use_write_partition: bool,
+    ) -> DeltaResult<()> {
+        if use_write_partition {
+            writer
+                .write_partition(batch, &IndexMap::new(), WriteMode::MergeSchema)
+                .await
+                .map(|_| ())
+        } else {
+            writer.write_with_mode(batch, WriteMode::MergeSchema).await
+        }
+    }
+
+    /// `BlindDeltaTable::commit` takes only add actions, so a schema that the writer widens never
+    /// reaches the table and readers do not return the new column.
+    #[rstest::rstest]
+    #[tokio::test]
+    async fn test_blind_writer_rejects_schema_evolution(
+        #[values(false, true)] use_write_partition: bool,
+    ) {
+        use arrow_schema::Field;
+
+        let (mut blind, mut writer) = blind_table_and_writer().await;
+        let table_schema = blind.schema();
+        let batch = get_record_batch(None, false);
+        let mut fields = batch.schema().fields().to_vec();
+        fields.push(Arc::new(Field::new("extra", DataType::Int32, true)));
+        let mut columns = batch.columns().to_vec();
+        columns.push(new_null_array(&DataType::Int32, batch.num_rows()));
+        let widened = RecordBatch::try_new(Arc::new(ArrowSchema::new(fields)), columns).unwrap();
+
+        write_merge_schema(&mut writer, batch.clone(), use_write_partition)
+            .await
+            .unwrap();
+        let error = write_merge_schema(&mut writer, widened, use_write_partition)
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("extra"), "{error}");
+
+        // The rejected batch leaves the buffered data and the writer usable.
+        write_merge_schema(&mut writer, batch, use_write_partition)
+            .await
+            .unwrap();
+        assert_eq!(writer.buffered_record_batch_count(), 2);
+        let adds = writer.flush().await.unwrap();
+        assert_eq!(adds.len(), 1);
+        assert_eq!(blind.commit(adds).await.unwrap(), 1);
+        assert_eq!(blind.schema(), table_schema);
+    }
+
+    /// These batches keep the Delta type and nullability of every column, or leave out a nullable
+    /// column.
+    #[rstest::rstest]
+    #[tokio::test]
+    async fn test_blind_writer_accepts_merge_schema_without_evolution(
+        #[values("utf8_view", "large_utf8", "metadata", "missing_column")] kind: &str,
+        #[values(false, true)] use_write_partition: bool,
+    ) {
+        use arrow_schema::Field;
+
+        let (mut blind, mut writer) = blind_table_and_writer().await;
+        let batch = get_record_batch(None, false);
+        let id = batch.schema().index_of("id").unwrap();
+        let changed = if kind == "missing_column" {
+            let others: Vec<_> = (0..batch.num_columns()).filter(|i| *i != id).collect();
+            batch.project(&others).unwrap()
+        } else {
+            let data_type = match kind {
+                "utf8_view" => DataType::Utf8View,
+                "large_utf8" => DataType::LargeUtf8,
+                _ => DataType::Utf8,
+            };
+            let mut field = Field::new("id", data_type.clone(), true);
+            if kind == "metadata" {
+                field =
+                    field.with_metadata(HashMap::from([("key".to_string(), "value".to_string())]));
+            }
+            let mut fields = batch.schema().fields().to_vec();
+            fields[id] = Arc::new(field);
+            let mut columns = batch.columns().to_vec();
+            columns[id] = arrow_cast::cast(&columns[id], &data_type).unwrap();
+            RecordBatch::try_new(Arc::new(ArrowSchema::new(fields)), columns).unwrap()
+        };
+
+        // The writer can switch between the two Arrow schemas within one flush.
+        for batch in [batch.clone(), changed.clone(), batch, changed] {
+            write_merge_schema(&mut writer, batch, use_write_partition)
+                .await
+                .unwrap();
+        }
+        let adds = writer.flush().await.unwrap();
+        assert_eq!(blind.commit(adds).await.unwrap(), 1);
+    }
+
     // The following sets of tests are related to #1386 and mergeSchema support
     // <https://github.com/delta-io/delta-rs/issues/1386>
     #[cfg(feature = "datafusion")]
