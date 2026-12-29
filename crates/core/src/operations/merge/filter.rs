@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use arrow::compute::concat_batches;
 use arrow::record_batch::RecordBatch;
-use arrow_schema::SchemaRef;
+use arrow_schema::{DataType, SchemaRef};
 use datafusion::catalog::Session;
 use datafusion::catalog::streaming::StreamingTable;
 use datafusion::common::tree_node::{Transformed, TreeNode};
@@ -71,6 +71,22 @@ fn references_table(expr: &Expr, table: &TableReference) -> ReferenceTableCheck 
     }
 }
 
+fn same_ordering_type(source_ty: &DataType, target_ty: &DataType) -> bool {
+    if source_ty == target_ty {
+        return true;
+    }
+    matches!(
+        (source_ty, target_ty),
+        (
+            DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View,
+            DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View,
+        ) | (
+            DataType::Binary | DataType::LargeBinary | DataType::BinaryView,
+            DataType::Binary | DataType::LargeBinary | DataType::BinaryView,
+        )
+    )
+}
+
 fn expr_types_match(
     source_expr: &Expr,
     target_expr: &Expr,
@@ -84,7 +100,7 @@ fn expr_types_match(
             source_expr.get_type(source_schema),
             target_expr.get_type(target_schema),
         ),
-        (Ok(source_ty), Ok(target_ty)) if source_ty == target_ty
+        (Ok(source_ty), Ok(target_ty)) if same_ordering_type(&source_ty, &target_ty)
     )
 }
 
