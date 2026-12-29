@@ -12,7 +12,7 @@ from arro3.io import write_parquet
 from deltalake import BlindDeltaTable, DeltaTable, QueryBuilder
 from deltalake.exceptions import CommitFailedError, DeltaError, TableNotFoundError
 from deltalake.schema import Field, Schema, StructType
-from deltalake.transaction import AddAction
+from deltalake.transaction import AddAction, Transaction
 
 
 def _write_add(
@@ -173,6 +173,99 @@ def test_conflict_then_reopen_and_retry(tmp_path: Path):
     assert reopened.commit([second]) == 2
     assert reopened.version() == 2
     assert _read_ids(tmp_path) == [1, 2]
+
+
+def test_commit_application_transactions(tmp_path: Path):
+    DeltaTable.create(tmp_path, Schema([Field("id", "long")]))
+    table = BlindDeltaTable(tmp_path)
+    add = _write_add(tmp_path, "part.parquet", [42])
+
+    version = table.commit(
+        [add],
+        app_transactions=[Transaction("consumer-a", 42), Transaction("consumer-b", 0)],
+    )
+
+    assert version == 1
+    assert table.version() == version
+    actions = [
+        json.loads(line)
+        for line in (tmp_path / "_delta_log" / f"{version:020}.json")
+        .read_text()
+        .splitlines()
+    ]
+    assert [action["add"]["path"] for action in actions if "add" in action] == [
+        add.path
+    ]
+    transactions = [action["txn"] for action in actions if "txn" in action]
+    assert {txn["appId"]: txn["version"] for txn in transactions} == {
+        "consumer-a": 42,
+        "consumer-b": 0,
+    }
+    timestamp = next(
+        action["commitInfo"]["timestamp"]
+        for action in actions
+        if "commitInfo" in action
+    )
+    assert all(txn["lastUpdated"] == timestamp for txn in transactions)
+    for handle in [table, BlindDeltaTable(tmp_path)]:
+        assert handle.transaction_version("consumer-a") == 42
+        assert handle.transaction_version("consumer-b") == 0
+        assert handle.transaction_version("unknown-consumer") is None
+    assert _read_ids(tmp_path) == [42]
+
+
+def test_transaction_version_after_conflict_requires_reopen(tmp_path: Path):
+    DeltaTable.create(tmp_path, Schema([Field("id", "long")]))
+    winner = BlindDeltaTable(tmp_path)
+    stale = BlindDeltaTable(tmp_path)
+    add = _write_add(tmp_path, "part.parquet", [42])
+    transactions = [Transaction("consumer", 42)]
+    assert winner.commit([add], app_transactions=transactions) == 1
+    log_path = tmp_path / "_delta_log" / f"{1:020}.json"
+    winning_commit = log_path.read_bytes()
+
+    with pytest.raises(CommitFailedError):
+        stale.commit([add], app_transactions=transactions)
+
+    assert stale.version() == 0
+    assert stale.transaction_version("consumer") is None
+    reopened = BlindDeltaTable(tmp_path)
+    assert reopened.transaction_version("consumer") == 42
+    assert reopened.version() == 1
+    assert log_path.read_bytes() == winning_commit
+    assert not (tmp_path / "_delta_log" / f"{2:020}.json").exists()
+    assert _read_ids(tmp_path) == [42]
+
+
+def test_application_transaction_last_updated_is_rejected(tmp_path: Path):
+    DeltaTable.create(tmp_path, Schema([Field("id", "long")]))
+    table = BlindDeltaTable(tmp_path)
+    add = _write_add(tmp_path, "part.parquet", [42])
+
+    with pytest.raises(ValueError, match="last_updated"):
+        table.commit(
+            [add],
+            app_transactions=[
+                Transaction("consumer-a", 42),
+                Transaction("consumer-b", 7, last_updated=1_700_000_000_000),
+            ],
+        )
+
+    assert table.version() == 0
+    assert table.transaction_version("consumer-a") is None
+    assert table.transaction_version("consumer-b") is None
+    assert not (tmp_path / "_delta_log" / f"{1:020}.json").exists()
+    assert (
+        table.commit(
+            [add],
+            app_transactions=[
+                Transaction("consumer-a", 42),
+                Transaction("consumer-b", 7),
+            ],
+        )
+        == 1
+    )
+    assert _read_ids(tmp_path) == [42]
 
 
 def test_missing_table(tmp_path: Path):
