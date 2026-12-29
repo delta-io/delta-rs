@@ -2315,6 +2315,14 @@ pub(super) mod zorder {
             );
         }
 
+        #[test]
+        fn test_keeps_increasing_rows_in_order() {
+            let column: ArrayRef = Arc::new(UInt8Array::from_iter_values(0..=u8::MAX));
+            let keys = zorder_key(&[column.clone(), column]).unwrap();
+            let keys: &BinaryArray = as_generic_binary_array(&keys);
+            assert!(keys.iter().is_sorted());
+        }
+
         #[tokio::test]
         async fn works_on_spark_table() {
             use tempfile::TempDir;
