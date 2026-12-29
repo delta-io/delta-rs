@@ -119,6 +119,12 @@ impl std::future::IntoFuture for GenerateBuilder {
             let mut file_stream = snapshot.file_views(&this.log_store, None);
             while let Some(add) = file_stream.next().await {
                 let add = add?;
+                // A manifest only lists data files, so its readers would see the deleted rows.
+                if add.deletion_vector_descriptor().is_some() {
+                    return Err(DeltaTableError::generic(
+                        "Cannot generate a symlink_format_manifest for a table with deletion vectors",
+                    ));
+                }
                 let path = add.object_store_path();
                 // The output_path is more or less the tree structure as the original file, just
                 // inside the _symlink_format_manifest directory. This makes it easier to avoid
