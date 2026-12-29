@@ -2,14 +2,14 @@ use std::collections::HashMap;
 use std::sync::Mutex;
 
 use deltalake::kernel::Add;
-use deltalake::{BlindDeltaTable, DeltaTableError};
+use deltalake::{BlindCommitOptions, BlindDeltaTable, DeltaTableError};
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 
-use crate::PyAddAction;
 use crate::error::{CommitFailedError, PythonError, to_rt_err};
 use crate::schema::schema_to_pyobject;
 use crate::utils::rt;
+use crate::{PyAddAction, PyTransaction};
 
 /// Python handle for metadata access and appending prewritten files.
 #[pyclass(module = "deltalake._internal", frozen)]
@@ -49,16 +49,39 @@ impl RawBlindDeltaTable {
         schema_to_pyobject(schema, py)
     }
 
-    fn commit(&self, py: Python<'_>, add_actions: Vec<PyAddAction>) -> PyResult<u64> {
+    fn transaction_version(&self, py: Python<'_>, app_id: String) -> PyResult<Option<i64>> {
+        py.detach(|| {
+            let table = self.table.lock().map_err(to_rt_err)?;
+            rt().block_on(table.transaction_version(app_id))
+                .map_err(|err| PythonError::from(err).into())
+        })
+    }
+
+    #[pyo3(signature = (add_actions, *, app_transactions=None))]
+    fn commit(
+        &self,
+        py: Python<'_>,
+        add_actions: Vec<PyAddAction>,
+        app_transactions: Option<Vec<PyTransaction>>,
+    ) -> PyResult<u64> {
         py.detach(|| {
             if add_actions.iter().any(|add| !add.data_change) {
                 return Err(PyValueError::new_err(
                     "BlindDeltaTable only supports AddAction entries with data_change=True",
                 ));
             }
+            let mut options = BlindCommitOptions::default();
+            for transaction in app_transactions.unwrap_or_default() {
+                if transaction.last_updated.is_some() {
+                    return Err(PyValueError::new_err(
+                        "BlindDeltaTable requires Transaction.last_updated=None; the kernel sets the commit timestamp",
+                    ));
+                }
+                options = options.with_transaction_id(transaction.app_id, transaction.version);
+            }
             let adds = add_actions.iter().map(Add::from).collect();
             let mut table = self.table.lock().map_err(to_rt_err)?;
-            rt().block_on(table.commit(adds))
+            rt().block_on(table.commit_with(adds, options))
                 .map_err(|error| match error {
                     error @ DeltaTableError::VersionAlreadyExists(_) => {
                         CommitFailedError::new_err(error.to_string())

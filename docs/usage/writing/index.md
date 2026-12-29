@@ -49,7 +49,7 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 
 from deltalake import BlindDeltaTable, DeltaTable, Field, Schema
-from deltalake.transaction import AddAction
+from deltalake.transaction import AddAction, Transaction
 
 with TemporaryDirectory() as directory:
     path = Path(directory)
@@ -68,8 +68,9 @@ with TemporaryDirectory() as directory:
             data_change=True,
             stats=json.dumps({"numRecords": 2}),
         )
-    ])
+    ], app_transactions=[Transaction("consumer", 42)])
     assert table.version() == version
+    assert BlindDeltaTable(path).transaction_version("consumer") == 42
 ```
 
 The caller supplies files compatible with the table's schema, partitioning and
@@ -79,6 +80,17 @@ min/max values and null counts. Malformed JSON or undecodable fields fail before
 log publication; invalid date, timestamp and decimal values become null. The
 handle observes its own commits; open a new handle to see changes from other
 writers. See the API reference for conflict and retry behavior.
+
+The optional `app_transactions` records application versions atomically with the
+files. Use a stable application ID and increasing batch versions, reusing the
+same version for retries. After an uncertain error, reopen and check
+`transaction_version("consumer")`: if the result is at least `42`, skip that
+batch. Use a separate handle per concurrent writer, and check and commit on
+that handle; on a conflict, reopen and check again. Markers do not automatically
+deduplicate commits. Lookup returns `None`
+when no marker is retained, including after expiration; configure transaction
+retention to cover the recovery window. Leave `Transaction.last_updated` unset:
+the kernel records the commit timestamp.
 
 ## Generated column expressions
 
