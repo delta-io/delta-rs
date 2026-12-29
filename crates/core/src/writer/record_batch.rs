@@ -156,6 +156,10 @@ impl RecordBatchWriter {
     /// during table loading. Like [`Self::for_table`] and [`Self::try_new_checked`], it
     /// rejects tables with column mapping enabled.
     ///
+    /// A [`WriteMode::MergeSchema`] write that adds a column, or changes a column's Delta type or
+    /// nullability, returns an error, because `BlindDeltaTable::commit` cannot change the table
+    /// schema.
+    ///
     /// [`BlindDeltaTable`]: crate::table::BlindDeltaTable
     pub fn for_blind_appends(
         table: &crate::table::BlindDeltaTable,
@@ -172,13 +176,15 @@ impl RecordBatchWriter {
             .build();
         let configuration = metadata.configuration().clone();
 
-        Ok(Self::from_parts(
+        let mut writer = Self::from_parts(
             table.object_store(),
             arrow_schema_ref,
             partition_columns,
             &configuration,
             writer_properties,
-        ))
+        );
+        writer.window.fix_table_schema();
+        Ok(writer)
     }
 
     fn new_with_table(
@@ -289,7 +295,8 @@ impl RecordBatchWriter {
     ///
     /// With [`WriteMode::MergeSchema`] new columns widen the writer's schema
     /// (sealing the files written so far) and the merged schema is returned; a
-    /// widening write on a partitioned table is rejected as unsupported.
+    /// widening write on a partitioned table, or with a writer from
+    /// [`for_blind_appends`](Self::for_blind_appends), is rejected as unsupported.
     /// A later [`flush_and_commit`](super::DeltaWriter::flush_and_commit) commits
     /// the evolved metadata along with the data; on the [`flush`](super::DeltaWriter::flush)
     /// + manual-commit path, committing the evolved metadata is the caller's
