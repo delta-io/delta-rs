@@ -305,13 +305,7 @@ impl CdfLoadBuilder {
         );
         log::debug!("starting version = {start}, ending version = {end:?}");
 
-        // Validate the effective `delta.enableChangeDataFeed` property as of the
-        // starting version. The per-commit metaData check below only fires when
-        // the starting commit itself carries a metaData action, which is not
-        // guaranteed (e.g. plain writes after the table was created).
-        self.check_cdf_enabled_at_version(snapshot, start, end)
-            .await?;
-
+        let mut cdf_checked = false;
         for version in start..=end {
             let version_actions = if version == latest_version {
                 std::mem::take(&mut latest_version_actions)
@@ -344,6 +338,16 @@ impl CdfLoadBuilder {
                     );
                     continue;
                 }
+            }
+
+            // Validate the effective `delta.enableChangeDataFeed` property as of the
+            // first version in the timestamp range. The per-commit metaData check
+            // below only fires when that commit itself carries a metaData action,
+            // which is not guaranteed (e.g. plain writes after the table was created).
+            if !cdf_checked {
+                self.check_cdf_enabled_at_version(snapshot, version, end)
+                    .await?;
+                cdf_checked = true;
             }
 
             for action in version_actions {
