@@ -23,7 +23,6 @@ use std::sync::Arc;
 
 use arrow::record_batch::RecordBatch;
 use arrow_schema::SchemaRef as ArrowSchemaRef;
-use delta_kernel::committer::FileSystemCommitter;
 use delta_kernel::engine::arrow_conversion::TryIntoArrow;
 use delta_kernel::engine::arrow_data::ArrowEngineData;
 use delta_kernel::engine::arrow_utils::parse_json_to_struct;
@@ -34,12 +33,15 @@ use delta_kernel::transaction::{CommitResult, CommittedTransaction, UpdateTableO
 use tracing::warn;
 use url::Url;
 
+use self::committer::BlindCommitter;
 use super::builder::ensure_table_uri;
 use super::config::TablePropertiesExt;
 use crate::DeltaResult;
 use crate::kernel::models::actions::serde_path::encode_path;
 use crate::kernel::{Add, Metadata, Protocol, Snapshot};
 use crate::logstore::{LogStoreRef, ObjectStoreRef, StorageConfig};
+
+mod committer;
 
 /// Default number of retries after the initial blind commit attempt.
 const BLIND_COMMIT_MAX_RETRIES: usize = 14;
@@ -256,7 +258,7 @@ impl BlindDeltaTable {
         let max_commit_retries = self.max_commit_retries;
 
         let committed = spawn_blocking_with_span(move || {
-            let committer = Box::new(FileSystemCommitter::new());
+            let committer = Box::new(BlindCommitter::default());
             let mut txn = kernel_snapshot
                 .update_table(
                     UpdateTableOperation::Write,
@@ -767,6 +769,7 @@ mod tests {
     async fn test_blind_commit_preserves_required_clustering_statistics() {
         use crate::kernel::spawn_blocking_with_span;
         use crate::logstore::logstore_for;
+        use delta_kernel::committer::FileSystemCommitter;
         use delta_kernel::transaction::create_table::create_table;
         use delta_kernel::transaction::data_layout::DataLayout;
 
@@ -1346,6 +1349,7 @@ mod tests {
     async fn test_blind_commit_to_clustered_table_survives_log_cleanup() {
         use crate::kernel::spawn_blocking_with_span;
         use crate::logstore::logstore_for;
+        use delta_kernel::committer::FileSystemCommitter;
         use delta_kernel::transaction::create_table::create_table;
         use delta_kernel::transaction::data_layout::DataLayout;
 
