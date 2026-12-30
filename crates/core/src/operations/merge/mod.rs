@@ -59,7 +59,7 @@ use datafusion::{
 };
 
 use delta_kernel::engine::arrow_conversion::{TryIntoArrow as _, TryIntoKernel as _};
-use delta_kernel::schema::{ColumnMetadataKey, StructType};
+use delta_kernel::schema::ColumnMetadataKey;
 use filter::{
     DEFAULT_STREAMING_FILTER_BUFFER, try_construct_early_filter,
     try_construct_streaming_early_filter,
@@ -82,16 +82,17 @@ use crate::delta_datafusion::physical::{MetricObserverExec, find_metric_node, ge
 use crate::delta_datafusion::planner::DeltaPlanner;
 use crate::delta_datafusion::utils::coerce_predicate_literals;
 use crate::delta_datafusion::{
-    DataFusionMixins, DeltaColumn, DeltaScanExec, DeltaScanNext, SessionFallbackPolicy,
-    SessionResolveContext, create_session, normalize_path_as_file_id, resolve_file_column_name,
-    resolve_session_state, update_datafusion_session,
+    DataFusionMixins, DeltaColumn, DeltaScanExec, DeltaScanMetaExec, DeltaScanNext,
+    SessionFallbackPolicy, SessionResolveContext, create_session, normalize_path_as_file_id,
+    resolve_file_column_name, resolve_session_state, update_datafusion_session,
 };
 use crate::delta_datafusion::{Expression, into_expr, maybe_into_expr};
 use crate::kernel::schema::cast::{merge_arrow_field, merge_arrow_schema};
+use crate::kernel::schema::column_mapping::ColumnMappingReuse;
 use crate::kernel::transaction::{CommitBuilder, CommitProperties, PROTOCOL};
 use crate::kernel::{
-    Action, ActiveAddOptions, AddStatsPolicy, DataCheck as _, EagerSnapshot, MetadataExt,
-    StructTypeExt, new_metadata, resolve_snapshot,
+    ActiveAddOptions, AddStatsPolicy, DataCheck as _, EagerSnapshot, StructTypeExt,
+    resolve_snapshot,
 };
 use crate::logstore::with_operation;
 use crate::logstore::{LogStore, LogStoreRef};
@@ -99,12 +100,12 @@ use crate::operations::cdc::*;
 use crate::operations::common::assignment::{Assignments, resolve_assignment_key};
 use crate::operations::common::cast_expr;
 use crate::operations::merge::barrier::find_node;
+use crate::operations::write::SchemaDelta;
 use crate::operations::write::execution::write_execution_plan_v2;
 use crate::operations::write::generated_columns::{gc_is_enabled, recompute_generated_columns};
 use crate::protocol::{DeltaOperation, MergePredicate};
 use crate::table::state::DeltaTableState;
 use crate::{DeltaResult, DeltaTable, DeltaTableError};
-use delta_kernel::table_features::ColumnMappingMode;
 
 mod barrier;
 mod filter;
@@ -1034,6 +1035,7 @@ async fn execute(
     // duplicate match of a target row would otherwise be copied out again
     let needs_duplicate_match_validation =
         !match_operations.is_empty() || !not_match_source_operations.is_empty();
+    let insert_only = !needs_duplicate_match_validation;
 
     let target_provider = {
         let mut builder = DeltaScanNext::builder()
@@ -1071,9 +1073,10 @@ async fn execute(
     let source = DataFrame::new(state.clone(), source);
     let source = source.with_column(SOURCE_COLUMN, lit(true))?;
 
-    // Not match operations imply a full scan of the target table is required
-    let enable_pushdown =
-        not_match_source_operations.is_empty() && not_match_target_operations.is_empty();
+    // Not match operations imply a full scan of the target table is required, unless the merge
+    // only inserts
+    let enable_pushdown = insert_only
+        || (not_match_source_operations.is_empty() && not_match_target_operations.is_empty());
     let target = LogicalPlan::Extension(Extension {
         node: Arc::new(MetricObserver {
             id: TARGET_COUNT_ID.into(),
@@ -1137,7 +1140,7 @@ async fn execute(
     // merge_arrow_schema is used to tell whether the two schema can be merge but we use the operation statement to pick new columns
     // this avoid the side effect of adding unnecessary columns (eg. target.id = source.ID) "ID" will not be added since "id" exist in target and end user intended it to be "id"
     let mut new_schema = None;
-    let mut schema_action = None;
+    let mut schema_delta = SchemaDelta::default();
     if merge_schema {
         let logical_schema = snapshot.input_schema();
         // Use the table schema here. Scan-time encodings for partition columns should not
@@ -1161,18 +1164,12 @@ async fn execute(
         )?;
         let schema = Arc::new(schema_builder.finish());
         new_schema = Some(schema.clone());
-        let schema_struct: StructType = schema.try_into_kernel()?;
-        if &schema_struct != snapshot.schema().as_ref() {
-            let action = Action::Metadata(
-                new_metadata(
-                    &schema_struct,
-                    current_metadata.partition_columns(),
-                    snapshot.metadata().configuration(),
-                )?
-                .with_format_options(snapshot.metadata().format_options())?,
-            );
-            schema_action = Some(action);
-        }
+        schema_delta = SchemaDelta::try_new(
+            &snapshot,
+            schema.try_into_kernel()?,
+            current_metadata.partition_columns(),
+            ColumnMappingReuse::Always,
+        )?;
     }
 
     let matched = col(SOURCE_COLUMN)
@@ -1293,7 +1290,13 @@ async fn execute(
 
     let case = CaseBuilder::new(None, when_expr, then_expr, None).end()?;
 
-    let projection = join.with_column(OPERATION_COLUMN, case)?;
+    let mut projection = join.with_column(OPERATION_COLUMN, case)?;
+    if insert_only {
+        // Drop the target rows before the merge barrier buffers them. With a left anti join,
+        // DataFusion would remove the target scan, which has the metrics, if the condition is
+        // never true.
+        projection = projection.filter(col(TARGET_COLUMN).is_null())?;
+    }
 
     let mut new_columns = vec![];
     let mut merge_value_column_names = Vec::new();
@@ -1327,7 +1330,6 @@ async fn execute(
             }),
             None => TableReference::none(),
         };
-        let mut null_target_column = None;
 
         let name = delta_field.name();
         let is_generated = generated_column_names.contains(name);
@@ -1361,24 +1363,13 @@ async fn execute(
             }
             false
         } else {
-            null_target_column = Some(cast_expr(
-                lit(ScalarValue::Null).alias(name),
-                cast_type.clone(),
-                safe_cast,
-            ));
             true
         };
+        // A column the merge adds has no target value, and an insert-only merge keeps no target row
+        let null_target_column = (is_added_column || insert_only)
+            .then(|| cast_expr(lit(ScalarValue::Null), cast_type.clone(), safe_cast));
 
         for (idx, (operations, operation_type, _)) in ops.iter().enumerate() {
-            // A column the merge adds has no target value: it is null in each row that a clause
-            // does not assign it in
-            let unassigned = || {
-                if is_added_column {
-                    cast_expr(lit(ScalarValue::Null), cast_type.clone(), safe_cast)
-                } else {
-                    col(column.clone())
-                }
-            };
             // An insert has no target row, and a column that the merge adds has no target value.
             // A struct field that the clause does not set is then NULL.
             let has_current = !is_added_column && !matches!(operation_type, OperationType::Insert);
@@ -1402,7 +1393,8 @@ async fn execute(
             }
             let op: Expr = operations
                 .column_value(name, value_type, current, safe_cast)?
-                .unwrap_or_else(unassigned);
+                .or_else(|| null_target_column.clone())
+                .unwrap_or_else(|| col(column.clone()));
             // `try_cast` can't plan struct casts that add fields (DataFusion checks them with
             // arrow's `can_cast_types`), and the merged type is a superset of the target and
             // source types, so a strict cast loses nothing.
@@ -1757,11 +1749,14 @@ async fn execute(
 
     // Prefer target-branch scan metrics.
     let scan_count = find_node::<DeltaScanExec>(&target_count)
+        .or_else(|| find_node::<DeltaScanMetaExec>(&target_count))
         .or_else(|| find_node::<DeltaScanExec>(&write))
         .ok_or_else(err)?;
 
+    // The files are written against the schema that this commit defines.
+    let table_configuration = schema_delta.applied_to(snapshot.table_configuration())?;
     let (mut actions, write_plan_metrics) = write_execution_plan_v2(
-        snapshot.table_configuration(),
+        &table_configuration,
         &state,
         write,
         log_store.object_store(),
@@ -1771,9 +1766,7 @@ async fn execute(
         None,
     )
     .await?;
-    if let Some(schema_metadata) = schema_action {
-        actions.push(schema_metadata);
-    }
+    actions.extend(schema_delta.into_actions());
 
     metrics.rewrite_time_ms = write_plan_metrics.write_time_ms;
     metrics.scan_time_ms = write_plan_metrics.scan_time_ms;
@@ -2074,14 +2067,6 @@ impl std::future::IntoFuture for MergeBuilder {
         Box::pin(async move {
             let snapshot = resolve_snapshot(&this.log_store, this.snapshot.clone(), None).await?;
             PROTOCOL.can_write_to(&snapshot)?;
-
-            if this.merge_schema
-                && snapshot.table_configuration().column_mapping_mode() != ColumnMappingMode::None
-            {
-                return Err(DeltaTableError::Generic(
-                    "Schema evolution on column-mapped tables is not yet supported".to_string(),
-                ));
-            }
 
             let parent = this.log_store.clone();
             let (snapshot, metrics) = with_operation(&parent, |log_store| async move {
@@ -5072,9 +5057,113 @@ mod tests {
         assert_batches_sorted_eq!(&expected, &actual);
     }
 
+    #[cfg(feature = "float16-in-dev")]
+    #[tokio::test]
+    #[serial_test::parallel(float16_flag)]
+    async fn test_merge_schema_evolution_float16() {
+        use arrow::array::Float16Array;
+        use delta_kernel::table_features::TableFeature;
+        use half::f16;
+
+        let (table, _) = setup().await;
+        assert!(
+            !table
+                .snapshot()
+                .unwrap()
+                .protocol()
+                .writer_features()
+                .unwrap_or_default()
+                .contains(&TableFeature::Float16Dev)
+        );
+
+        let schema = Arc::new(ArrowSchema::new(vec![
+            Field::new("id", ArrowDataType::Utf8, true),
+            Field::new("value", ArrowDataType::Int32, true),
+            Field::new("modified", ArrowDataType::Utf8, true),
+            Field::new("score", ArrowDataType::Float16, true),
+        ]));
+        let ctx = SessionContext::new();
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(arrow::array::StringArray::from(vec!["B", "X"])),
+                Arc::new(arrow::array::Int32Array::from(vec![50, 30])),
+                Arc::new(arrow::array::StringArray::from(vec![
+                    "2021-02-02",
+                    "2023-07-04",
+                ])),
+                Arc::new(Float16Array::from(vec![
+                    Some(f16::from_f32(1.5)),
+                    Some(f16::from_f32(-2.25)),
+                ])),
+            ],
+        )
+        .unwrap();
+        let source = ctx.read_batch(batch).unwrap();
+
+        let (table, _) = table
+            .merge(source, col("target.id").eq(col("source.id")))
+            .with_source_alias("source")
+            .with_target_alias("target")
+            .with_merge_schema(true)
+            .when_matched_update(|update| {
+                update
+                    .update("value", col("source.value"))
+                    .update("score", col("source.score"))
+            })
+            .unwrap()
+            .when_not_matched_insert(|insert| {
+                insert
+                    .set("id", col("source.id"))
+                    .set("value", col("source.value"))
+                    .set("modified", col("source.modified"))
+                    .set("score", col("source.score"))
+            })
+            .unwrap()
+            .await
+            .unwrap();
+
+        let protocol = table.snapshot().unwrap().protocol();
+        assert!(
+            protocol
+                .reader_features()
+                .unwrap_or_default()
+                .contains(&TableFeature::Float16Dev)
+        );
+        assert!(
+            protocol
+                .writer_features()
+                .unwrap_or_default()
+                .contains(&TableFeature::Float16Dev)
+        );
+
+        let actual = get_data(&table).await;
+        assert_eq!(
+            actual[0]
+                .schema()
+                .field_with_name("score")
+                .unwrap()
+                .data_type(),
+            &ArrowDataType::Float16
+        );
+        let expected = vec![
+            "+----+-------+------------+-------+",
+            "| id | value | modified   | score |",
+            "+----+-------+------------+-------+",
+            "| A  | 1     | 2021-02-01 |       |",
+            "| B  | 50    | 2021-02-01 | 1.5   |",
+            "| C  | 10    | 2021-02-02 |       |",
+            "| D  | 100   | 2021-02-02 |       |",
+            "| X  | 30    | 2023-07-04 | -2.25 |",
+            "+----+-------+------------+-------+",
+        ];
+        assert_batches_sorted_eq!(&expected, &actual);
+    }
+
     #[tokio::test]
     async fn test_merge_schema_evolution_simple_insert() {
         let (table, _) = setup().await;
+        let table_id = table.snapshot().unwrap().metadata().id().to_string();
 
         let schema = Arc::new(ArrowSchema::new(vec![
             Field::new("id", ArrowDataType::Utf8, true),
@@ -5139,6 +5228,7 @@ mod tests {
             &expected_schema_struct,
             table.snapshot().unwrap().schema().as_ref()
         );
+        assert_eq!(table.snapshot().unwrap().metadata().id(), table_id);
         assert_batches_sorted_eq!(&expected, &actual);
     }
 
@@ -6036,7 +6126,6 @@ mod tests {
     #[tokio::test]
     async fn test_merge_cdf_enabled_update_duplicate_with_noop_source_row_passes() {
         use crate::kernel::ProtocolInner;
-        use crate::operations::merge::Action;
 
         let delta_schema = get_delta_schema();
         let actions = vec![Action::Protocol(ProtocolInner::new(1, 4).as_kernel())];
@@ -7256,6 +7345,51 @@ mod tests {
         assert_batches_sorted_eq!(&expected, &actual);
     }
 
+    /// The log has the partition values, so the MERGE opens no file, or only the files that a
+    /// streamed source doesn't skip. The test deletes all the others.
+    #[rstest]
+    #[case::in_memory_source(false, &[])]
+    #[case::streaming_source(
+        true,
+        &[("modified", crate::FilterOp::Eq, crate::FilterValue::Scalar("2021-02-01"))]
+    )]
+    #[tokio::test]
+    async fn test_merge_insert_only_does_not_open_unneeded_files(
+        #[case] streaming: bool,
+        #[case] unopened: &[(&str, crate::FilterOp, crate::FilterValue<'_>)],
+    ) {
+        use object_store::ObjectStoreExt as _;
+
+        let schema = get_arrow_schema(&None);
+        let table = setup_table(Some(vec!["modified"])).await;
+        let table = write_data(table, &schema).await;
+        for file in table.get_files_by_partitions(unopened).await.unwrap() {
+            table.object_store().delete(&file).await.unwrap();
+        }
+
+        let (_, metrics) = table
+            .merge(
+                merge_source(schema),
+                col("target.modified").eq(col("source.modified")),
+            )
+            .with_source_alias("source")
+            .with_target_alias("target")
+            .with_streaming(streaming)
+            .when_not_matched_insert(|insert| {
+                insert
+                    .set("id", col("source.id"))
+                    .set("value", col("source.value"))
+                    .set("modified", col("source.modified"))
+            })
+            .unwrap()
+            .await
+            .unwrap();
+
+        assert_eq!(metrics.num_target_rows_inserted, 2);
+        assert_eq!(metrics.num_target_files_scanned, 1);
+        assert_eq!(metrics.num_target_files_skipped_during_scan, 1);
+    }
+
     #[tokio::test]
     async fn test_merge_empty_table() {
         let schema = get_arrow_schema(&None);
@@ -8092,7 +8226,6 @@ mod tests {
     async fn test_merge_cdc_enabled_simple() {
         // Manually creating the desired table with the right minimum CDC features
         use crate::kernel::ProtocolInner;
-        use crate::operations::merge::Action;
 
         let schema = get_delta_schema();
 
@@ -8166,7 +8299,6 @@ mod tests {
     async fn test_merge_cdc_enabled_simple_with_schema_merge() {
         // Manually creating the desired table with the right minimum CDC features
         use crate::kernel::ProtocolInner;
-        use crate::operations::merge::Action;
 
         let schema = get_delta_schema();
 
@@ -8267,7 +8399,6 @@ mod tests {
     async fn test_merge_cdc_enabled_delete() {
         // Manually creating the desired table with the right minimum CDC features
         use crate::kernel::ProtocolInner;
-        use crate::operations::merge::Action;
 
         let schema = get_delta_schema();
 

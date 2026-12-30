@@ -12,6 +12,9 @@ pub enum TableFeatures {
     #[cfg(feature = "nanosecond-timestamps")]
     /// nanosecond-resolution timestamps
     TimestampNanos,
+    #[cfg(feature = "float16-in-dev")]
+    /// experimental float16 data type
+    Float16Dev,
     /// timestamps without timezone support
     TimestampWithoutTimezone,
     /// version 2 of checkpointing
@@ -47,6 +50,8 @@ impl From<TableFeatures> for KernelTableFeatures {
             TableFeatures::DeletionVectors => KernelTableFeatures::DeletionVectors,
             #[cfg(feature = "nanosecond-timestamps")]
             TableFeatures::TimestampNanos => KernelTableFeatures::TimestampNanos,
+            #[cfg(feature = "float16-in-dev")]
+            TableFeatures::Float16Dev => KernelTableFeatures::Float16Dev,
             TableFeatures::TimestampWithoutTimezone => {
                 KernelTableFeatures::TimestampWithoutTimezone
             }

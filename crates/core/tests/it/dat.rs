@@ -20,7 +20,6 @@ const KNOWN_FAILURES: KnownFailures = &[
             "checkpoints_checkpoint_only_table_snapshot",
             "column_mapping_cm_err_003_invalid_mode_snapshot",
             "corruption_err_duplicate_add_same_version_snapshot",
-            "corruption_err_missing_version_0_snapshot",
             "corruption_only_remove_file_snapshot",
             "deletion_vectors_checkpoint_only_read_snapshot",
             "evolvability_fc_empty_json_line_snapshot",
@@ -39,22 +38,6 @@ const KNOWN_FAILURES: KnownFailures = &[
     },
     KnownFailure {
         cause: Cause::Kernel,
-        reason: "kernel allows time travel to a deleted version",
-        workloads: &[
-            "time_travel_deleted_version_retention_error_snapshot",
-            "time_travel_deleted_version_snapshot",
-        ],
-    },
-    KnownFailure {
-        cause: Cause::Kernel,
-        reason: "kernel has no fallback to log replay when a checkpoint is missing or incomplete",
-        workloads: &[
-            "checkpoints_incomplete_multipart_snapshot",
-            "checkpoints_missing_checkpoint_file_snapshot",
-        ],
-    },
-    KnownFailure {
-        cause: Cause::Kernel,
         reason: "kernel takes the metadata from the version 0 CRC file, which disagrees with the \
                  commit",
         workloads: &["evolvability_fc_extra_metadata_keys_snapshot"],
@@ -65,13 +48,6 @@ const KNOWN_FAILURES: KnownFailures = &[
         workloads: &["protocol_versions_protocol_downgrade_snapshot"],
     },
     // These are behavior differences and acceptable.
-    KnownFailure {
-        cause: Cause::Core,
-        reason: "deltalake-core allows time travel to a timestamp before the first commit",
-        workloads: &[
-            "time_travel_timestamp_before_retention_error_snapshot_ts_2026-09-29_19-03-05.796",
-        ],
-    },
     KnownFailure {
         cause: Cause::Core,
         reason: "deltalake-core fails the load on a truncated last line in a commit; kernel and \

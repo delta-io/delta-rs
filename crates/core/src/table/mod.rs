@@ -28,7 +28,7 @@ pub mod state;
 
 mod columns;
 
-pub use blind::BlindDeltaTable;
+pub use blind::{BlindCommitOptions, BlindDeltaTable};
 
 // Re-exposing for backwards compatibility
 pub use columns::*;

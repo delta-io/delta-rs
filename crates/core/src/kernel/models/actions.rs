@@ -216,6 +216,12 @@ pub fn contains_timestamp_nanos<'a>(mut fields: impl Iterator<Item = &'a StructF
     })
 }
 
+#[cfg(feature = "float16-in-dev")]
+/// Checks if table contains `float16` in any field including nested fields.
+pub fn contains_float16<'a>(mut fields: impl Iterator<Item = &'a StructField>) -> bool {
+    fields.any(|f| matches_datatype(f.data_type(), &DataType::FLOAT16))
+}
+
 /// checks if table contains variant in any field including nested fields.
 pub(crate) fn contains_variant<'a>(mut fields: impl Iterator<Item = &'a StructField>) -> bool {
     fn _check_type(dtype: &DataType) -> bool {
@@ -544,6 +550,16 @@ impl ProtocolInner {
             // nanoseconds-without-timezones primitive type too.
             self = self.enable_timestamp_nanos().enable_timestamp_ntz()
         }
+        #[cfg(feature = "float16-in-dev")]
+        if contains_float16(schema.fields()) {
+            if !crate::kernel::transaction::is_float16_enabled() {
+                return Err(Error::Generic(
+                    "Unsupported table feature 'float16-dev': experimental float16 support is disabled"
+                        .to_string(),
+                ));
+            }
+            self = self.enable_float16();
+        }
         if contains_variant {
             self = self.enable_variant_type()
         }
@@ -752,6 +768,14 @@ impl ProtocolInner {
         self
     }
 
+    #[cfg(feature = "float16-in-dev")]
+    /// Enable `float16-dev` in the protocol
+    fn enable_float16(mut self) -> Self {
+        self = self.append_reader_features([TableFeature::Float16Dev]);
+        self = self.append_writer_features([TableFeature::Float16Dev]);
+        self
+    }
+
     /// Enable variantType in the protocol
     fn enable_variant_type(mut self) -> Self {
         self = self.append_reader_features([TableFeature::VariantType]);
@@ -795,6 +819,10 @@ pub enum TableFeatures {
     #[serde(rename = "timestampNanos")]
     /// Timestamps that are nanosecond resolution
     TimestampNanos,
+    #[cfg(feature = "float16-in-dev")]
+    #[serde(rename = "float16-dev")]
+    /// Experimental `float16` primitive data type
+    Float16Dev,
     /// version 2 of checkpointing
     V2Checkpoint,
     /// Append Only Tables
@@ -835,6 +863,8 @@ impl FromStr for TableFeatures {
             "timestampNtz" => Ok(TableFeatures::TimestampWithoutTimezone),
             #[cfg(feature = "nanosecond-timestamps")]
             "timestampNanos" => Ok(TableFeatures::TimestampNanos),
+            #[cfg(feature = "float16-in-dev")]
+            "float16-dev" => Ok(TableFeatures::Float16Dev),
             "v2Checkpoint" => Ok(TableFeatures::V2Checkpoint),
             "appendOnly" => Ok(TableFeatures::AppendOnly),
             "invariants" => Ok(TableFeatures::Invariants),
@@ -862,6 +892,8 @@ impl AsRef<str> for TableFeatures {
             TableFeatures::TimestampWithoutTimezone => "timestampNtz",
             #[cfg(feature = "nanosecond-timestamps")]
             TableFeatures::TimestampNanos => "timestampNanos",
+            #[cfg(feature = "float16-in-dev")]
+            TableFeatures::Float16Dev => "float16-dev",
             TableFeatures::V2Checkpoint => "v2Checkpoint",
             TableFeatures::AppendOnly => "appendOnly",
             TableFeatures::Invariants => "invariants",
@@ -930,6 +962,8 @@ impl TableFeatures {
             // Optional ReaderWriter features
             #[cfg(feature = "nanosecond-timestamps")]
             TableFeature::TimestampNanos => (Some(feature.clone()), Some(feature)),
+            #[cfg(feature = "float16-in-dev")]
+            TableFeature::Float16Dev => (Some(feature.clone()), Some(feature)),
 
             // Unknown features
             TableFeature::Unknown(_) => (None, None),
@@ -1508,6 +1542,90 @@ mod tests {
                 "{dtype:?}"
             );
         }
+    }
+
+    #[cfg(feature = "float16-in-dev")]
+    #[test]
+    fn test_contains_float16() {
+        use delta_kernel::schema::{ArrayType, MapType};
+
+        let fields = [StructField::nullable("x", DataType::FLOAT16)];
+        assert!(contains_float16(fields.iter()));
+        let fields = [StructField::nullable(
+            "xs",
+            ArrayType::new(DataType::FLOAT16, true),
+        )];
+        assert!(contains_float16(fields.iter()));
+        let fields = [StructField::nullable(
+            "m",
+            MapType::new(DataType::STRING, DataType::FLOAT16, true),
+        )];
+        assert!(contains_float16(fields.iter()));
+        let fields = [StructField::nullable(
+            "s",
+            StructType::try_new([StructField::nullable("inner", DataType::FLOAT16)]).unwrap(),
+        )];
+        assert!(contains_float16(fields.iter()));
+
+        let fields = [
+            StructField::nullable("a", DataType::FLOAT),
+            StructField::nullable("b", ArrayType::new(DataType::DOUBLE, true)),
+        ];
+        assert!(!contains_float16(fields.iter()));
+    }
+
+    #[cfg(feature = "float16-in-dev")]
+    #[test]
+    fn test_float16_table_feature_name() {
+        let feature = TableFeatures::from_str("float16-dev").unwrap();
+        assert_eq!(feature, TableFeatures::Float16Dev);
+        assert_eq!(feature.as_ref(), "float16-dev");
+        assert_eq!(
+            feature.to_reader_writer_features(),
+            (
+                Some(TableFeature::Float16Dev),
+                Some(TableFeature::Float16Dev)
+            )
+        );
+    }
+
+    #[cfg(feature = "float16-in-dev")]
+    #[serial_test::serial(float16_flag)]
+    #[test]
+    fn test_apply_column_metadata_float16_runtime_toggle() {
+        struct ResetGuard;
+        impl Drop for ResetGuard {
+            fn drop(&mut self) {
+                crate::kernel::transaction::set_float16_enabled(true);
+            }
+        }
+        let _guard = ResetGuard;
+
+        let schema = StructType::try_new([StructField::nullable("x", DataType::FLOAT16)]).unwrap();
+
+        crate::kernel::transaction::set_float16_enabled(false);
+        let err = ProtocolInner::default()
+            .apply_column_metadata_to_protocol(&schema)
+            .unwrap_err();
+        assert!(err.to_string().contains("float16-dev"), "{err}");
+
+        crate::kernel::transaction::set_float16_enabled(true);
+        let protocol = ProtocolInner::default()
+            .apply_column_metadata_to_protocol(&schema)
+            .unwrap()
+            .as_kernel();
+        assert!(
+            protocol
+                .reader_features()
+                .unwrap_or_default()
+                .contains(&TableFeature::Float16Dev)
+        );
+        assert!(
+            protocol
+                .writer_features()
+                .unwrap_or_default()
+                .contains(&TableFeature::Float16Dev)
+        );
     }
 
     #[test]

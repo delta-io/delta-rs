@@ -110,6 +110,8 @@ use crate::{DeltaResult, crate_version};
 
 pub use self::conflict_checker::CommitConflictError;
 pub use self::protocol::INSTANCE as PROTOCOL;
+#[cfg(feature = "float16-in-dev")]
+pub use self::protocol::{is_float16_enabled, set_float16_enabled};
 
 #[cfg(test)]
 pub(crate) mod application;
@@ -865,7 +867,19 @@ impl<'a> IntoFuture for PreparedCommit<'a> {
                     table_data.eager_snapshot().clone()
                 } else {
                     debug!("committing initial table version 0");
-                    match committer.commit(0, commit_or_bytes.clone()).await {
+                    let mut response = committer.commit(0, commit_or_bytes.clone()).await;
+                    // A conditional put may have succeeded before its response was lost.
+                    // Check for our own commit before handling a competing creator.
+                    if matches!(
+                        response,
+                        Ok(CommitResponse::Conflict { .. })
+                            | Err(TransactionError::VersionAlreadyExists(_))
+                    ) && let CommitOrBytes::LogBytes(bytes) = &commit_or_bytes
+                        && log_store.read_commit_entry(0).await?.as_ref() == Some(bytes)
+                    {
+                        response = Ok(CommitResponse::Committed);
+                    }
+                    match response {
                         Ok(CommitResponse::Committed) => {
                             return Ok(PostCommit {
                                 version: 0,
@@ -1649,6 +1663,41 @@ mod tests {
         assert!(!info.info.contains_key("userName"));
         assert!(!info.info.contains_key("readVersion"));
         assert!(!info.info.contains_key("isBlindAppend"));
+    }
+
+    #[cfg(feature = "datafusion")]
+    #[tokio::test]
+    async fn concurrent_create_recognizes_its_own_lost_commit_response() {
+        let store = Arc::new(LostResponseStore::default());
+        let url = Url::parse("memory:///lost_create").unwrap();
+        let table = crate::DeltaTableBuilder::from_url(url.clone())
+            .unwrap()
+            .with_storage_backend(store.clone(), url)
+            .build()
+            .unwrap();
+        store
+            .lose_next_create
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+
+        let table = table
+            .write(vec![get_record_batch(None, false)])
+            .await
+            .unwrap();
+        assert_eq!(
+            store.lost_responses(),
+            vec![Path::from(
+                "lost_create/_delta_log/00000000000000000000.json"
+            )]
+        );
+        assert_eq!(table.version(), Some(0));
+        assert!(
+            table
+                .log_store()
+                .read_commit_entry(1)
+                .await
+                .unwrap()
+                .is_none()
+        );
     }
 
     /// Creates a table on a store that loses the response of the next commit put.

@@ -1,4 +1,5 @@
 import pathlib
+from dataclasses import asdict, replace
 
 import pytest
 from arro3.core import Table
@@ -52,8 +53,55 @@ def test_writer_properties_all_filled():
     assert wp.max_row_group_bytes == 1024
 
 
+def test_writer_properties_compare_normalized_compression():
+    gzip = WriterProperties(compression="GZIP")
+    assert gzip == WriterProperties(compression="GZIP", compression_level=6)
+    assert gzip != WriterProperties(compression="SNAPPY")
+
+
+def test_writer_properties_compare_nested_settings():
+    def properties(fpp: float) -> WriterProperties:
+        return WriterProperties(
+            column_properties={
+                "a": ColumnProperties(
+                    bloom_filter_properties=BloomFilterProperties(True, fpp=fpp)
+                )
+            }
+        )
+
+    assert properties(0.1) == properties(0.1)
+    assert properties(0.1) != properties(0.2)
+
+
+@pytest.mark.parametrize(
+    "codec,level", [("GZIP", 0), ("BROTLI", 8), ("ZSTD", 12), ("SNAPPY", None)]
+)
+def test_writer_properties_copy_compression(codec, level):
+    original = WriterProperties(compression=codec, compression_level=level)
+    copied = replace(original, max_row_group_size=100)
+
+    assert copied.compression == original.compression
+    assert WriterProperties(**asdict(original)) == original
+
+
+def test_writer_properties_replace_compression_level():
+    original = WriterProperties(compression="GZIP")
+    assert replace(original, compression_level=9).compression == "GZIP(9)"
+    assert original.compression == "GZIP(6)"
+    with pytest.raises(ValueError, match="Compression level"):
+        replace(original, compression_level=10)
+
+
+@pytest.mark.parametrize(
+    "compression", ["GZIP(10)", "ZSTD(0)", "SNAPPY(1)", "GZIP(2)x"]
+)
+def test_writer_properties_invalid_stored_compression(compression):
+    with pytest.raises(ValueError):
+        WriterProperties(compression=compression)
+
+
 def test_writer_properties_lower_case_compression():
-    wp = WriterProperties(compression="snappy")  # type: ignore
+    wp = WriterProperties(compression="snappy")
     assert wp.compression == "SNAPPY"
 
 
