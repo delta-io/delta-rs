@@ -1766,7 +1766,7 @@ mod tests {
             );
             table.load().await.unwrap();
 
-            let protocol = table.snapshot().unwrap().protocol();
+            let protocol = table.state().unwrap().protocol();
             assert!(
                 protocol
                     .writer_features()
