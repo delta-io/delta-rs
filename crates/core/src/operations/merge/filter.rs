@@ -402,7 +402,7 @@ pub(crate) fn generalize_filter(
 fn join_schema(
     source: &LogicalPlan,
     target_name: &TableReference,
-    table_snapshot: &EagerSnapshot,
+    table_snapshot: &Snapshot,
 ) -> DeltaResult<DFSchema> {
     let target = DFSchema::try_from_qualified_schema(
         target_name.clone(),
@@ -1215,7 +1215,7 @@ mod tests {
             .with_column("key", KernelDataType::Primitive(target_type), true, None)
             .await
             .unwrap();
-        let snapshot = table.snapshot().unwrap().snapshot();
+        let snapshot = table.state().unwrap().snapshot();
         let target_type = snapshot.arrow_schema().field(0).data_type().clone();
 
         let ctx = SessionContext::new();
@@ -1316,7 +1316,7 @@ mod tests {
         try_construct_early_filter(
             col(Column::new(Some(source_name.clone()), source_column))
                 .eq(col(Column::new(Some(target_name.clone()), target_column))),
-            table.snapshot().unwrap().snapshot(),
+            table.state().unwrap().snapshot(),
             &ctx.state(),
             &source,
             &source_name,
