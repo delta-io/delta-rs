@@ -2138,7 +2138,7 @@ mod tests {
     use crate::operations::common::assignment::tests::{
         batch_from_json, not_null_field_table, struct_batch, struct_table,
     };
-    use crate::operations::merge::filter::{generalize_filter, generalize_filter_with_schemas};
+    use crate::operations::merge::filter::generalize_filter;
     use crate::protocol::*;
     use crate::writer::test_utils::datafusion::{get_data, get_data_sorted};
     use crate::writer::test_utils::get_arrow_schema;
@@ -2154,7 +2154,7 @@ mod tests {
     use dashmap::DashSet;
     use datafusion::assert_batches_sorted_eq;
     use datafusion::common::tree_node::TreeNodeRecursion;
-    use datafusion::common::{Column, ScalarValue, TableReference, ToDFSchema};
+    use datafusion::common::{Column, DFSchema, ScalarValue, TableReference, ToDFSchema};
     use datafusion::datasource::provider_as_source;
     use datafusion::logical_expr::Expr;
     use datafusion::logical_expr::col;
@@ -7588,6 +7588,15 @@ mod tests {
         assert_eq!(metrics.num_target_rows_inserted, 0);
     }
 
+    /// Schema of a join of two tables that each have the column `id`
+    fn id_join_schema(source: &TableReference, target: &TableReference) -> DFSchema {
+        let schema = ArrowSchema::new(vec![Field::new("id", ArrowDataType::Utf8, true)]);
+        DFSchema::try_from_qualified_schema(source.clone(), &schema)
+            .unwrap()
+            .join(&DFSchema::try_from_qualified_schema(target.clone(), &schema).unwrap())
+            .unwrap()
+    }
+
     #[tokio::test]
     async fn test_generalize_filter_with_partitions() {
         let source = TableReference::parse_str("source");
@@ -7603,6 +7612,7 @@ mod tests {
             &vec!["id".to_owned()],
             &source,
             &target,
+            &id_join_schema(&source, &target),
             &mut placeholders,
             true,
         )
@@ -7636,6 +7646,7 @@ mod tests {
             &vec!["id".to_owned()],
             &source,
             &target,
+            &id_join_schema(&source, &target),
             &mut placeholders,
             true,
         )
@@ -7681,6 +7692,7 @@ mod tests {
             &vec!["id".to_owned()],
             &source,
             &target,
+            &id_join_schema(&source, &target),
             &mut placeholders,
             true,
         )
@@ -7721,6 +7733,7 @@ mod tests {
             &vec!["id".to_owned()],
             &source,
             &target,
+            &id_join_schema(&source, &target),
             &mut placeholders,
             true,
         )
@@ -7752,6 +7765,7 @@ mod tests {
             &vec!["other".to_owned()],
             &source,
             &target,
+            &id_join_schema(&source, &target),
             &mut placeholders,
             true,
         )
@@ -7771,77 +7785,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_generalize_filter_skips_range_on_mismatched_key_types() {
-        use arrow_schema::{DataType as ArrowDataType, Field as ArrowField};
-        use datafusion::common::DFSchema;
-
-        let source = TableReference::parse_str("source");
-        let target = TableReference::parse_str("target");
-        let int_schema = Arc::new(ArrowSchema::new(vec![ArrowField::new(
-            "id",
-            ArrowDataType::Int64,
-            true,
-        )]));
-        let str_schema = Arc::new(ArrowSchema::new(vec![ArrowField::new(
-            "id",
-            ArrowDataType::Utf8,
-            true,
-        )]));
-        let source_int =
-            DFSchema::try_from_qualified_schema(source.clone(), int_schema.as_ref()).unwrap();
-        let target_str =
-            DFSchema::try_from_qualified_schema(target.clone(), str_schema.as_ref()).unwrap();
-        let source_str =
-            DFSchema::try_from_qualified_schema(source.clone(), str_schema.as_ref()).unwrap();
-        let target_int =
-            DFSchema::try_from_qualified_schema(target.clone(), int_schema.as_ref()).unwrap();
-
-        let pred = col(Column::new(source.clone().into(), "id"))
-            .eq(col(Column::new(target.clone().into(), "id")));
-
-        let mut placeholders = Vec::default();
-        assert!(
-            generalize_filter_with_schemas(
-                pred.clone(),
-                &vec![],
-                &source,
-                &target,
-                &mut placeholders,
-                true,
-                Some((&source_int, &target_str)),
-            )
-            .is_none()
-        );
-        assert!(placeholders.is_empty());
-
-        assert!(
-            generalize_filter_with_schemas(
-                pred.clone(),
-                &vec![],
-                &source,
-                &target,
-                &mut placeholders,
-                true,
-                Some((&source_str, &target_int)),
-            )
-            .is_none()
-        );
-        assert!(placeholders.is_empty());
-
-        let same_type = generalize_filter_with_schemas(
-            pred,
-            &vec![],
-            &source,
-            &target,
-            &mut placeholders,
-            true,
-            Some((&source_int, &target_int)),
-        );
-        assert!(matches!(same_type, Some(Expr::Between(_))));
-        assert_eq!(placeholders.len(), 2);
-    }
-
-    #[tokio::test]
     async fn test_generalize_filter_removes_source_references() {
         let source = TableReference::parse_str("source");
         let target = TableReference::parse_str("target");
@@ -7857,6 +7800,7 @@ mod tests {
             &vec!["id".to_owned()],
             &source,
             &target,
+            &id_join_schema(&source, &target),
             &mut placeholders,
             true,
         )

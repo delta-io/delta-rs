@@ -13,9 +13,10 @@ use datafusion::datasource::provider_as_source;
 use datafusion::execution::{SendableRecordBatchStream, TaskContext};
 use datafusion::functions_aggregate::expr_fn::{max, min};
 use datafusion::logical_expr::expr::{InList, Placeholder};
+use datafusion::logical_expr::type_coercion::binary::comparison_coercion;
 use datafusion::logical_expr::{
     Aggregate, Between, BinaryExpr, Expr, ExprSchemable, LogicalPlan, LogicalPlanBuilder, Operator,
-    lit,
+    cast, lit,
 };
 use datafusion::physical_plan::ExecutionPlan;
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
@@ -71,40 +72,57 @@ fn references_table(expr: &Expr, table: &TableReference) -> ReferenceTableCheck 
     }
 }
 
-fn same_ordering_type(source_ty: &DataType, target_ty: &DataType) -> bool {
-    if source_ty == target_ty {
-        return true;
-    }
-    match (source_ty, target_ty) {
-        (
-            DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View,
-            DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View,
-        )
-        | (
-            DataType::Binary | DataType::LargeBinary | DataType::BinaryView,
-            DataType::Binary | DataType::LargeBinary | DataType::BinaryView,
-        ) => true,
-        (DataType::Decimal128(_, s1), DataType::Decimal128(_, s2))
-        | (DataType::Decimal256(_, s1), DataType::Decimal256(_, s2)) => s1 == s2,
-        _ => false,
+/// How the values of a type sort. A cast between two types of one sort order keeps the order of
+/// the values.
+#[derive(PartialEq)]
+enum SortOrder {
+    Numeric,
+    String,
+    Binary,
+    Temporal,
+}
+
+fn sort_order(data_type: &DataType) -> Option<SortOrder> {
+    match data_type {
+        DataType::Dictionary(_, value) => sort_order(value),
+        DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View => Some(SortOrder::String),
+        DataType::Binary
+        | DataType::LargeBinary
+        | DataType::BinaryView
+        | DataType::FixedSizeBinary(_) => Some(SortOrder::Binary),
+        DataType::Date32 | DataType::Date64 | DataType::Timestamp(_, _) => {
+            Some(SortOrder::Temporal)
+        }
+        numeric if numeric.is_numeric() => Some(SortOrder::Numeric),
+        _ => None,
     }
 }
 
-fn expr_types_match(
-    source_expr: &Expr,
-    target_expr: &Expr,
-    schemas: Option<(&DFSchema, &DFSchema)>,
-) -> bool {
-    let Some((source_schema, target_schema)) = schemas else {
-        return true;
-    };
-    matches!(
-        (
-            source_expr.get_type(source_schema),
-            target_expr.get_type(target_schema),
-        ),
-        (Ok(source_ty), Ok(target_ty)) if same_ordering_type(&source_ty, &target_ty)
-    )
+/// Whether a cast from `from` to `to` keeps the order of the values
+fn same_sort_order(from: &DataType, to: &DataType) -> bool {
+    from == to || sort_order(from).is_some_and(|order| sort_order(to) == Some(order))
+}
+
+/// `source` as the join compares it with `target`, for the placeholder values.
+///
+/// The join casts both sides to a common type. A cast that keeps the order of the values changes
+/// neither the bounds nor the distinct values, so the source is cast only when its order changes,
+/// such as a string that the join compares as an integer.
+///
+/// Returns `None` when the cast of the target changes its order: the join then implies no filter
+/// on the uncast target column.
+fn source_as_joined(source: Expr, target: &Expr, schema: &DFSchema) -> Option<Expr> {
+    let source_type = source.get_type(schema).ok()?;
+    let target_type = target.get_type(schema).ok()?;
+    let joined_type = comparison_coercion(&source_type, &target_type)?;
+    if !same_sort_order(&target_type, &joined_type) {
+        return None;
+    }
+    Some(if same_sort_order(&source_type, &joined_type) {
+        source
+    } else {
+        cast(source, joined_type)
+    })
 }
 
 fn construct_placeholder(
@@ -112,20 +130,27 @@ fn construct_placeholder(
     source_left: bool,
     is_partition_column: bool,
     column_name: String,
+    schema: &DFSchema,
     placeholders: &mut Vec<PredicatePlaceholder>,
-    schemas: Option<(&DFSchema, &DFSchema)>,
 ) -> Option<Expr> {
+    let (source_expr, target_expr) = if source_left {
+        (binary.left, binary.right)
+    } else {
+        (binary.right, binary.left)
+    };
+    let source_expr = source_as_joined(*source_expr, &target_expr, schema)?;
+
     if is_partition_column {
         let placeholder_name = format!("{column_name}_{}", placeholders.len());
-        let placeholder = Expr::Placeholder(Placeholder {
+        let placeholder = Box::new(Expr::Placeholder(Placeholder {
             id: placeholder_name.clone(),
             field: None,
-        });
+        }));
 
-        let (left, right, source_expr): (Box<Expr>, Box<Expr>, Expr) = if source_left {
-            (placeholder.into(), binary.clone().right, *binary.left)
+        let (left, right) = if source_left {
+            (placeholder, target_expr)
         } else {
-            (binary.clone().left, placeholder.into(), *binary.right)
+            (target_expr, placeholder)
         };
 
         let replaced = Expr::BinaryExpr(BinaryExpr {
@@ -154,18 +179,8 @@ fn construct_placeholder(
                     id: name_max.clone(),
                     field: None,
                 });
-                let (source_expr, target_expr) = if source_left {
-                    (*binary.left, *binary.right)
-                } else {
-                    (*binary.right, *binary.left)
-                };
-                // Range bounds computed from the source column are only ordered
-                // correctly against the target column when both share a type.
-                if !expr_types_match(&source_expr, &target_expr, schemas) {
-                    return None;
-                }
                 let replaced = Expr::Between(Between {
-                    expr: target_expr.into(),
+                    expr: target_expr,
                     negated: false,
                     low: placeholder_min.into(),
                     high: placeholder_max.into(),
@@ -229,34 +244,14 @@ pub(crate) struct PredicatePlaceholder {
 /// This leaves us with a predicate that we can push into delta scan after expanding it out to
 /// a conjunction between the distinct partitions in the source input.
 ///
-#[cfg(test)]
 pub(crate) fn generalize_filter(
     predicate: Expr,
     partition_columns: &Vec<String>,
     source_name: &TableReference,
     target_name: &TableReference,
+    schema: &DFSchema,
     placeholders: &mut Vec<PredicatePlaceholder>,
     with_placeholders: bool,
-) -> Option<Expr> {
-    generalize_filter_with_schemas(
-        predicate,
-        partition_columns,
-        source_name,
-        target_name,
-        placeholders,
-        with_placeholders,
-        None,
-    )
-}
-
-pub(crate) fn generalize_filter_with_schemas(
-    predicate: Expr,
-    partition_columns: &Vec<String>,
-    source_name: &TableReference,
-    target_name: &TableReference,
-    placeholders: &mut Vec<PredicatePlaceholder>,
-    with_placeholders: bool,
-    schemas: Option<(&DFSchema, &DFSchema)>,
 ) -> Option<Expr> {
     match predicate {
         Expr::BinaryExpr(binary) => {
@@ -270,8 +265,8 @@ pub(crate) fn generalize_filter_with_schemas(
                             false,
                             partition_columns.contains(&left_target),
                             left_target,
+                            schema,
                             placeholders,
-                            schemas,
                         );
                     }
                     return None;
@@ -285,31 +280,31 @@ pub(crate) fn generalize_filter_with_schemas(
                             true,
                             partition_columns.contains(&right_target),
                             right_target,
+                            schema,
                             placeholders,
-                            schemas,
                         );
                     }
                     return None;
                 }
             }
 
-            let left = generalize_filter_with_schemas(
+            let left = generalize_filter(
                 *binary.left,
                 partition_columns,
                 source_name,
                 target_name,
+                schema,
                 placeholders,
                 with_placeholders,
-                schemas,
             );
-            let right = generalize_filter_with_schemas(
+            let right = generalize_filter(
                 *binary.right,
                 partition_columns,
                 source_name,
                 target_name,
+                schema,
                 placeholders,
                 with_placeholders,
-                schemas,
             );
 
             match (left, right) {
@@ -335,14 +330,14 @@ pub(crate) fn generalize_filter_with_schemas(
             }
         }
         Expr::InList(in_list) => {
-            let compare_expr = generalize_filter_with_schemas(
+            let compare_expr = generalize_filter(
                 *in_list.expr,
                 partition_columns,
                 source_name,
                 target_name,
+                schema,
                 placeholders,
                 with_placeholders,
-                schemas,
             )?;
 
             let mut list_expr = Vec::new();
@@ -351,14 +346,14 @@ pub(crate) fn generalize_filter_with_schemas(
                     // If it's a literal just immediately push it in list_expr so we can avoid the unnecessary generalizing
                     Expr::Literal(_, _) => list_expr.push(item),
                     _ => {
-                        if let Some(item) = generalize_filter_with_schemas(
+                        if let Some(item) = generalize_filter(
                             item.clone(),
                             partition_columns,
                             source_name,
                             target_name,
+                            schema,
                             placeholders,
                             with_placeholders,
-                            schemas,
                         ) {
                             list_expr.push(item)
                         }
@@ -402,6 +397,20 @@ pub(crate) fn generalize_filter_with_schemas(
     }
 }
 
+/// Schema of the join of `source` with the target table, which the types of the join predicate
+/// are resolved in
+fn join_schema(
+    source: &LogicalPlan,
+    target_name: &TableReference,
+    table_snapshot: &EagerSnapshot,
+) -> DeltaResult<DFSchema> {
+    let target = DFSchema::try_from_qualified_schema(
+        target_name.clone(),
+        table_snapshot.arrow_schema().as_ref(),
+    )?;
+    Ok(source.schema().join(&target)?)
+}
+
 pub(crate) async fn try_construct_early_filter(
     join_predicate: Expr,
     table_snapshot: &EagerSnapshot,
@@ -415,21 +424,16 @@ pub(crate) async fn try_construct_early_filter(
     let partition_columns = table_metadata.partition_columns();
 
     let mut placeholders = Vec::default();
-    let source_schema =
-        DFSchema::try_from_qualified_schema(source_name.clone(), source.schema().as_arrow())?;
-    let target_schema = DFSchema::try_from_qualified_schema(
-        target_name.clone(),
-        table_snapshot.arrow_schema().as_ref(),
-    )?;
+    let join_schema = join_schema(source, target_name, table_snapshot)?;
 
-    match generalize_filter_with_schemas(
+    match generalize_filter(
         join_predicate,
         &partition_columns.to_vec(),
         source_name,
         target_name,
+        &join_schema,
         &mut placeholders,
         !streaming_source,
-        Some((&source_schema, &target_schema)),
     ) {
         None => Ok(None),
         Some(filter) => {
@@ -551,20 +555,15 @@ pub(crate) async fn try_construct_streaming_early_filter(
 ) -> DeltaResult<Option<StreamingEarlyFilter>> {
     let partition_columns = table_snapshot.metadata().partition_columns();
     let mut placeholders = Vec::default();
-    let source_schema =
-        DFSchema::try_from_qualified_schema(source_name.clone(), source.schema().as_arrow())?;
-    let target_schema = DFSchema::try_from_qualified_schema(
-        target_name.clone(),
-        table_snapshot.arrow_schema().as_ref(),
-    )?;
-    let Some(filter) = generalize_filter_with_schemas(
+    let join_schema = join_schema(source, target_name, table_snapshot)?;
+    let Some(filter) = generalize_filter(
         join_predicate,
         &partition_columns.to_vec(),
         source_name,
         target_name,
+        &join_schema,
         &mut placeholders,
         true,
-        Some((&source_schema, &target_schema)),
     ) else {
         return Ok(None);
     };
@@ -666,9 +665,11 @@ mod tests {
     use std::sync::Arc;
 
     use arrow::array::{ArrayRef, StringArray};
-    use arrow_schema::DataType;
+    use arrow_schema::{DataType, Field, Schema, TimeUnit};
+    use datafusion::common::DFSchema;
     use rstest::rstest;
 
+    use super::source_as_joined;
     use crate::DeltaTable;
     use crate::kernel::{DataType as KernelDataType, PrimitiveType};
 
@@ -1089,6 +1090,90 @@ mod tests {
         assert_eq!(pred.unwrap(), filter);
     }
 
+    /// What the placeholder values of `source.key = target.key` are taken from
+    #[derive(Debug, PartialEq)]
+    enum SourceKey {
+        /// The source column itself
+        Uncast,
+        /// The source column cast to the type the join compares in
+        CastTo(DataType),
+        /// Nothing: the join implies no filter on the target column
+        NoFilter,
+    }
+    use SourceKey::{CastTo, NoFilter, Uncast};
+
+    fn timestamp(unit: TimeUnit, time_zone: Option<&str>) -> DataType {
+        DataType::Timestamp(unit, time_zone.map(Into::into))
+    }
+
+    fn dictionary(value: DataType) -> DataType {
+        DataType::Dictionary(Box::new(DataType::Int32), Box::new(value))
+    }
+
+    #[rstest]
+    // Equal types
+    #[case::string(DataType::Utf8, DataType::Utf8, Uncast)]
+    #[case::integer(DataType::Int32, DataType::Int32, Uncast)]
+    // Types of one sort order: the source bounds hold without a cast
+    #[case::large_string_to_string(DataType::LargeUtf8, DataType::Utf8, Uncast)]
+    #[case::string_view_to_string(DataType::Utf8View, DataType::Utf8, Uncast)]
+    #[case::string_to_string_view(DataType::Utf8, DataType::Utf8View, Uncast)]
+    #[case::dictionary_to_string(dictionary(DataType::Utf8), DataType::Utf8, Uncast)]
+    #[case::long_to_integer(DataType::Int64, DataType::Int32, Uncast)]
+    #[case::integer_to_long(DataType::Int32, DataType::Int64, Uncast)]
+    #[case::double_to_integer(DataType::Float64, DataType::Int32, Uncast)]
+    #[case::decimal_to_long(DataType::Decimal128(10, 2), DataType::Int64, Uncast)]
+    #[case::binary_view_to_binary(DataType::BinaryView, DataType::Binary, Uncast)]
+    #[case::date_to_timestamp(
+        DataType::Date32,
+        timestamp(TimeUnit::Microsecond, Some("UTC")),
+        Uncast
+    )]
+    #[case::timestamp_units(
+        timestamp(TimeUnit::Nanosecond, None),
+        timestamp(TimeUnit::Microsecond, Some("UTC")),
+        Uncast
+    )]
+    // The join compares the source in the target's sort order: cast the source to it
+    #[case::string_to_integer(DataType::Utf8, DataType::Int32, CastTo(DataType::Int32))]
+    #[case::string_view_to_long(DataType::Utf8View, DataType::Int64, CastTo(DataType::Int64))]
+    #[case::string_to_date(DataType::Utf8, DataType::Date32, CastTo(DataType::Date32))]
+    // The join compares the target in another sort order: no filter on the target column
+    #[case::integer_to_string(DataType::Int32, DataType::Utf8, NoFilter)]
+    #[case::long_to_string_view(DataType::Int64, DataType::Utf8View, NoFilter)]
+    #[case::date_to_string(DataType::Date32, DataType::Utf8, NoFilter)]
+    #[case::boolean_to_integer(DataType::Boolean, DataType::Int32, NoFilter)]
+    fn test_source_as_joined(
+        #[case] source_type: DataType,
+        #[case] target_type: DataType,
+        #[case] expected: SourceKey,
+    ) {
+        let side = |name: &str, data_type| {
+            DFSchema::try_from_qualified_schema(
+                name,
+                &Schema::new(vec![Field::new("key", data_type, true)]),
+            )
+            .unwrap()
+        };
+        let schema = side("source", source_type)
+            .join(&side("target", target_type))
+            .unwrap();
+        let source = col("source.key");
+
+        let actual = match source_as_joined(source.clone(), &col("target.key"), &schema) {
+            None => NoFilter,
+            Some(Expr::Cast(cast)) => {
+                assert_eq!(*cast.expr, source);
+                CastTo(cast.field.data_type().clone())
+            }
+            Some(expr) => {
+                assert_eq!(expr, source);
+                Uncast
+            }
+        };
+        assert_eq!(actual, expected);
+    }
+
     /// Runs the early filter of `source.key = target.key` on the target rows and returns the keys
     /// it keeps. The source holds the keys 2, 5 and 10.
     #[rstest]
@@ -1243,31 +1328,6 @@ mod tests {
         let pred = early_filter_of_mixed_type_keys(partitions, "value", "id").await;
 
         assert_eq!(pred, None);
-    }
-
-    #[test]
-    fn test_same_ordering_type_handles_decimal_scale() {
-        use super::{DataType, same_ordering_type};
-        assert!(same_ordering_type(
-            &DataType::Decimal128(4, 1),
-            &DataType::Decimal128(6, 1)
-        ));
-        assert!(!same_ordering_type(
-            &DataType::Decimal128(6, 1),
-            &DataType::Decimal128(6, 2)
-        ));
-        assert!(same_ordering_type(
-            &DataType::Decimal256(10, 2),
-            &DataType::Decimal256(20, 2)
-        ));
-        assert!(!same_ordering_type(
-            &DataType::Decimal256(10, 2),
-            &DataType::Decimal256(10, 3)
-        ));
-        assert!(!same_ordering_type(
-            &DataType::Decimal128(6, 1),
-            &DataType::Decimal256(6, 1)
-        ));
     }
 
     /// return a join predicate for the source and target tables
