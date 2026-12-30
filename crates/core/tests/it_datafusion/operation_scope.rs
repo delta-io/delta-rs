@@ -186,7 +186,7 @@ async fn create_and_write_run_in_one_scope_each_with_a_post_commit_sibling() {
     .await;
     assert_eq!(table.version(), Some(1));
     let events = store.events();
-    // The commit publishes the data files. Expired-log cleanup runs in a sibling scope that
+    // The commit publishes the data files. Post-commit work runs in a sibling scope that
     // writes nothing, so both scopes finish clean.
     assert_eq!(
         events,
