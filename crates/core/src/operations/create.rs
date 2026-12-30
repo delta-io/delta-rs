@@ -4,18 +4,18 @@
 use std::collections::HashMap;
 
 use delta_kernel::schema::MetadataValue;
-use delta_kernel::table_features::{
-    ColumnMappingMode, assign_column_mapping_metadata, find_max_column_id_in_schema,
-    validate_schema_column_mapping,
-};
+use delta_kernel::table_features::ColumnMappingMode;
 use futures::TryStreamExt as _;
 use futures::future::BoxFuture;
 use serde_json::Value;
 
 use crate::errors::{DeltaResult, DeltaTableError};
+use crate::kernel::schema::column_mapping::{
+    COLUMN_MAPPING_MAX_COLUMN_ID, assign_missing_column_mapping, drop_column_mapping_metadata,
+};
 use crate::kernel::transaction::{CommitBuilder, CommitProperties, TableReference};
 use crate::kernel::{Action, DataType, MetadataExt, ProtocolExt as _, StructField, StructType};
-use crate::kernel::{ProtocolInner, drop_column_mapping_metadata, new_metadata};
+use crate::kernel::{ProtocolInner, new_metadata};
 use crate::logstore::LogStoreRef;
 use crate::logstore::with_operation;
 use crate::parquet_utils::validate_format_options;
@@ -328,15 +328,12 @@ impl CreateBuilder {
         let schema = if column_mapping_mode == ColumnMappingMode::None {
             drop_column_mapping_metadata(&schema)
         } else {
-            let mut max_id = find_max_column_id_in_schema(&schema)
-                .max(replaced_max_column_id)
-                .unwrap_or(0);
-            let mapped = assign_column_mapping_metadata(&schema, &mut max_id, false)?;
-            validate_schema_column_mapping(&mapped, column_mapping_mode)?;
-            configuration.insert(
-                "delta.columnMapping.maxColumnId".to_string(),
-                max_id.to_string(),
-            );
+            let (mapped, max_id) = assign_missing_column_mapping(
+                &schema,
+                replaced_max_column_id,
+                column_mapping_mode,
+            )?;
+            configuration.insert(COLUMN_MAPPING_MAX_COLUMN_ID.to_string(), max_id.to_string());
             mapped
         };
 

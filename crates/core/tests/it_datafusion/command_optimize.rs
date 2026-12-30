@@ -2129,15 +2129,14 @@ async fn test_zorder_unpartitioned() -> Result<(), Box<dyn Error>> {
     let actual = read_parquet_file(&files[0], dt.object_store()).await?;
     let expected = RecordBatch::try_new(
         actual.schema(),
-        // Note that the order is not hierarchically sorted.
         vec![
-            Arc::new(Int32Array::from(vec![1, 2, 1, 1, 1, 2])),
-            Arc::new(Int32Array::from(vec![1, 1, 2, 2, 2, 2])),
+            Arc::new(Int32Array::from(vec![1, 1, 1, 1, 2, 2])),
+            Arc::new(Int32Array::from(vec![1, 2, 2, 2, 1, 2])),
             Arc::new(StringViewArray::from(vec![
                 "1970-01-01",
+                "1970-01-01",
+                "1970-01-01",
                 "1970-01-04",
-                "1970-01-01",
-                "1970-01-01",
                 "1970-01-04",
                 "1970-01-04",
             ])),
@@ -2199,8 +2198,8 @@ async fn test_zorder_partitioned() -> Result<(), Box<dyn Error>> {
         actual.schema(),
         // Note that the order is not hierarchically sorted.
         vec![
-            Arc::new(Int32Array::from(vec![1, 2, 1, 2, 1, 2])),
-            Arc::new(Int32Array::from(vec![1, 1, 2, 2, 4, 4])),
+            Arc::new(Int32Array::from(vec![1, 1, 2, 2, 1, 2])),
+            Arc::new(Int32Array::from(vec![1, 2, 1, 2, 4, 4])),
         ],
     )?;
 

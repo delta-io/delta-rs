@@ -113,6 +113,8 @@ pub(crate) fn coerce_predicate_literals(expr: Expr, schema: &DFSchema) -> Result
                         | Operator::LtEq
                         | Operator::Gt
                         | Operator::GtEq
+                        | Operator::IsDistinctFrom
+                        | Operator::IsNotDistinctFrom
                 ) {
                     return Ok(Transformed::no(e));
                 }
@@ -129,7 +131,16 @@ pub(crate) fn coerce_predicate_literals(expr: Expr, schema: &DFSchema) -> Result
                     return Ok(Transformed::no(e));
                 }
 
-                let lit_expr = Expr::Literal(lit_value.cast_to(&expr_type)?, None);
+                let narrowed = lit_value.cast_to(&expr_type)?;
+                // Only narrow IS [NOT] DISTINCT FROM literals when the cast loses nothing, so
+                // `int_col IS DISTINCT FROM 2.5` is not rewritten to compare with 2 (#4892).
+                if matches!(op, Operator::IsDistinctFrom | Operator::IsNotDistinctFrom)
+                    && narrowed.cast_to(&lit_value.data_type())? != *lit_value
+                {
+                    return Ok(Transformed::no(e));
+                }
+
+                let lit_expr = Expr::Literal(narrowed, None);
                 let new_binary = if expr_on_left {
                     Expr::BinaryExpr(BinaryExpr {
                         left: left.clone(),
@@ -216,7 +227,7 @@ mod tests {
     use super::*;
     use arrow_schema::DataType as ArrowDataType;
     use datafusion::common::ToDFSchema;
-    use datafusion::logical_expr::{col, lit};
+    use datafusion::logical_expr::{binary_expr, col, lit};
     use datafusion::scalar::ScalarValue;
 
     fn setup_test_schema() -> DFSchema {
@@ -226,6 +237,8 @@ mod tests {
             Field::new("int64_col", ArrowDataType::Int64, true),
             Field::new("string_col", ArrowDataType::Utf8, true),
             Field::new("bool_col", ArrowDataType::Boolean, true),
+            #[cfg(feature = "float16-in-dev")]
+            Field::new("float16_col", ArrowDataType::Float16, true),
             Field::new("float32_col", ArrowDataType::Float32, true),
             Field::new("float64_col", ArrowDataType::Float64, true),
         ]);
@@ -290,6 +303,14 @@ mod tests {
             (col("int32_col").lt_eq(lit(10_i64)), Operator::LtEq),
             (col("int32_col").gt(lit(10_i64)), Operator::Gt),
             (col("int32_col").gt_eq(lit(10_i64)), Operator::GtEq),
+            (
+                binary_expr(col("int32_col"), Operator::IsDistinctFrom, lit(10_i64)),
+                Operator::IsDistinctFrom,
+            ),
+            (
+                binary_expr(col("int32_col"), Operator::IsNotDistinctFrom, lit(10_i64)),
+                Operator::IsNotDistinctFrom,
+            ),
         ];
 
         for (expr, expected_op) in operators {
@@ -308,6 +329,36 @@ mod tests {
                 _ => panic!("Expected BinaryExpr"),
             }
         }
+    }
+
+    #[test]
+    fn test_distinct_from_coerces_only_lossless_literals() {
+        use arrow_schema::{Field, Schema};
+        let schema = Schema::new(vec![
+            Field::new("int32_col", ArrowDataType::Int32, true),
+            Field::new("date_col", ArrowDataType::Date32, true),
+        ])
+        .to_dfschema()
+        .unwrap();
+
+        let date = binary_expr(
+            col("date_col"),
+            Operator::IsDistinctFrom,
+            lit(ScalarValue::Utf8View(Some("2024-01-01".to_string()))),
+        );
+        let expected = binary_expr(
+            col("date_col"),
+            Operator::IsDistinctFrom,
+            lit(ScalarValue::Date32(Some(19723))),
+        );
+        assert_eq!(coerce_predicate_literals(date, &schema).unwrap(), expected);
+
+        // Narrowing 2.5 to Int32 would compare the column with 2, so the literal is kept.
+        let fractional = binary_expr(col("int32_col"), Operator::IsNotDistinctFrom, lit(2.5_f64));
+        assert_eq!(
+            coerce_predicate_literals(fractional.clone(), &schema).unwrap(),
+            fractional
+        );
     }
 
     #[test]
@@ -490,6 +541,26 @@ mod tests {
             Expr::BinaryExpr(BinaryExpr { right, .. }) => match right.as_ref() {
                 Expr::Literal(val, _) => {
                     assert_eq!(val.data_type(), ArrowDataType::Float32);
+                }
+                _ => panic!("Expected Literal"),
+            },
+            _ => panic!("Expected BinaryExpr"),
+        }
+    }
+
+    #[cfg(feature = "float16-in-dev")]
+    #[test]
+    fn test_float16_coercion() {
+        let schema = setup_test_schema();
+
+        // Float64 literal with Float16 column should coerce when the value fits exactly
+        let expr = col("float16_col").eq(lit(3.25_f64));
+        let result = coerce_predicate_literals(expr, &schema).unwrap();
+
+        match result {
+            Expr::BinaryExpr(BinaryExpr { right, .. }) => match right.as_ref() {
+                Expr::Literal(val, _) => {
+                    assert_eq!(val.data_type(), ArrowDataType::Float16);
                 }
                 _ => panic!("Expected Literal"),
             },

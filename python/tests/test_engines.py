@@ -82,6 +82,14 @@ def test_columns_projection_agrees(edge_table, engine):
     assert sorted(table["v"].to_pylist()) == [1, 2, 3, 4]
 
 
+@pytest.mark.parametrize("engine", ENGINES)
+def test_empty_projection_preserves_filtered_rows(edge_table, engine):
+    table = edge_table.to_pyarrow_table(
+        columns=[], filters=[("v", ">=", 3)], engine=engine
+    )
+    assert table.shape == (2, 0)
+
+
 def test_not_in_null_divergence(edge_table):
     # SQL three-valued logic: NULL NOT IN (...) is NULL, so the row is dropped;
     # pyarrow keeps it
