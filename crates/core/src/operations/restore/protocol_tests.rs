@@ -2,6 +2,7 @@ use std::collections::HashSet;
 
 use delta_kernel::table_features::TableFeature;
 
+use super::protocol::resolve_restore_protocol;
 use crate::kernel::transaction::{CommitBuilder, TransactionError};
 use crate::kernel::{
     Action, DataType, Protocol, ProtocolExt as _, Remove, StructField, TableFeatures,
@@ -163,4 +164,104 @@ async fn restore_preserves_append_only_after_writer_v7_upgrade() -> DeltaResult<
         ));
     }
     Ok(())
+}
+
+fn make_protocol(
+    min_reader_version: i32,
+    min_writer_version: i32,
+    reader_features: Option<&[TableFeature]>,
+    writer_features: Option<&[TableFeature]>,
+) -> Protocol {
+    Protocol::try_new(
+        min_reader_version,
+        min_writer_version,
+        reader_features.map(<[TableFeature]>::to_vec),
+        writer_features.map(<[TableFeature]>::to_vec),
+    )
+    .unwrap()
+}
+
+#[test]
+fn resolve_restore_protocol_merges_and_upgrades_features() -> DeltaResult<()> {
+    use TableFeature::*;
+
+    let dv = make_protocol(3, 7, Some(&[DeletionVectors]), Some(&[DeletionVectors]));
+    let legacy_1_1 = make_protocol(1, 1, None, None);
+    let legacy_1_2 = make_protocol(1, 2, None, None);
+    let legacy_2_5 = make_protocol(2, 5, None, None);
+    let mapping_2_7 = make_protocol(2, 7, None, Some(&[ColumnMapping]));
+    let cdf_1_7 = make_protocol(1, 7, None, Some(&[ChangeDataFeed]));
+
+    let cases = [
+        (
+            &legacy_2_5,
+            &dv,
+            make_protocol(
+                3,
+                7,
+                Some(&[DeletionVectors, ColumnMapping]),
+                Some(&[
+                    DeletionVectors,
+                    AppendOnly,
+                    Invariants,
+                    CheckConstraints,
+                    ChangeDataFeed,
+                    GeneratedColumns,
+                    ColumnMapping,
+                ]),
+            ),
+        ),
+        (
+            &mapping_2_7,
+            &dv,
+            make_protocol(
+                3,
+                7,
+                Some(&[DeletionVectors, ColumnMapping]),
+                Some(&[DeletionVectors, ColumnMapping]),
+            ),
+        ),
+        (
+            &legacy_1_2,
+            &cdf_1_7,
+            make_protocol(1, 7, None, Some(&[ChangeDataFeed, AppendOnly, Invariants])),
+        ),
+        // Writer version 1 implies no features
+        (&legacy_1_1, &dv, dv.clone()),
+        (&legacy_1_2, &legacy_2_5, legacy_2_5.clone()),
+    ];
+    for (left, right, expected) in cases {
+        for (current, target) in [(left, right), (right, left)] {
+            let merged = resolve_restore_protocol(current, target, false)?;
+            assert_protocol(
+                &merged,
+                expected.min_reader_version(),
+                expected.min_writer_version(),
+                expected.reader_features(),
+                expected.writer_features(),
+            );
+        }
+    }
+
+    assert_eq!(resolve_restore_protocol(&dv, &cdf_1_7, true)?, cdf_1_7);
+    Ok(())
+}
+
+#[test]
+fn resolve_restore_protocol_rejects_unsupported_versions() {
+    let supported = make_protocol(1, 2, None, None);
+    for future in [
+        make_protocol(1, 8, None, None),
+        make_protocol(4, 2, None, None),
+    ] {
+        for downgrade in [false, true] {
+            for (current, target) in [(&supported, &future), (&future, &supported)] {
+                let err = resolve_restore_protocol(current, target, downgrade).unwrap_err();
+                assert!(
+                    err.to_string().contains("Unsupported protocol version"),
+                    "unexpected error: {err}"
+                );
+            }
+        }
+    }
 }
