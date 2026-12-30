@@ -2149,7 +2149,7 @@ mod tests {
     use dashmap::DashSet;
     use datafusion::assert_batches_sorted_eq;
     use datafusion::common::tree_node::TreeNodeRecursion;
-    use datafusion::common::{Column, ScalarValue, TableReference, ToDFSchema};
+    use datafusion::common::{Column, DFSchema, ScalarValue, TableReference, ToDFSchema};
     use datafusion::datasource::provider_as_source;
     use datafusion::logical_expr::Expr;
     use datafusion::logical_expr::col;
@@ -7716,6 +7716,66 @@ mod tests {
         assert_batches_sorted_eq!(&expected, &actual);
     }
 
+    #[rstest]
+    #[tokio::test]
+    async fn test_merge_matches_string_and_integer_keys_across_files(
+        #[values("target.id = source.value", "target.value = source.id")] predicate: &str,
+        #[values(false, true)] streaming: bool,
+    ) {
+        let schema = get_arrow_schema(&None);
+        let batch = |key: i32| {
+            RecordBatch::try_new(
+                Arc::clone(&schema),
+                vec![
+                    Arc::new(arrow::array::StringArray::from(vec![key.to_string()])),
+                    Arc::new(arrow::array::Int32Array::from(vec![key])),
+                    Arc::new(arrow::array::StringArray::from(vec!["2021-02-01"])),
+                ],
+            )
+            .unwrap()
+        };
+        let mut table = setup_table(None).await;
+        for key in [2, 5, 10] {
+            table = table
+                .write(vec![batch(key)])
+                .with_save_mode(SaveMode::Append)
+                .await
+                .unwrap();
+        }
+
+        let source = SessionContext::new()
+            .read_batches([2, 5, 10].map(batch))
+            .unwrap();
+        let (_, metrics) = table
+            .merge(source, predicate)
+            .with_source_alias("source")
+            .with_target_alias("target")
+            .with_streaming(streaming)
+            .when_matched_update(|update| update.update("modified", lit("2023-07-04")))
+            .unwrap()
+            .when_not_matched_insert(|insert| {
+                insert
+                    .set("id", col("source.id"))
+                    .set("value", col("source.value"))
+                    .set("modified", col("source.modified"))
+            })
+            .unwrap()
+            .await
+            .unwrap();
+
+        assert_eq!(metrics.num_target_rows_updated, 3);
+        assert_eq!(metrics.num_target_rows_inserted, 0);
+    }
+
+    /// Schema of a join of two tables that each have the column `id`
+    fn id_join_schema(source: &TableReference, target: &TableReference) -> DFSchema {
+        let schema = ArrowSchema::new(vec![Field::new("id", ArrowDataType::Utf8, true)]);
+        DFSchema::try_from_qualified_schema(source.clone(), &schema)
+            .unwrap()
+            .join(&DFSchema::try_from_qualified_schema(target.clone(), &schema).unwrap())
+            .unwrap()
+    }
+
     #[tokio::test]
     async fn test_generalize_filter_with_partitions() {
         let source = TableReference::parse_str("source");
@@ -7731,6 +7791,7 @@ mod tests {
             &vec!["id".to_owned()],
             &source,
             &target,
+            &id_join_schema(&source, &target),
             &mut placeholders,
             true,
         )
@@ -7764,6 +7825,7 @@ mod tests {
             &vec!["id".to_owned()],
             &source,
             &target,
+            &id_join_schema(&source, &target),
             &mut placeholders,
             true,
         )
@@ -7809,6 +7871,7 @@ mod tests {
             &vec!["id".to_owned()],
             &source,
             &target,
+            &id_join_schema(&source, &target),
             &mut placeholders,
             true,
         )
@@ -7849,6 +7912,7 @@ mod tests {
             &vec!["id".to_owned()],
             &source,
             &target,
+            &id_join_schema(&source, &target),
             &mut placeholders,
             true,
         )
@@ -7880,6 +7944,7 @@ mod tests {
             &vec!["other".to_owned()],
             &source,
             &target,
+            &id_join_schema(&source, &target),
             &mut placeholders,
             true,
         )
@@ -7914,6 +7979,7 @@ mod tests {
             &vec!["id".to_owned()],
             &source,
             &target,
+            &id_join_schema(&source, &target),
             &mut placeholders,
             true,
         )
