@@ -1,5 +1,6 @@
 //! Execution node that rewrites logical record batches into their physical (column-mapped)
-//! form just before the write sink.
+//! form just before the write sink, and the batches of a scan of physical columns back into
+//! their logical form.
 //!
 //! Column mapping stores data in Parquet under *physical* column names (random `col-<uuid>` in
 //! `name` mode), each tagged with a Parquet `field_id`, while the rest of delta-rs works on the
@@ -81,6 +82,16 @@ impl ColumnMappingState {
         ColumnMappingExec::try_new(plan, self.logical_schema.as_ref(), self.mode)
     }
 
+    /// Wrap a scan of the physical columns so its output batches are emitted under
+    /// `logical_schema`, which has the same columns in the same order.
+    pub(crate) fn wrap_scan(
+        &self,
+        plan: Arc<dyn ExecutionPlan>,
+        logical_schema: SchemaRef,
+    ) -> Arc<dyn ExecutionPlan> {
+        ColumnMappingExec::with_schema(plan, logical_schema)
+    }
+
     /// Rewrite a single batch into its physical form (for stream-based writers like `DeltaDataSink`).
     pub(crate) fn transform_batch(&self, batch: &RecordBatch) -> Result<RecordBatch> {
         apply_column_mapping(batch, &self.physical_schema(&batch.schema()))
@@ -113,15 +124,16 @@ impl ColumnMappingState {
     }
 }
 
-/// Execution node that casts logical record batches to their physical, column-mapped form.
+/// Execution node that casts logical record batches to their physical, column-mapped form, or
+/// physical record batches to their logical form.
 ///
 /// See the [module docs](self) for details. Constructed via [`ColumnMappingExec::try_new`],
 /// which is a no-op (returns the input plan unchanged) when column mapping is disabled.
 #[derive(Debug)]
 struct ColumnMappingExec {
     input: Arc<dyn ExecutionPlan>,
-    /// Output schema with physical column names and `field_id` metadata.
-    physical_schema: SchemaRef,
+    /// Output schema: the columns of `input` in the same order, under other names and metadata.
+    schema: SchemaRef,
     properties: Arc<PlanProperties>,
 }
 
@@ -141,20 +153,26 @@ impl ColumnMappingExec {
         }
 
         let physical_fields = physical_fields(input.schema().fields(), logical_schema, mode);
-        let physical_schema = Arc::new(Schema::new(physical_fields));
+        Ok(Self::with_schema(
+            input,
+            Arc::new(Schema::new(physical_fields)),
+        ))
+    }
 
+    /// Wrap `input` so its output batches are rewritten to `schema`, column by column.
+    fn with_schema(input: Arc<dyn ExecutionPlan>, schema: SchemaRef) -> Arc<dyn ExecutionPlan> {
         let properties = PlanProperties::new(
-            EquivalenceProperties::new(physical_schema.clone()),
+            EquivalenceProperties::new(schema.clone()),
             input.properties().partitioning.clone(),
             input.properties().emission_type,
             input.properties().boundedness,
         );
 
-        Ok(Arc::new(Self {
+        Arc::new(Self {
             input,
-            physical_schema,
+            schema,
             properties: Arc::new(properties),
-        }))
+        })
     }
 }
 
@@ -198,7 +216,7 @@ impl ExecutionPlan for ColumnMappingExec {
         let properties = match options.children_properties {
             ChildrenPropertiesMode::Keep => Arc::clone(&self.properties),
             ChildrenPropertiesMode::Recompute => Arc::new(PlanProperties::new(
-                EquivalenceProperties::new(Arc::clone(&self.physical_schema)),
+                EquivalenceProperties::new(Arc::clone(&self.schema)),
                 input.properties().partitioning.clone(),
                 input.properties().emission_type,
                 input.properties().boundedness,
@@ -206,7 +224,7 @@ impl ExecutionPlan for ColumnMappingExec {
         };
         Ok(Arc::new(Self {
             input,
-            physical_schema: Arc::clone(&self.physical_schema),
+            schema: Arc::clone(&self.schema),
             properties,
         }))
     }
@@ -227,7 +245,7 @@ impl ExecutionPlan for ColumnMappingExec {
         context: Arc<TaskContext>,
     ) -> Result<SendableRecordBatchStream> {
         Ok(Box::pin(ColumnMappingStream {
-            schema: self.physical_schema.clone(),
+            schema: self.schema.clone(),
             input: self.input.execute(partition, context)?,
         }))
     }

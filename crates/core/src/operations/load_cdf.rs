@@ -13,9 +13,9 @@
 use crate::DeltaTableError;
 use crate::datafile::ReaderProperties;
 use crate::delta_datafusion::{
-    DataFusionMixins, DeltaSessionExt, extract_partition_only_predicate,
+    ColumnMappingState, DataFusionMixins, DeltaSessionExt, extract_partition_only_predicate,
 };
-use crate::errors::{ColumnMappingOperation, DeltaResult};
+use crate::errors::DeltaResult;
 use crate::kernel::transaction::PROTOCOL;
 use crate::kernel::{
     Action, Add, AddCDCFile, CommitInfo, EagerSnapshot, Version, resolve_snapshot,
@@ -25,8 +25,8 @@ use crate::{delta_datafusion::cdf::*, kernel::Remove};
 use arrow_schema::{ArrowError, Field, Schema, SchemaRef};
 use chrono::{DateTime, Utc};
 use datafusion::catalog::Session;
-use datafusion::common::DFSchema;
-use datafusion::common::ScalarValue;
+use datafusion::common::tree_node::{Transformed, TreeNode as _};
+use datafusion::common::{Column, DFSchema, ScalarValue};
 use datafusion::datasource::memory::DataSourceExec;
 use datafusion::datasource::physical_plan::parquet::CachedParquetFileReaderFactory;
 use datafusion::datasource::physical_plan::{FileGroup, FileScanConfigBuilder, ParquetSource};
@@ -39,7 +39,6 @@ use datafusion::physical_plan::ExecutionPlan;
 use datafusion::physical_plan::projection::ProjectionExec;
 use datafusion::physical_plan::union::UnionExec;
 use datafusion_datasource::PartitionedFile;
-use delta_kernel::table_features::ColumnMappingMode;
 use object_store::path::Path;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -459,6 +458,7 @@ impl CdfLoadBuilder {
         session: &dyn Session,
         schema: &arrow_schema::SchemaRef,
         partition_columns: &[String],
+        column_mapping: Option<&ColumnMappingState>,
     ) -> DeltaResult<Option<PartitionPruningPredicate>> {
         let Some(filter) = self.filter.clone() else {
             return Ok(None);
@@ -467,8 +467,13 @@ impl CdfLoadBuilder {
             return Ok(None);
         }
 
-        match self.try_build_partition_pruning_predicate(session, schema, partition_columns, filter)
-        {
+        match self.try_build_partition_pruning_predicate(
+            session,
+            schema,
+            partition_columns,
+            column_mapping,
+            filter,
+        ) {
             Ok(predicate) => Ok(predicate),
             Err(e) => {
                 // Fail open: pruning is an optimization. Keep every file and let
@@ -489,13 +494,35 @@ impl CdfLoadBuilder {
         session: &dyn Session,
         schema: &SchemaRef,
         partition_columns: &[String],
+        column_mapping: Option<&ColumnMappingState>,
         filter: Expr,
     ) -> DeltaResult<Option<PartitionPruningPredicate>> {
-        let Some((partition_predicate, referenced_columns)) =
+        let Some((mut partition_predicate, mut referenced_columns)) =
             extract_partition_only_predicate(filter, partition_columns)?
         else {
             return Ok(None);
         };
+
+        // The filter names logical columns. On a column-mapped table `schema` and the partition
+        // values of a file use the physical names.
+        if let Some(column_mapping) = column_mapping {
+            let physical_columns =
+                column_mapping.physical_partition_columns(&referenced_columns)?;
+            let physical_names: HashMap<&String, &String> =
+                referenced_columns.iter().zip(&physical_columns).collect();
+            partition_predicate = partition_predicate
+                .transform(|expr| match &expr {
+                    Expr::Column(column) => match physical_names.get(&column.name) {
+                        Some(name) => Ok(Transformed::yes(Expr::Column(Column::new_unqualified(
+                            name.as_str(),
+                        )))),
+                        None => Ok(Transformed::no(expr)),
+                    },
+                    _ => Ok(Transformed::no(expr)),
+                })?
+                .data;
+            referenced_columns = physical_columns;
+        }
 
         // Materialize only the partition columns the predicate actually references.
         // Coercing every partition column would waste work on columns the predicate
@@ -592,18 +619,27 @@ impl CdfLoadBuilder {
     ) -> DeltaResult<Arc<dyn ExecutionPlan>> {
         let snapshot = resolve_snapshot(&self.log_store, self.snapshot.clone(), None).await?;
         PROTOCOL.can_read_from(&snapshot)?;
-        if snapshot.table_configuration().column_mapping_mode() != ColumnMappingMode::None {
-            return Err(DeltaTableError::unsupported_column_mapping(
-                ColumnMappingOperation::Read,
-                "CHANGE DATA FEED scans",
-            ));
-        }
 
-        let partition_values = snapshot.metadata().partition_columns();
-        let schema = snapshot.input_schema();
+        // The data files and the partition values of a column-mapped table use the physical
+        // column names. The scan is planned with those names and its output is renamed at the end.
+        let column_mapping = ColumnMappingState::from_table_config(snapshot.table_configuration());
+        let logical_schema = snapshot.input_schema();
+        let logical_partition_columns = snapshot.metadata().partition_columns();
+        let (schema, physical_partition_columns) = match &column_mapping {
+            Some(column_mapping) => (
+                column_mapping.physical_schema(&logical_schema),
+                column_mapping.physical_partition_columns(logical_partition_columns)?,
+            ),
+            None => (logical_schema.clone(), logical_partition_columns.to_vec()),
+        };
+        let partition_values = physical_partition_columns.as_slice();
 
-        let partition_pruning =
-            self.partition_pruning_predicate(session, &schema, partition_values)?;
+        let partition_pruning = self.partition_pruning_predicate(
+            session,
+            &schema,
+            logical_partition_columns,
+            column_mapping.as_ref(),
+        )?;
         let (cdc, add, remove, pairs) = self
             .determine_files_to_read(&snapshot, partition_pruning.as_ref())
             .await?;
@@ -710,7 +746,10 @@ impl CdfLoadBuilder {
         )
         .await?;
 
-        if let Some(filters) = filters {
+        // The filters name logical columns, which the files of a column-mapped table do not have.
+        if let Some(filters) = filters
+            && column_mapping.is_none()
+        {
             cdc_source = cdc_source.with_predicate(Arc::clone(filters));
             add_source = add_source.with_predicate(Arc::clone(filters));
             remove_source = remove_source.with_predicate(Arc::clone(filters));
@@ -744,9 +783,17 @@ impl CdfLoadBuilder {
             })
             .collect();
 
-        let scan = Arc::new(ProjectionExec::try_new(expressions, union_scan)?);
+        let scan: Arc<dyn ExecutionPlan> =
+            Arc::new(ProjectionExec::try_new(expressions, union_scan)?);
+        let Some(column_mapping) = column_mapping else {
+            return Ok(scan);
+        };
 
-        Ok(scan)
+        let mut fields = logical_schema.fields().to_vec();
+        for f in ADD_PARTITION_SCHEMA.clone() {
+            fields.push(f.into());
+        }
+        Ok(column_mapping.wrap_scan(scan, Arc::new(Schema::new(fields))))
     }
 }
 
@@ -870,6 +917,7 @@ pub(crate) mod tests {
         let temp_dir = tempfile::tempdir()?;
         fs_extra::dir::copy(fixture, temp_dir.path(), &Default::default())?;
         let table_path = temp_dir.path().join("table_with_column_mapping");
+        std::fs::remove_file(table_path.join("_delta_log/00000000000000000000.crc"))?;
         let log_path = table_path.join("_delta_log/00000000000000000000.json");
         let log = std::fs::read_to_string(&log_path)?;
         let updated_log = log.replace(
@@ -933,26 +981,49 @@ pub(crate) mod tests {
         Ok(())
     }
 
+    /// The change data of a column-mapped table is read from the physical columns and partition
+    /// values of its files and comes back under the logical names.
     #[tokio::test]
-    async fn cdf_scan_rejects_column_mapping_tables() -> TestResult {
-        let ctx: SessionContext = SessionContext::new();
+    async fn cdf_scan_reads_column_mapping_tables() -> TestResult {
         let (_temp_dir, table) = copied_column_mapping_cdf_table().await?;
+        // The delete rewrites a file, so the feed is read from a change data file as well.
+        let (table, _) = table
+            .delete()
+            .with_predicate("\"Super Name\" = 'Nathan Bennett'")
+            .await?;
 
-        let err = table
-            .scan_cdf()
-            .with_starting_version(0)
-            .build(&ctx.state(), None)
-            .await
-            .expect_err("cdf scan should reject column-mapped tables before planning files");
+        let ctx = SessionContext::new();
+        let provider = DeltaCdfTableProvider::try_new(table.scan_cdf().with_starting_version(0))?;
+        ctx.register_table("cdf", Arc::new(provider))?;
+        let df = ctx
+            .sql(
+                "SELECT \"Company Very Short\", \"Super Name\", _change_type, _commit_version \
+                 FROM cdf WHERE \"Company Very Short\" = 'BMS'",
+            )
+            .await?;
+        // The file of the other partition is pruned.
+        let plan = df.clone().create_physical_plan().await?;
+        let plan = displayable(plan.as_ref()).indent(true).to_string();
+        assert!(
+            plan.contains("BH/part-") && !plan.contains("8v/part-"),
+            "{plan}"
+        );
+        let batches = df.collect().await?;
 
-        match err {
-            DeltaTableError::UnsupportedColumnMapping {
-                mode: _,
-                operation: _,
-            } => {}
-            _ => panic!("Unexpected error: {err:?}"),
+        assert_batches_sorted_eq! {
+            [
+                "+--------------------+------------------------+--------------+-----------------+",
+                "| Company Very Short | Super Name             | _change_type | _commit_version |",
+                "+--------------------+------------------------+--------------+-----------------+",
+                "| BMS                | Anthony Johnson        | insert       | 0               |",
+                "| BMS                | Mr. Daniel Ferguson MD | insert       | 0               |",
+                "| BMS                | Nathan Bennett         | delete       | 1               |",
+                "| BMS                | Nathan Bennett         | insert       | 0               |",
+                "| BMS                | Stephanie Mcgrath      | insert       | 0               |",
+                "+--------------------+------------------------+--------------+-----------------+",
+            ],
+            &batches
         }
-
         Ok(())
     }
 
