@@ -59,7 +59,14 @@ impl std::fmt::Debug for RecordBatchWriter {
 }
 
 impl RecordBatchWriter {
-    /// Create a new [`RecordBatchWriter`] instance
+    /// Create a new [`RecordBatchWriter`] for `table_uri` using the caller's Arrow `schema`,
+    /// without reading the table.
+    ///
+    /// Table properties such as `delta.dataSkippingNumIndexedCols` and
+    /// `delta.dataSkippingStatsColumns` are not loaded, so data-skipping stats default to the
+    /// first 32 columns. Pass explicit settings with [`Self::with_delta_writer_properties`], or
+    /// use [`Self::try_new_checked`] / [`Self::for_table`] to read them from the table (which
+    /// loads it).
     pub fn try_new(
         table_uri: impl AsRef<str>,
         schema: ArrowSchemaRef,
@@ -74,7 +81,8 @@ impl RecordBatchWriter {
         // Initialize writer properties for the underlying arrow writer
         let writer_properties = default_writer_properties(parquet::basic::Compression::SNAPPY);
 
-        // if metadata fails to load, use an empty hashmap and default values for num_indexed_cols and stats_columns
+        // `build()` does not load the table, so `state()` is always `Err` here and
+        // configuration is empty (defaults apply).
         let configuration = delta_table.state().map_or_else(
             |_| HashMap::new(),
             |snapshot| snapshot.metadata().configuration().clone(),
@@ -283,6 +291,47 @@ impl RecordBatchWriter {
     /// Sets the arrow writer options for the underlying arrow writer.
     pub fn with_arrow_options(mut self, arrow_options: ArrowWriterOptions) -> Self {
         self.window.set_arrow_options(arrow_options);
+        self
+    }
+
+    /// How the data files are encoded.
+    ///
+    /// Fields set on `writer_properties` replace what the writer holds so far (including
+    /// data-skipping stats read from the table by [`Self::try_new_checked`], [`Self::for_table`],
+    /// or [`Self::for_blind_appends`]); unset fields keep their existing values, so this composes
+    /// with [`Self::with_target_file_size`], [`Self::with_writer_properties`], and
+    /// [`Self::with_arrow_options`] in any order. Applies to files opened after this call (call
+    /// before writing).
+    ///
+    /// Column names in [`WriterStatsConfig::stats_columns`] are matched against physical Parquet
+    /// column paths. [`Self::try_new`] does not load the table or validate column mapping.
+    ///
+    /// # Example
+    ///
+    /// ```no_run
+    /// use std::sync::Arc;
+    /// use arrow_schema::{DataType, Field, Schema};
+    /// use deltalake_core::datafile::{DeltaWriterProperties, WriterStatsConfig};
+    /// use deltalake_core::writer::RecordBatchWriter;
+    ///
+    /// let schema = Arc::new(Schema::new(vec![
+    ///     Field::new("id", DataType::Int64, true),
+    ///     Field::new("value", DataType::Int64, true),
+    /// ]));
+    /// let stats = WriterStatsConfig {
+    ///     stats_columns: Some(vec!["id".to_string()]),
+    ///     ..WriterStatsConfig::all_columns()
+    /// };
+    /// let props = DeltaWriterProperties::default().with_stats_config(stats);
+    /// let _writer = RecordBatchWriter::try_new("memory://table", schema, None, None)
+    ///     .unwrap()
+    ///     .with_delta_writer_properties(props);
+    /// ```
+    pub fn with_delta_writer_properties(
+        mut self,
+        writer_properties: DeltaWriterProperties,
+    ) -> Self {
+        self.window.merge_delta_writer_properties(writer_properties);
         self
     }
 
@@ -1443,6 +1492,231 @@ mod tests {
                 );
             }
         }
+    }
+
+    fn wide_batch(num_cols: usize) -> (ArrowSchemaRef, RecordBatch) {
+        use arrow_array::Int64Array;
+        use arrow_schema::{DataType as ArrowDataType, Field as ArrowField};
+
+        let arrow_schema = Arc::new(ArrowSchema::new(
+            (0..num_cols)
+                .map(|i| ArrowField::new(format!("c{i:02}"), ArrowDataType::Int64, true))
+                .collect::<Vec<_>>(),
+        ));
+        let columns: Vec<ArrayRef> = (0..num_cols)
+            .map(|i| Arc::new(Int64Array::from(vec![Some(i as i64)])) as ArrayRef)
+            .collect();
+        let batch = RecordBatch::try_new(arrow_schema.clone(), columns).unwrap();
+        (arrow_schema, batch)
+    }
+
+    fn assert_stat_keys(stats: &serde_json::Value, expected: &[String], context: &str) {
+        let expected_set: std::collections::BTreeSet<String> = expected.iter().cloned().collect();
+        for stat_key in ["minValues", "maxValues", "nullCount"] {
+            let actual_set: std::collections::BTreeSet<String> = stats[stat_key]
+                .as_object()
+                .unwrap()
+                .keys()
+                .cloned()
+                .collect();
+            assert_eq!(
+                actual_set, expected_set,
+                "{context}: unexpected keys in {stat_key}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn test_record_batch_writer_try_new_with_delta_writer_properties_stats_columns_no_io() {
+        let (schema, batch) = wide_batch(40);
+        // Empty directory with no `_delta_log` proves `try_new` requires no table I/O.
+        let empty_dir = tempfile::tempdir().unwrap();
+        let table_uri = url::Url::from_directory_path(empty_dir.path())
+            .unwrap()
+            .to_string();
+
+        let stats_cfg = WriterStatsConfig {
+            stats_columns: Some(vec!["c00".to_string(), "c39".to_string()]),
+            ..Default::default()
+        };
+        let props = DeltaWriterProperties::default().with_stats_config(stats_cfg);
+        let mut writer = RecordBatchWriter::try_new(&table_uri, schema, None, None)
+            .unwrap()
+            .with_delta_writer_properties(props);
+
+        assert!(!empty_dir.path().join("_delta_log").exists());
+        writer.write(batch).await.unwrap();
+        let adds = writer.flush().await.unwrap();
+        assert_eq!(adds.len(), 1);
+        let stats: serde_json::Value =
+            serde_json::from_str(adds[0].stats.as_deref().unwrap()).unwrap();
+        assert_stat_keys(
+            &stats,
+            &["c00".to_string(), "c39".to_string()],
+            "try_new stats_columns",
+        );
+    }
+
+    #[tokio::test]
+    async fn test_record_batch_writer_try_new_default_and_num_indexed_cols_helpers() {
+        let all_names: Vec<String> = (0..40).map(|i| format!("c{i:02}")).collect();
+        let cases: Vec<(&str, Option<WriterStatsConfig>, Vec<String>)> = vec![
+            ("default", None, all_names[..32].to_vec()),
+            (
+                "all_columns",
+                Some(WriterStatsConfig::all_columns()),
+                all_names.clone(),
+            ),
+            (
+                "first_columns(5)",
+                Some(WriterStatsConfig::first_columns(5)),
+                all_names[..5].to_vec(),
+            ),
+            (
+                "first_columns(0)",
+                Some(WriterStatsConfig::first_columns(0)),
+                Vec::new(),
+            ),
+            (
+                "stats_columns overrides first_columns(2)",
+                Some(WriterStatsConfig {
+                    stats_columns: Some(vec!["c05".to_string()]),
+                    ..WriterStatsConfig::first_columns(2)
+                }),
+                vec!["c05".to_string()],
+            ),
+        ];
+
+        for (label, stats_cfg, expected) in cases {
+            let (schema, batch) = wide_batch(40);
+            let empty_dir = tempfile::tempdir().unwrap();
+            let table_uri = url::Url::from_directory_path(empty_dir.path())
+                .unwrap()
+                .to_string();
+
+            let mut writer = RecordBatchWriter::try_new(&table_uri, schema, None, None).unwrap();
+            if let Some(cfg) = stats_cfg {
+                writer = writer.with_delta_writer_properties(
+                    DeltaWriterProperties::default().with_stats_config(cfg),
+                );
+            }
+            writer.write(batch).await.unwrap();
+            let adds = writer.flush().await.unwrap();
+            assert_eq!(adds.len(), 1);
+            let stats: serde_json::Value =
+                serde_json::from_str(adds[0].stats.as_deref().unwrap()).unwrap();
+            assert_stat_keys(&stats, &expected, label);
+        }
+    }
+
+    #[tokio::test]
+    async fn test_record_batch_writer_for_table_delta_writer_properties_override_and_merge() {
+        use delta_kernel::schema::{DataType as KernelDataType, PrimitiveType, StructField};
+
+        let kernel_fields: Vec<StructField> = (0..4)
+            .map(|i| {
+                StructField::nullable(
+                    format!("c{i:02}"),
+                    KernelDataType::Primitive(PrimitiveType::Long),
+                )
+            })
+            .collect();
+        let table_dir = tempfile::tempdir().unwrap();
+        let table_uri = url::Url::from_directory_path(table_dir.path())
+            .unwrap()
+            .to_string();
+        let table = CreateBuilder::new()
+            .with_location(&table_uri)
+            .with_columns(kernel_fields)
+            .with_configuration([("delta.dataSkippingStatsColumns", Some("c00"))])
+            .await
+            .unwrap();
+
+        let (_, batch) = wide_batch(4);
+        // Empty DeltaWriterProperties preserves table stats and prior writer properties.
+        let zstd = WriterProperties::builder()
+            .set_compression(parquet::basic::Compression::ZSTD(Default::default()))
+            .build();
+        let mut preserved = RecordBatchWriter::for_table(&table)
+            .unwrap()
+            .with_writer_properties(zstd)
+            .with_delta_writer_properties(DeltaWriterProperties::default());
+        assert_eq!(
+            preserved
+                .window
+                .writer_properties()
+                .compression(&parquet::schema::types::ColumnPath::from("c00")),
+            parquet::basic::Compression::ZSTD(Default::default())
+        );
+        preserved.write(batch.clone()).await.unwrap();
+        let adds = preserved.flush().await.unwrap();
+        let stats: serde_json::Value =
+            serde_json::from_str(adds[0].stats.as_deref().unwrap()).unwrap();
+        assert_stat_keys(&stats, &["c00".to_string()], "for_table unset override");
+
+        // Explicit stats config overrides the table property while keeping compression.
+        let zstd_override = WriterProperties::builder()
+            .set_compression(parquet::basic::Compression::ZSTD(Default::default()))
+            .build();
+        let override_cfg = WriterStatsConfig {
+            stats_columns: Some(vec!["c01".to_string()]),
+            ..Default::default()
+        };
+        let mut overridden = RecordBatchWriter::for_table(&table)
+            .unwrap()
+            .with_writer_properties(zstd_override)
+            .with_delta_writer_properties(
+                DeltaWriterProperties::default().with_stats_config(override_cfg),
+            );
+        assert_eq!(
+            overridden
+                .window
+                .writer_properties()
+                .compression(&parquet::schema::types::ColumnPath::from("c00")),
+            parquet::basic::Compression::ZSTD(Default::default())
+        );
+        overridden.write(batch).await.unwrap();
+        let adds = overridden.flush().await.unwrap();
+        let stats: serde_json::Value =
+            serde_json::from_str(adds[0].stats.as_deref().unwrap()).unwrap();
+        assert_stat_keys(&stats, &["c01".to_string()], "for_table explicit override");
+    }
+
+    #[tokio::test]
+    async fn test_record_batch_writer_stats_columns_empty_and_invalid_name() {
+        let (schema, batch) = wide_batch(4);
+        let empty_dir = tempfile::tempdir().unwrap();
+        let table_uri = url::Url::from_directory_path(empty_dir.path())
+            .unwrap()
+            .to_string();
+
+        let empty_cfg = WriterStatsConfig {
+            stats_columns: Some(Vec::new()),
+            ..Default::default()
+        };
+        let mut writer = RecordBatchWriter::try_new(&table_uri, schema.clone(), None, None)
+            .unwrap()
+            .with_delta_writer_properties(
+                DeltaWriterProperties::default().with_stats_config(empty_cfg),
+            );
+        writer.write(batch.clone()).await.unwrap();
+        let adds = writer.flush().await.unwrap();
+        let stats: serde_json::Value =
+            serde_json::from_str(adds[0].stats.as_deref().unwrap()).unwrap();
+        assert_stat_keys(&stats, &[], "empty stats_columns");
+
+        let invalid_cfg = WriterStatsConfig {
+            stats_columns: Some(vec!["a..b".to_string()]),
+            ..Default::default()
+        };
+        let mut invalid_writer = RecordBatchWriter::try_new(&table_uri, schema, None, None)
+            .unwrap()
+            .with_delta_writer_properties(
+                DeltaWriterProperties::default().with_stats_config(invalid_cfg),
+            );
+        invalid_writer.write(batch).await.unwrap();
+        let err = invalid_writer.flush().await.unwrap_err();
+        assert!(!err.to_string().is_empty());
     }
 
     /// The writer does not map logical column names to physical names, so it must reject the

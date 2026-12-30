@@ -129,6 +129,27 @@ impl WriterStatsConfig {
         }
     }
 
+    /// Stats for all columns (equivalent to `delta.dataSkippingNumIndexedCols = -1`).
+    ///
+    /// Sets `stats_columns` to `None`; if `stats_columns` is subsequently set, it takes precedence.
+    pub fn all_columns() -> Self {
+        Self {
+            num_indexed_cols: DataSkippingNumIndexedCols::AllColumns,
+            stats_columns: None,
+        }
+    }
+
+    /// Stats for the first `num_columns` non-partition top-level columns (equivalent to
+    /// `delta.dataSkippingNumIndexedCols = num_columns`).
+    ///
+    /// Sets `stats_columns` to `None`; if `stats_columns` is subsequently set, it takes precedence.
+    pub fn first_columns(num_columns: u64) -> Self {
+        Self {
+            num_indexed_cols: DataSkippingNumIndexedCols::NumColumns(num_columns),
+            stats_columns: None,
+        }
+    }
+
     /// The table's stats configuration, with column names made physical.
     pub fn from_config(config: &TableConfiguration) -> Self {
         let properties = stats_table_properties(
@@ -590,6 +611,22 @@ mod tests {
             props.stats().num_indexed_cols,
             DataSkippingNumIndexedCols::NumColumns(DEFAULT_NUM_INDEX_COLS)
         );
+    }
+
+    #[test]
+    fn writer_stats_config_helpers_set_expected_variants() {
+        let all = WriterStatsConfig::all_columns();
+        assert_eq!(all.num_indexed_cols, DataSkippingNumIndexedCols::AllColumns);
+        assert_eq!(all.stats_columns, None);
+
+        for count in [0, 1, DEFAULT_NUM_INDEX_COLS, 40] {
+            let first = WriterStatsConfig::first_columns(count);
+            assert_eq!(
+                first.num_indexed_cols,
+                DataSkippingNumIndexedCols::NumColumns(count)
+            );
+            assert_eq!(first.stats_columns, None);
+        }
     }
 
     #[test]
