@@ -665,6 +665,13 @@ mod tests {
 
     use std::sync::Arc;
 
+    use arrow::array::{ArrayRef, StringArray};
+    use arrow_schema::DataType;
+    use rstest::rstest;
+
+    use crate::DeltaTable;
+    use crate::kernel::{DataType as KernelDataType, PrimitiveType};
+
     #[tokio::test]
     async fn test_try_construct_early_filter_with_partitions_expands() {
         let schema = get_arrow_schema(&None);
@@ -1080,6 +1087,162 @@ mod tests {
                 false,
             ));
         assert_eq!(pred.unwrap(), filter);
+    }
+
+    /// Runs the early filter of `source.key = target.key` on the target rows and returns the keys
+    /// it keeps. The source holds the keys 2, 5 and 10.
+    #[rstest]
+    // A range over strings: "10" <= key <= "5"
+    #[case::string_to_string(DataType::Utf8, PrimitiveType::String, &["10", "100", "2", "5"])]
+    #[case::string_view_to_string(DataType::Utf8View, PrimitiveType::String, &["10", "100", "2", "5"])]
+    // A range over numbers: 2 <= key <= 10
+    #[case::long_to_integer(DataType::Int64, PrimitiveType::Integer, &["10", "2", "5", "7"])]
+    #[case::integer_to_long(DataType::Int32, PrimitiveType::Long, &["10", "2", "5", "7"])]
+    #[case::string_to_integer(DataType::Utf8, PrimitiveType::Integer, &["10", "2", "5", "7"])]
+    // No filter
+    #[case::integer_to_string(DataType::Int32, PrimitiveType::String, &["1", "10", "100", "2", "5", "7"])]
+    #[tokio::test]
+    async fn test_early_filter_keeps_the_rows_the_join_matches(
+        #[case] source_type: DataType,
+        #[case] target_type: PrimitiveType,
+        #[case] expected_kept: &[&str],
+    ) {
+        let table = DeltaTable::new_in_memory()
+            .create()
+            .with_column("key", KernelDataType::Primitive(target_type), true, None)
+            .await
+            .unwrap();
+        let snapshot = table.snapshot().unwrap().snapshot();
+        let target_type = snapshot.arrow_schema().field(0).data_type().clone();
+
+        let ctx = SessionContext::new();
+        let keys = |keys: &[&str], data_type: &DataType| {
+            let keys: ArrayRef = Arc::new(StringArray::from(keys.to_vec()));
+            let keys = arrow::compute::cast(&keys, data_type).unwrap();
+            ctx.read_batch(RecordBatch::try_from_iter([("key", keys)]).unwrap())
+                .unwrap()
+        };
+        let scan = |name: &TableReference, df: DataFrame| {
+            LogicalPlanBuilder::scan(name.clone(), provider_as_source(df.into_view()), None)
+                .unwrap()
+                .build()
+                .unwrap()
+        };
+        let source_name = TableReference::parse_str("source");
+        let target_name = TableReference::parse_str("target");
+        let source = scan(&source_name, keys(&["10", "2", "5"], &source_type));
+        let target = scan(
+            &target_name,
+            keys(&["1", "2", "5", "7", "10", "100"], &target_type),
+        );
+        let join_predicate = make_key_predicate(&source_name, &target_name);
+
+        let filter = try_construct_early_filter(
+            join_predicate.clone(),
+            snapshot,
+            &ctx.state(),
+            &source,
+            &source_name,
+            &target_name,
+            false,
+        )
+        .await
+        .unwrap();
+        let kept = DataFrame::new(ctx.state(), target)
+            .filter(filter.unwrap_or(lit(true)))
+            .unwrap();
+
+        let matched = kept
+            .clone()
+            .join_on(
+                DataFrame::new(ctx.state(), source),
+                JoinType::Inner,
+                [join_predicate],
+            )
+            .unwrap();
+        assert_eq!(matched.count().await.unwrap(), 3);
+
+        let kept = kept
+            .select([cast(col("target.key"), DataType::Utf8).alias("key")])
+            .unwrap()
+            .sort_by(vec![col("key")])
+            .unwrap()
+            .collect()
+            .await
+            .unwrap();
+        let kept = arrow::compute::concat_batches(&kept[0].schema(), &kept).unwrap();
+        let expected: ArrayRef = Arc::new(StringArray::from(expected_kept.to_vec()));
+        assert_eq!(kept.column(0), &expected);
+    }
+
+    /// `source.key = target.key`
+    fn make_key_predicate(source_name: &TableReference, target_name: &TableReference) -> Expr {
+        col(Column::new(Some(source_name.clone()), "key"))
+            .eq(col(Column::new(Some(target_name.clone()), "key")))
+    }
+
+    /// Early filter of `source.{source_column} = target.{target_column}`, where `id` is a string
+    /// column and `value` an integer column
+    async fn early_filter_of_mixed_type_keys(
+        partitions: Option<Vec<&str>>,
+        source_column: &str,
+        target_column: &str,
+    ) -> Option<Expr> {
+        let table = setup_table(partitions).await;
+        let ctx = SessionContext::new();
+        let batch = RecordBatch::try_new(
+            get_arrow_schema(&None),
+            vec![
+                Arc::new(arrow::array::StringArray::from(vec!["10", "2", "5"])),
+                Arc::new(arrow::array::Int32Array::from(vec![10, 2, 5])),
+                Arc::new(arrow::array::StringArray::from(vec!["a", "a", "a"])),
+            ],
+        )
+        .unwrap();
+        let source_name = TableReference::parse_str("source");
+        let target_name = TableReference::parse_str("target");
+        let source = LogicalPlanBuilder::scan(
+            source_name.clone(),
+            provider_as_source(ctx.read_batch(batch).unwrap().into_view()),
+            None,
+        )
+        .unwrap()
+        .build()
+        .unwrap();
+
+        try_construct_early_filter(
+            col(Column::new(Some(source_name.clone()), source_column))
+                .eq(col(Column::new(Some(target_name.clone()), target_column))),
+            table.snapshot().unwrap().snapshot(),
+            &ctx.state(),
+            &source,
+            &source_name,
+            &target_name,
+            false,
+        )
+        .await
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn test_try_construct_early_filter_orders_range_by_join_type() {
+        // The join compares a string with an integer as integers
+        let pred = early_filter_of_mixed_type_keys(None, "id", "value").await;
+
+        let target_name = TableReference::parse_str("target");
+        let filter = col(Column::new(Some(target_name), "value")).between(lit(2_i32), lit(10_i32));
+        assert_eq!(pred, Some(filter));
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn test_try_construct_early_filter_skips_target_ordered_unlike_join(
+        #[values(None, Some(vec!["id"]))] partitions: Option<Vec<&str>>,
+    ) {
+        // Integer bounds do not bound a string column, nor does `2` equal the partition `02`
+        let pred = early_filter_of_mixed_type_keys(partitions, "value", "id").await;
+
+        assert_eq!(pred, None);
     }
 
     #[test]
