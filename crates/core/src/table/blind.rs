@@ -28,8 +28,10 @@ use delta_kernel::engine::arrow_conversion::TryIntoArrow;
 use delta_kernel::engine::arrow_data::ArrowEngineData;
 use delta_kernel::engine::arrow_utils::parse_json_to_struct;
 use delta_kernel::schema::SchemaRef as KernelSchemaRef;
+use delta_kernel::table_features::TableFeature;
 use delta_kernel::table_properties::TableProperties;
-use delta_kernel::transaction::{CommitResult, UpdateTableOperation};
+use delta_kernel::transaction::{CommitResult, CommittedTransaction, UpdateTableOperation};
+use tracing::warn;
 use url::Url;
 
 use super::builder::ensure_table_uri;
@@ -168,7 +170,8 @@ impl BlindDeltaTable {
 
     /// Return this snapshot's retained transaction version for `app_id`, or `None`.
     ///
-    /// Does not refresh the snapshot. Lookup failures return errors.
+    /// Does not refresh the snapshot. Lookup failures return errors. If log cleanup removed a
+    /// commit that this snapshot still needs, reopen the table.
     pub async fn transaction_version(&self, app_id: impl ToString) -> DeltaResult<Option<i64>> {
         self.snapshot
             .application_transaction_version(self.log_store.as_ref(), app_id.to_string())
@@ -252,7 +255,7 @@ impl BlindDeltaTable {
         let engine = self.log_store.engine();
         let max_commit_retries = self.max_commit_retries;
 
-        let commit_version = spawn_blocking_with_span(move || {
+        let committed = spawn_blocking_with_span(move || {
             let committer = Box::new(FileSystemCommitter::new());
             let mut txn = kernel_snapshot
                 .update_table(
@@ -273,9 +276,7 @@ impl BlindDeltaTable {
             let mut retries = 0;
             loop {
                 match txn.commit(engine.as_ref()) {
-                    Ok(CommitResult::Committed(committed)) => {
-                        return Ok(committed.commit_version());
-                    }
+                    Ok(CommitResult::Committed(committed)) => return Ok(committed),
                     Ok(CommitResult::Conflicted(conflict)) => {
                         return Err(DeltaTableError::VersionAlreadyExists(
                             conflict.conflict_version(),
@@ -298,8 +299,53 @@ impl BlindDeltaTable {
         .await
         .map_err(|e| DeltaTableError::Generic(e.to_string()))??;
 
-        self.snapshot = Snapshot::try_new(self.log_store().as_ref(), Some(commit_version)).await?;
-        Ok(commit_version)
+        let version = committed.commit_version();
+        self.advance_to(committed).await?;
+        Ok(version)
+    }
+
+    /// Move this handle to the version that `committed` created.
+    ///
+    /// The commit was based on the version of this handle, so the kernel derives the new snapshot
+    /// without reading the log. That snapshot keeps the checkpoint of the previous one. Once per
+    /// checkpoint interval, refresh from the log to adopt checkpoints that other processes write,
+    /// so that the handle stops depending on old commits that log cleanup can remove.
+    async fn advance_to(&mut self, committed: CommittedTransaction) -> DeltaResult<()> {
+        let version = committed.commit_version();
+        let commits_since_checkpoint = committed.post_commit_stats().commits_since_checkpoint;
+        let checkpoint_interval = self.table_properties().checkpoint_interval().get();
+        // The kernel replays the log to find the clustering columns before each commit. If log
+        // cleanup removed a commit it needs, the next commit fails, so adopt new checkpoints
+        // after every commit.
+        let is_clustered = self
+            .snapshot
+            .table_configuration()
+            .is_feature_enabled(&TableFeature::ClusteredTable);
+
+        // Advance before the first await, so that a cancelled refresh doesn't leave the handle
+        // behind its own commit.
+        let previous = Arc::new(self.snapshot.clone());
+        if let Some(derived) = committed.post_commit_snapshot() {
+            self.snapshot = Snapshot::from_kernel(derived.clone());
+            if !is_clustered && !commits_since_checkpoint.is_multiple_of(checkpoint_interval) {
+                return Ok(());
+            }
+        }
+
+        // Update from the previous version. The kernel doesn't look for new checkpoints if the
+        // version stays the same.
+        match previous
+            .update(self.log_store.engine(), Some(version))
+            .await
+        {
+            Ok(snapshot) => self.snapshot = Arc::unwrap_or_clone(snapshot),
+            // The data is committed, so an error would make the caller write it again.
+            Err(error) if self.version() == version => {
+                warn!(version, %error, "committed, but failed to refresh the table");
+            }
+            Err(error) => return Err(error),
+        }
+        Ok(())
     }
 }
 
