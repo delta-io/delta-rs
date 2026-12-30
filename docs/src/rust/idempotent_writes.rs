@@ -30,7 +30,7 @@ async fn append_batch(
         .with_save_mode(SaveMode::Append)
         .with_commit_properties(
             CommitProperties::default()
-                .with_application_transaction(Transaction::new(APP_ID, batch_id)),
+                .with_application_transaction(Transaction::new(APP_ID, batch_id))?,
         )
         .await?;
     Ok((table, true))
@@ -64,7 +64,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .write(vec![batch.clone()])
         .with_save_mode(SaveMode::Append)
         .with_commit_properties(
-            CommitProperties::default().with_application_transaction(Transaction::new(APP_ID, 2)),
+            CommitProperties::default()
+                .with_application_transaction(Transaction::new(APP_ID, 2))?,
         )
         .await;
     match result {
