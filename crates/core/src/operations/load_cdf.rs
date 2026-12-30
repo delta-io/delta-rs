@@ -304,13 +304,7 @@ impl CdfLoadBuilder {
         );
         log::debug!("starting version = {start}, ending version = {end:?}");
 
-        // Validate the effective `delta.enableChangeDataFeed` property as of the
-        // starting version. The per-commit metaData check below only fires when
-        // the starting commit itself carries a metaData action, which is not
-        // guaranteed (e.g. plain writes after the table was created).
-        self.check_cdf_enabled_at_version(snapshot, start, end)
-            .await?;
-
+        let mut cdf_checked = false;
         for version in start..=end {
             let version_actions = if version == latest_version {
                 std::mem::take(&mut latest_version_actions)
@@ -343,6 +337,16 @@ impl CdfLoadBuilder {
                     );
                     continue;
                 }
+            }
+
+            // Validate the effective `delta.enableChangeDataFeed` property as of the
+            // first version in the timestamp range. The per-commit metaData check
+            // below only fires when that commit itself carries a metaData action,
+            // which is not guaranteed (e.g. plain writes after the table was created).
+            if !cdf_checked {
+                self.check_cdf_enabled_at_version(snapshot, version, end)
+                    .await?;
+                cdf_checked = true;
             }
 
             for action in version_actions {
@@ -761,7 +765,9 @@ pub(crate) mod tests {
 
     use crate::delta_datafusion::cdf::scan::DeltaCdfTableProvider;
     use crate::test_utils::TestSchemas;
-    use crate::writer::test_utils::TestResult;
+    use crate::writer::test_utils::{
+        TestResult, get_delta_schema, get_record_batch, setup_table_with_configuration,
+    };
     use crate::{DeltaTable, TableProperty};
     use std::path::Path;
     use url::Url;
@@ -1675,8 +1681,6 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn cdf_rejects_reads_starting_before_it_was_enabled() -> TestResult {
-        use crate::writer::test_utils::{get_delta_schema, get_record_batch};
-
         let table = DeltaTable::new_in_memory()
             .create()
             .with_columns(get_delta_schema().fields().cloned())
@@ -1701,6 +1705,53 @@ pub(crate) mod tests {
             Err(DeltaTableError::ChangeDataNotEnabled { version: 1 })
         ));
         Ok(())
+    }
+
+    /// Change `delta.enableChangeDataFeed`, then plan a read that starts at the next append.
+    async fn scan_cdf_after_change(
+        ctx: &SessionContext,
+        from: Option<&str>,
+        to: &str,
+    ) -> DeltaResult<Arc<dyn ExecutionPlan>> {
+        let table = setup_table_with_configuration(TableProperty::EnableChangeDataFeed, from)
+            .await
+            .set_tbl_properties()
+            .with_properties(HashMap::from([(
+                TableProperty::EnableChangeDataFeed.as_ref().to_string(),
+                to.to_string(),
+            )]))
+            .await?;
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        let after_change = Utc::now();
+        table
+            .write([get_record_batch(None, false)])
+            .await?
+            .scan_cdf()
+            .with_starting_version(0)
+            .with_starting_timestamp(after_change)
+            .build(&ctx.state(), None)
+            .await
+    }
+
+    #[tokio::test]
+    async fn cdf_reads_from_a_timestamp_after_it_was_enabled() -> TestResult {
+        let ctx = SessionContext::new();
+        let plan = scan_cdf_after_change(&ctx, None, "true").await?;
+        let batches = collect(plan, ctx.task_ctx()).await?;
+        assert_eq!(
+            batches.iter().map(RecordBatch::num_rows).sum::<usize>(),
+            get_record_batch(None, false).num_rows()
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn cdf_rejects_a_timestamp_after_it_was_disabled() {
+        let result = scan_cdf_after_change(&SessionContext::new(), Some("true"), "false").await;
+        assert!(matches!(
+            result,
+            Err(DeltaTableError::ChangeDataNotRecorded { version: 2, .. })
+        ));
     }
 
     #[tokio::test]

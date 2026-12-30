@@ -97,6 +97,8 @@ mod local {
     use deltalake_core::{
         delta_datafusion::DeltaLogicalCodec, logstore::default_logstore, writer::JsonWriter,
     };
+    #[cfg(feature = "float16-in-dev")]
+    use half::f16;
     use object_store::local::LocalFileSystem;
 
     #[tokio::test]
@@ -569,26 +571,21 @@ mod local {
         Ok(())
     }
 
-    #[ignore]
     #[tokio::test]
     async fn test_files_scanned_pushdown_limit() -> Result<()> {
         let ctx = create_session().into_inner();
         let state = ctx.state();
         let table = open_fs_path("../test/tests/data/delta-0.8.0");
 
-        // Simple Equality test, we only exercise the limit in this test
-        let e = col("value").eq(lit(2));
-        let metrics = get_scan_metrics(&table, &state, std::slice::from_ref(&e)).await?;
+        let metrics = get_scan_metrics(&table, &state, &[]).await?;
         assert_eq!(metrics.num_scanned_files(), 2);
         assert_eq!(metrics.num_scanned_files(), metrics.keep_count);
 
-        let metrics =
-            get_scan_metrics_with_limit(&table, &state, std::slice::from_ref(&e), Some(1)).await?;
+        let metrics = get_scan_metrics_with_limit(&table, &state, &[], Some(1)).await?;
         assert_eq!(metrics.num_scanned_files(), 1);
         assert_eq!(metrics.num_scanned_files(), metrics.keep_count);
 
-        let metrics =
-            get_scan_metrics_with_limit(&table, &state, std::slice::from_ref(&e), Some(3)).await?;
+        let metrics = get_scan_metrics_with_limit(&table, &state, &[], Some(3)).await?;
         assert_eq!(metrics.num_scanned_files(), 2);
         assert_eq!(metrics.num_scanned_files(), metrics.keep_count);
 
@@ -909,6 +906,12 @@ mod local {
                     .map(|x| Some((x + offset) as f32))
                     .chain((0..null_rows).map(|_| None)),
             )),
+            #[cfg(feature = "float16-in-dev")]
+            Arc::new(Float16Array::from_iter(
+                (0..not_null_rows)
+                    .map(|x| Some(f16::from_f32((x + offset) as f32)))
+                    .chain((0..null_rows).map(|_| None)),
+            )),
             Arc::new(BooleanArray::from_iter(
                 (0..not_null_rows)
                     .map(|x| Some((x + offset).is_multiple_of(2)))
@@ -958,6 +961,8 @@ mod local {
             ArrowField::new("int8", ArrowDataType::Int8, true),
             ArrowField::new("float64", ArrowDataType::Float64, true),
             ArrowField::new("float32", ArrowDataType::Float32, true),
+            #[cfg(feature = "float16-in-dev")]
+            ArrowField::new("float16", ArrowDataType::Float16, true),
             ArrowField::new("boolean", ArrowDataType::Boolean, true),
             ArrowField::new("binary", ArrowDataType::Binary, true),
             ArrowField::new("decimal", ArrowDataType::Decimal128(10, 2), true),
@@ -1070,6 +1075,10 @@ mod local {
             TestCase::new("int8", |value| lit(value as i8)),
             TestCase::new("float64", |value| lit(value as f64)),
             TestCase::new("float32", |value| lit(value as f32)),
+            #[cfg(feature = "float16-in-dev")]
+            TestCase::new("float16", |value| {
+                lit(Float16(Some(f16::from_f32(value as f32))))
+            }),
             TestCase::new("timestamp_ntz", |value| {
                 lit(TimestampMicrosecond(Some(value * 1_000_000), None))
             }),
@@ -1169,6 +1178,10 @@ mod local {
             TestCase::new_wrapped("int8", |value| lit(value as i8)),
             TestCase::new_wrapped("float64", |value| lit(value as f64)),
             TestCase::new_wrapped("float32", |value| lit(value as f32)),
+            #[cfg(feature = "float16-in-dev")]
+            TestCase::new_wrapped("float16", |value| {
+                lit(Float16(Some(f16::from_f32(value as f32))))
+            }),
             TestCase::new_wrapped("timestamp", |value| {
                 lit(TimestampMicrosecond(
                     Some(value * 1_000_000),
@@ -1214,6 +1227,7 @@ mod local {
                 || column == "int8"
                 || column == "float32"
                 || column == "float64"
+                || (cfg!(feature = "float16-in-dev") && column == "float16")
                 || column == "decimal"
                 || column == "binary"
             {

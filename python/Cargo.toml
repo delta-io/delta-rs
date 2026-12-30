@@ -70,7 +70,7 @@ tracing-subscriber = { workspace = true }
 
 # Non-unix or emscripten os
 [target.'cfg(any(not(target_family = "unix"), target_os = "emscripten"))'.dependencies]
-mimalloc = { version = "0.1", default-features = false }
+mimalloc = { version = "3.7", default-features = false }
 
 # Resolution-only pin: cc is not used by a build script here, but declaring it
 # forces the workspace-wide resolver to honor the version pinned in the root
@@ -136,10 +136,11 @@ version = "2"
 features = ["opendal-sftp"]
 
 [features]
-default = ["rustls", "nanosecond-timestamps"]
+default = ["rustls", "nanosecond-timestamps", "float16-in-dev"]
 native-tls = ["deltalake/s3-native-tls", "deltalake/glue"]
 rustls = ["deltalake/s3", "deltalake/glue"]
 nanosecond-timestamps = ["deltalake/nanosecond-timestamps"]
+float16-in-dev = ["deltalake/float16-in-dev"]
 
 [lints]
 workspace = true

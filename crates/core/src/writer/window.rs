@@ -19,7 +19,8 @@ use std::num::NonZeroU64;
 use std::sync::Arc;
 
 use arrow_array::RecordBatch;
-use arrow_schema::SchemaRef as ArrowSchemaRef;
+use arrow_schema::{Schema as ArrowSchema, SchemaRef as ArrowSchemaRef};
+use delta_kernel::engine::arrow_conversion::{TryIntoArrow, TryIntoKernel};
 use delta_kernel::expressions::Scalar;
 use indexmap::IndexMap;
 use object_store::ObjectStore;
@@ -28,7 +29,7 @@ use parquet::file::properties::WriterProperties;
 use crate::datafile::DeltaWriterProperties;
 use crate::datafile::writer::{ArrowWriterOptions, DeltaWriter as DatasetSink, WriterConfig};
 use crate::errors::{DeltaResult, DeltaTableError};
-use crate::kernel::Add;
+use crate::kernel::{Add, StructType};
 
 /// Everything needed to open a streaming sink for a given schema — exactly the
 /// per-writer configuration, minus the schema (which varies as a window widens).
@@ -62,6 +63,9 @@ pub(crate) struct WriteWindow {
     sealed: Vec<Add>,
     /// Batches written since the last drain/commit.
     count: usize,
+    /// When set, a write that adds a column or changes a column's Delta type or nullability is an
+    /// error.
+    table_schema_fixed: bool,
 }
 
 impl WriteWindow {
@@ -74,7 +78,14 @@ impl WriteWindow {
             sink: None,
             sealed: Vec::new(),
             count: 0,
+            table_schema_fixed: false,
         }
+    }
+
+    /// Reject every write that adds a column or changes a column's Delta type or nullability. Used
+    /// for blind appends, where the commit cannot change the table schema.
+    pub(crate) fn fix_table_schema(&mut self) {
+        self.table_schema_fixed = true;
     }
 
     /// The current (possibly widened) schema.
@@ -130,13 +141,26 @@ impl WriteWindow {
     /// Schema widening rotates the whole window's sink, which only makes sense when
     /// every file shares the (single) unpartitioned schema. Rejecting here — before
     /// any window state is touched — covers every write entry point at once and
-    /// leaves buffered data intact.
+    /// leaves buffered data intact. A fixed table schema also rejects widening, unless
+    /// only Arrow types or field metadata differ.
     fn ensure_can_widen(&self, widen_to: Option<&ArrowSchemaRef>) -> DeltaResult<()> {
         if widen_to.is_some() && !self.factory.partition_columns.is_empty() {
             return Err(DeltaTableError::Generic(
                 "Merging Schemas with partition columns present is currently unsupported"
                     .to_owned(),
             ));
+        }
+        if let Some(merged) = widen_to
+            && self.table_schema_fixed
+        {
+            let columns = changed_columns(&self.schema, merged)?;
+            if !columns.is_empty() {
+                return Err(DeltaTableError::Generic(format!(
+                    "Blind appends cannot change the table schema, but the batch adds or changes \
+                     columns: {}",
+                    columns.join(", ")
+                )));
+            }
         }
         Ok(())
     }
@@ -294,6 +318,31 @@ impl WriteWindow {
         self.count = 0;
         self.schema = self.baseline.clone();
     }
+}
+
+/// Names of the top-level columns of `merged` that `schema` does not have, or has with a different
+/// Delta type or nullability. Arrow types that map to the same Delta type, such as string views,
+/// and field metadata do not count.
+fn changed_columns(schema: &ArrowSchemaRef, merged: &ArrowSchemaRef) -> DeltaResult<Vec<String>> {
+    let schema = delta_arrow_schema(schema)?;
+    let merged = delta_arrow_schema(merged)?;
+    Ok(merged
+        .fields()
+        .iter()
+        .filter(|field| {
+            !schema.field_with_name(field.name()).is_ok_and(|current| {
+                current.is_nullable() == field.is_nullable()
+                    && current.data_type().equals_datatype(field.data_type())
+            })
+        })
+        .map(|field| field.name().clone())
+        .collect())
+}
+
+/// Convert to the Delta schema and back, so equal Delta types have equal Arrow types.
+fn delta_arrow_schema(schema: &ArrowSchemaRef) -> DeltaResult<ArrowSchema> {
+    let schema: StructType = schema.clone().try_into_kernel()?;
+    Ok((&schema).try_into_arrow()?)
 }
 
 /// Dropping a window without flush/reset abandons the open sink; abort its

@@ -30,7 +30,7 @@ use crate::kernel::Version;
 use crate::kernel::schema::cast::{cast_record_batch, normalize_for_delta};
 use crate::kernel::schema::merge_arrow_schema;
 use crate::kernel::transaction::CommitProperties;
-use crate::kernel::{Action, Add};
+use crate::kernel::{Action, Add, ProtocolExt};
 use crate::parquet_utils::default_writer_properties;
 use crate::table::builder::DeltaTableBuilder;
 use crate::table::config::DEFAULT_NUM_INDEX_COLS;
@@ -156,6 +156,10 @@ impl RecordBatchWriter {
     /// during table loading. Like [`Self::for_table`] and [`Self::try_new_checked`], it
     /// rejects tables with column mapping enabled.
     ///
+    /// A [`WriteMode::MergeSchema`] write that adds a column, or changes a column's Delta type or
+    /// nullability, returns an error, because `BlindDeltaTable::commit` cannot change the table
+    /// schema.
+    ///
     /// [`BlindDeltaTable`]: crate::table::BlindDeltaTable
     pub fn for_blind_appends(
         table: &crate::table::BlindDeltaTable,
@@ -172,13 +176,15 @@ impl RecordBatchWriter {
             .build();
         let configuration = metadata.configuration().clone();
 
-        Ok(Self::from_parts(
+        let mut writer = Self::from_parts(
             table.object_store(),
             arrow_schema_ref,
             partition_columns,
             &configuration,
             writer_properties,
-        ))
+        );
+        writer.window.fix_table_schema();
+        Ok(writer)
     }
 
     fn new_with_table(
@@ -289,7 +295,8 @@ impl RecordBatchWriter {
     ///
     /// With [`WriteMode::MergeSchema`] new columns widen the writer's schema
     /// (sealing the files written so far) and the merged schema is returned; a
-    /// widening write on a partitioned table is rejected as unsupported.
+    /// widening write on a partitioned table, or with a writer from
+    /// [`for_blind_appends`](Self::for_blind_appends), is rejected as unsupported.
     /// A later [`flush_and_commit`](super::DeltaWriter::flush_and_commit) commits
     /// the evolved metadata along with the data; on the [`flush`](super::DeltaWriter::flush)
     /// + manual-commit path, committing the evolved metadata is the caller's
@@ -417,6 +424,29 @@ impl DeltaWriter<RecordBatch> for RecordBatchWriter {
                     .to_owned(),
             ));
         }
+        let evolved_actions = if evolve_schema {
+            let schema: StructType = self.window.schema().clone().try_into_kernel()?;
+            // Evolve the schema on the passed table's *current* metadata (preserving
+            // its config and table id), not a fresh one.
+            // TODO: there is no guarantee the passed `table` is the one the writer was
+            // created against.
+            let snapshot = table.state()?;
+            let current_meta = snapshot.metadata().clone();
+            let current_protocol = snapshot.protocol();
+            let new_protocol = current_protocol
+                .clone()
+                .apply_column_metadata_to_protocol(&schema)?
+                .move_table_properties_into_features(current_meta.configuration());
+            let metadata = current_meta.with_schema(Arc::new(schema))?;
+            let mut actions = vec![Action::Metadata(metadata)];
+            if current_protocol != &new_protocol {
+                actions.push(Action::Protocol(new_protocol));
+            }
+            actions
+        } else {
+            Vec::new()
+        };
+
         // Stage (seal) without clearing: if the commit fails (e.g. a concurrent-writer
         // conflict) the data stays staged so the caller can retry without re-uploading,
         // and the schema baseline only advances once the commit lands.
@@ -428,17 +458,7 @@ impl DeltaWriter<RecordBatch> for RecordBatchWriter {
             .cloned()
             .map(Action::Add)
             .collect();
-
-        if evolve_schema {
-            let schema: StructType = self.window.schema().clone().try_into_kernel()?;
-            // Evolve the schema on the passed table's *current* metadata (preserving
-            // its config and table id), not a fresh one.
-            // TODO: there is no guarantee the passed `table` is the one the writer was
-            // created against.
-            let current_meta = table.state()?.metadata().clone();
-            let metadata = current_meta.with_schema(Arc::new(schema))?;
-            adds.push(Action::Metadata(metadata));
-        }
+        adds.extend(evolved_actions);
         let version = super::flush_and_commit(adds, table, self.commit_properties.clone()).await?;
         // Commit landed: advance the baseline and empty the window. (A failed commit
         // returns early above, leaving the window staged for retry.)
@@ -1464,6 +1484,115 @@ mod tests {
         }
     }
 
+    async fn blind_table_and_writer() -> (crate::BlindDeltaTable, RecordBatchWriter) {
+        let table = DeltaTable::new_in_memory()
+            .create()
+            .with_columns(get_delta_schema().fields().cloned())
+            .await
+            .unwrap();
+        let blind = crate::BlindDeltaTable::try_new_with_log_store(table.log_store())
+            .await
+            .unwrap();
+        let writer = RecordBatchWriter::for_blind_appends(&blind).unwrap();
+        (blind, writer)
+    }
+
+    async fn write_merge_schema(
+        writer: &mut RecordBatchWriter,
+        batch: RecordBatch,
+        use_write_partition: bool,
+    ) -> DeltaResult<()> {
+        if use_write_partition {
+            writer
+                .write_partition(batch, &IndexMap::new(), WriteMode::MergeSchema)
+                .await
+                .map(|_| ())
+        } else {
+            writer.write_with_mode(batch, WriteMode::MergeSchema).await
+        }
+    }
+
+    /// `BlindDeltaTable::commit` takes only add actions, so a schema that the writer widens never
+    /// reaches the table and readers do not return the new column.
+    #[rstest::rstest]
+    #[tokio::test]
+    async fn test_blind_writer_rejects_schema_evolution(
+        #[values(false, true)] use_write_partition: bool,
+    ) {
+        use arrow_schema::Field;
+
+        let (mut blind, mut writer) = blind_table_and_writer().await;
+        let table_schema = blind.schema();
+        let batch = get_record_batch(None, false);
+        let mut fields = batch.schema().fields().to_vec();
+        fields.push(Arc::new(Field::new("extra", DataType::Int32, true)));
+        let mut columns = batch.columns().to_vec();
+        columns.push(new_null_array(&DataType::Int32, batch.num_rows()));
+        let widened = RecordBatch::try_new(Arc::new(ArrowSchema::new(fields)), columns).unwrap();
+
+        write_merge_schema(&mut writer, batch.clone(), use_write_partition)
+            .await
+            .unwrap();
+        let error = write_merge_schema(&mut writer, widened, use_write_partition)
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("extra"), "{error}");
+
+        // The rejected batch leaves the buffered data and the writer usable.
+        write_merge_schema(&mut writer, batch, use_write_partition)
+            .await
+            .unwrap();
+        assert_eq!(writer.buffered_record_batch_count(), 2);
+        let adds = writer.flush().await.unwrap();
+        assert_eq!(adds.len(), 1);
+        assert_eq!(blind.commit(adds).await.unwrap(), 1);
+        assert_eq!(blind.schema(), table_schema);
+    }
+
+    /// These batches keep the Delta type and nullability of every column, or leave out a nullable
+    /// column.
+    #[rstest::rstest]
+    #[tokio::test]
+    async fn test_blind_writer_accepts_merge_schema_without_evolution(
+        #[values("utf8_view", "large_utf8", "metadata", "missing_column")] kind: &str,
+        #[values(false, true)] use_write_partition: bool,
+    ) {
+        use arrow_schema::Field;
+
+        let (mut blind, mut writer) = blind_table_and_writer().await;
+        let batch = get_record_batch(None, false);
+        let id = batch.schema().index_of("id").unwrap();
+        let changed = if kind == "missing_column" {
+            let others: Vec<_> = (0..batch.num_columns()).filter(|i| *i != id).collect();
+            batch.project(&others).unwrap()
+        } else {
+            let data_type = match kind {
+                "utf8_view" => DataType::Utf8View,
+                "large_utf8" => DataType::LargeUtf8,
+                _ => DataType::Utf8,
+            };
+            let mut field = Field::new("id", data_type.clone(), true);
+            if kind == "metadata" {
+                field =
+                    field.with_metadata(HashMap::from([("key".to_string(), "value".to_string())]));
+            }
+            let mut fields = batch.schema().fields().to_vec();
+            fields[id] = Arc::new(field);
+            let mut columns = batch.columns().to_vec();
+            columns[id] = arrow_cast::cast(&columns[id], &data_type).unwrap();
+            RecordBatch::try_new(Arc::new(ArrowSchema::new(fields)), columns).unwrap()
+        };
+
+        // The writer can switch between the two Arrow schemas within one flush.
+        for batch in [batch.clone(), changed.clone(), batch, changed] {
+            write_merge_schema(&mut writer, batch, use_write_partition)
+                .await
+                .unwrap();
+        }
+        let adds = writer.flush().await.unwrap();
+        assert_eq!(blind.commit(adds).await.unwrap(), 1);
+    }
+
     // The following sets of tests are related to #1386 and mergeSchema support
     // <https://github.com/delta-io/delta-rs/issues/1386>
     #[cfg(feature = "datafusion")]
@@ -1954,6 +2083,90 @@ mod tests {
             assert!(
                 result.is_err(),
                 "Should not have been able to write with a missing non-nullable column: {result:?}",
+            );
+        }
+
+        #[cfg(feature = "float16-in-dev")]
+        #[tokio::test]
+        #[serial_test::parallel(float16_flag)]
+        async fn test_write_schema_evolution_float16() {
+            use arrow_array::Float16Array;
+            use delta_kernel::schema::DataType as KernelDataType;
+            use delta_kernel::table_features::TableFeature;
+            use half::f16;
+
+            let table_schema = get_delta_schema();
+            let table_dir = tempfile::tempdir().unwrap();
+            let table_path = table_dir.path();
+
+            let mut table = CreateBuilder::new()
+                .with_location(table_path.to_str().unwrap())
+                .with_columns(table_schema.fields().cloned())
+                .await
+                .unwrap();
+
+            let mut writer = RecordBatchWriter::for_table(&table).unwrap();
+            writer.write(get_record_batch(None, false)).await.unwrap();
+            assert_eq!(writer.flush_and_commit(&mut table).await.unwrap(), 1);
+            assert!(
+                !table
+                    .state()
+                    .unwrap()
+                    .protocol()
+                    .writer_features()
+                    .unwrap_or_default()
+                    .contains(&TableFeature::Float16Dev)
+            );
+
+            let evolved_schema = Arc::new(ArrowSchema::new(vec![
+                Field::new("id", DataType::Utf8, true),
+                Field::new("value", DataType::Int32, true),
+                Field::new("modified", DataType::Utf8, true),
+                Field::new("score", DataType::Float16, true),
+            ]));
+            let evolved_batch = RecordBatch::try_new(
+                evolved_schema,
+                vec![
+                    Arc::new(StringArray::from(vec![Some("X"), Some("Y")])),
+                    Arc::new(Int32Array::from(vec![Some(10), Some(20)])),
+                    Arc::new(StringArray::from(vec![
+                        Some("2024-01-01"),
+                        Some("2024-01-02"),
+                    ])),
+                    Arc::new(Float16Array::from(vec![
+                        Some(f16::from_f32(1.5)),
+                        Some(f16::from_f32(-2.25)),
+                    ])),
+                ],
+            )
+            .unwrap();
+
+            writer
+                .write_with_mode(evolved_batch, WriteMode::MergeSchema)
+                .await
+                .unwrap();
+            assert_eq!(writer.flush_and_commit(&mut table).await.unwrap(), 2);
+
+            table.load().await.unwrap();
+            assert_eq!(table.version(), Some(2));
+            let snapshot = table.state().unwrap();
+            let protocol = snapshot.protocol();
+            assert!(
+                protocol
+                    .reader_features()
+                    .unwrap_or_default()
+                    .contains(&TableFeature::Float16Dev)
+            );
+            assert!(
+                protocol
+                    .writer_features()
+                    .unwrap_or_default()
+                    .contains(&TableFeature::Float16Dev)
+            );
+            let new_schema = snapshot.metadata().parse_schema().unwrap();
+            assert_eq!(
+                new_schema.field("score").unwrap().data_type(),
+                &KernelDataType::FLOAT16
             );
         }
     }

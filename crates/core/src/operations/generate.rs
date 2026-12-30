@@ -121,6 +121,12 @@ impl std::future::IntoFuture for GenerateBuilder {
             let mut file_stream = snapshot.file_views(&this.log_store, None);
             while let Some(add) = file_stream.next().await {
                 let add = add?;
+                // A manifest only lists data files, so its readers would see the deleted rows.
+                if add.deletion_vector_descriptor().is_some() {
+                    return Err(DeltaTableError::generic(
+                        "Cannot generate a symlink_format_manifest for a table with deletion vectors",
+                    ));
+                }
                 let path = add.object_store_path();
                 // The output_path is more or less the tree structure as the original file, just
                 // inside the _symlink_format_manifest directory. This makes it easier to avoid
@@ -192,8 +198,9 @@ mod tests {
     use futures::StreamExt;
 
     use crate::DeltaTable;
+    use crate::TableProperty;
     use crate::kernel::schema::{DataType, PrimitiveType};
-    use crate::kernel::{Action, Add};
+    use crate::kernel::{Action, Add, DeletionVectorDescriptor, StorageType};
 
     #[tokio::test]
     async fn test_generate() -> DeltaResult<()> {
@@ -274,6 +281,39 @@ mod tests {
             found,
             "The _symlink_format_manifest/manifest was not found in the Delta table's object store prefix"
         );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_generate_with_deletion_vectors() -> DeltaResult<()> {
+        let actions = vec![Action::Add(Add {
+            path: "some-files.parquet".into(),
+            deletion_vector: Some(DeletionVectorDescriptor {
+                storage_type: StorageType::UuidRelativePath,
+                path_or_inline_dv: "vBn[lx{q8@P<9BNH/isA".into(),
+                offset: Some(1),
+                size_in_bytes: 36,
+                cardinality: 2,
+            }),
+            ..Default::default()
+        })];
+        let table = DeltaTable::new_in_memory()
+            .create()
+            .with_column("id", DataType::Primitive(PrimitiveType::Long), true, None)
+            .with_configuration_property(TableProperty::EnableDeletionVectors, Some("true"))
+            .with_actions(actions)
+            .await?;
+
+        let result =
+            GenerateBuilder::new(table.log_store(), table.state.clone().map(|s| s.snapshot)).await;
+        assert!(
+            result.is_err(),
+            "a manifest cannot express deletion vectors, so generate must fail"
+        );
+
+        let store = table.log_store().object_store();
+        let manifest = Path::from("_symlink_format_manifest/manifest");
+        assert!(store.head(&manifest).await.is_err());
         Ok(())
     }
 }

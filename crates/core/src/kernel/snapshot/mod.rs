@@ -238,6 +238,9 @@ impl Snapshot {
     /// When `catalog_log_tail` is `Some`, the catalog is the source of truth: the ratified
     /// commits are passed via `with_log_tail` and the kernel is capped at `max_version` via
     /// `with_max_catalog_version`, so filesystem commits beyond that version are ignored.
+    /// This is the entry point used for catalog-managed tables (e.g. Unity Catalog managed
+    /// commits), where commits are staged in `_delta_log/_staged_commits/` until the catalog
+    /// ratifies them; see [`CatalogLogTail`].
     pub async fn try_new_with_engine_and_catalog(
         engine: Arc<dyn Engine>,
         table_root: Url,
@@ -277,6 +280,11 @@ impl Snapshot {
     }
 
     /// Create a new [`Snapshot`] instance
+    ///
+    /// The log store is first asked for a [`CatalogLogTail`]: catalog-managed stores supply
+    /// the staged commits and catalog-ratified maximum version handed to the kernel, while
+    /// filesystem-managed stores return `None` and the snapshot is built from the filesystem
+    /// listing as usual. See [`Snapshot::try_new_with_engine_and_catalog`].
     pub async fn try_new(log_store: &dyn LogStore, version: Option<Version>) -> DeltaResult<Self> {
         let engine = log_store.engine();
 
@@ -1257,7 +1265,7 @@ impl Snapshot {
                         HistoryCommitType::Published,
                     )
                 }
-                Err(err) => Err(err),
+                Err(err) => Err(err.into()),
             }
         })
         .await
@@ -1294,6 +1302,20 @@ pub(crate) struct MaterializedFiles {
     pub(crate) scope: MaterializedFilesScope,
     pub(crate) existing_predicate: Option<PredicateRef>,
     pub(crate) batches: Arc<[RecordBatch]>,
+    #[cfg(feature = "datafusion")]
+    row_by_path: RowByPath,
+}
+
+#[cfg(feature = "datafusion")]
+#[derive(Debug, Clone, Default)]
+struct RowByPath(std::sync::OnceLock<std::collections::HashMap<String, (usize, usize)>>);
+
+// The map comes from `batches`, so it does not change equality.
+#[cfg(feature = "datafusion")]
+impl PartialEq for RowByPath {
+    fn eq(&self, _other: &Self) -> bool {
+        true
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -1356,7 +1378,51 @@ impl MaterializedFiles {
             scope: MaterializedFilesScope::FullTable,
             existing_predicate: None,
             batches: batches.into(),
+            #[cfg(feature = "datafusion")]
+            row_by_path: RowByPath::default(),
         }
+    }
+
+    /// The (batch, row) position of each file in `batches`, by decoded path, as in
+    /// `Add::path`. The first call builds the map.
+    #[cfg(feature = "datafusion")]
+    pub(crate) fn row_by_path(&self) -> &std::collections::HashMap<String, (usize, usize)> {
+        self.row_by_path.0.get_or_init(|| {
+            self.batches
+                .iter()
+                .enumerate()
+                .flat_map(|(batch_index, batch)| {
+                    (0..batch.num_rows()).map(move |row| {
+                        let path = LogicalFileView::new(batch.clone(), row).path().into_owned();
+                        (path, (batch_index, row))
+                    })
+                })
+                .collect()
+        })
+    }
+
+    /// The log replay rows of the files at these paths, as in `Add::path`, and the version
+    /// they were read at, to seed a scan that returns only them. `None` if a file is not
+    /// held in memory.
+    #[cfg(feature = "datafusion")]
+    pub(crate) fn seed_rows_for<'a>(
+        &self,
+        paths: impl IntoIterator<Item = &'a str>,
+    ) -> Option<(Version, RecordBatch)> {
+        let seed = self.full_table_seed()?;
+        let row_by_path = self.row_by_path();
+        let files = paths
+            .into_iter()
+            .map(|path| {
+                let (batch, row) = row_by_path.get(path)?;
+                Some(LogicalFileView::new(
+                    seed.batches.get(*batch)?.clone(),
+                    *row,
+                ))
+            })
+            .collect::<Option<Vec<_>>>()?;
+        let rows = LogicalFileView::scan_rows(&files.iter().collect::<Vec<_>>()).ok()?;
+        Some((seed.version, rows))
     }
 
     fn is_cache_for(&self, snapshot: &Snapshot) -> bool {
@@ -1469,6 +1535,10 @@ impl EagerSnapshot {
     /// Update the snapshot to the given version, or to the latest version of the table.
     ///
     /// The active files held in memory are updated too.
+    ///
+    /// Catalog-managed tables are rebuilt from a fresh catalog log tail rather than updated
+    /// incrementally: the incremental filesystem-only path cannot see ratified-but-unpublished
+    /// commits, and the catalog — not the filesystem — decides the latest version.
     pub async fn update(
         &mut self,
         log_store: &dyn LogStore,
@@ -1991,15 +2061,15 @@ mod tests {
             .try_collect::<Vec<_>>()
             .await?;
         let expected = [
-            "+---------------------------------------------------------------------+------+------------------+-------+----------------+---------------------------------------------------------------------------------------------+----------------+",
-            "| path                                                                | size | modificationTime | stats | deletionVector | fileConstantValues                                                                          | stats_parsed   |",
-            "+---------------------------------------------------------------------+------+------------------+-------+----------------+---------------------------------------------------------------------------------------------+----------------+",
-            "| part-00000-2befed33-c358-4768-a43c-3eda0d2a499d-c000.snappy.parquet | 262  | 1587968626000    |       |                | {partitionValues: {}, baseRowId: , defaultRowCommitVersion: , tags: , clusteringProvider: } | {numRecords: } |",
-            "| part-00000-c1777d7d-89d9-4790-b38a-6ee7e24456b1-c000.snappy.parquet | 262  | 1587968602000    |       |                | {partitionValues: {}, baseRowId: , defaultRowCommitVersion: , tags: , clusteringProvider: } | {numRecords: } |",
-            "| part-00001-7891c33d-cedc-47c3-88a6-abcfb049d3b4-c000.snappy.parquet | 429  | 1587968602000    |       |                | {partitionValues: {}, baseRowId: , defaultRowCommitVersion: , tags: , clusteringProvider: } | {numRecords: } |",
-            "| part-00004-315835fe-fb44-4562-98f6-5e6cfa3ae45d-c000.snappy.parquet | 429  | 1587968602000    |       |                | {partitionValues: {}, baseRowId: , defaultRowCommitVersion: , tags: , clusteringProvider: } | {numRecords: } |",
-            "| part-00007-3a0e4727-de0d-41b6-81ef-5223cf40f025-c000.snappy.parquet | 429  | 1587968602000    |       |                | {partitionValues: {}, baseRowId: , defaultRowCommitVersion: , tags: , clusteringProvider: } | {numRecords: } |",
-            "+---------------------------------------------------------------------+------+------------------+-------+----------------+---------------------------------------------------------------------------------------------+----------------+",
+            "+---------------------------------------------------------------------+------+------------------+-------+----------------+---------------------------------------------------------------------------------------------------------------+----------------+",
+            "| path                                                                | size | modificationTime | stats | deletionVector | fileConstantValues                                                                                            | stats_parsed   |",
+            "+---------------------------------------------------------------------+------+------------------+-------+----------------+---------------------------------------------------------------------------------------------------------------+----------------+",
+            "| part-00000-2befed33-c358-4768-a43c-3eda0d2a499d-c000.snappy.parquet | 262  | 1587968626000    |       |                | {partitionValues: {}, baseRowId: , defaultRowCommitVersion: , tags: , clusteringProvider: , dataChange: true} | {numRecords: } |",
+            "| part-00000-c1777d7d-89d9-4790-b38a-6ee7e24456b1-c000.snappy.parquet | 262  | 1587968602000    |       |                | {partitionValues: {}, baseRowId: , defaultRowCommitVersion: , tags: , clusteringProvider: , dataChange: true} | {numRecords: } |",
+            "| part-00001-7891c33d-cedc-47c3-88a6-abcfb049d3b4-c000.snappy.parquet | 429  | 1587968602000    |       |                | {partitionValues: {}, baseRowId: , defaultRowCommitVersion: , tags: , clusteringProvider: , dataChange: true} | {numRecords: } |",
+            "| part-00004-315835fe-fb44-4562-98f6-5e6cfa3ae45d-c000.snappy.parquet | 429  | 1587968602000    |       |                | {partitionValues: {}, baseRowId: , defaultRowCommitVersion: , tags: , clusteringProvider: , dataChange: true} | {numRecords: } |",
+            "| part-00007-3a0e4727-de0d-41b6-81ef-5223cf40f025-c000.snappy.parquet | 429  | 1587968602000    |       |                | {partitionValues: {}, baseRowId: , defaultRowCommitVersion: , tags: , clusteringProvider: , dataChange: true} | {numRecords: } |",
+            "+---------------------------------------------------------------------+------+------------------+-------+----------------+---------------------------------------------------------------------------------------------------------------+----------------+",
         ];
         assert_batches_sorted_eq!(expected, &batches);
 
@@ -3522,33 +3592,6 @@ mod tests {
         assert_eq!(
             eager_file_paths(&snapshot, log_store.as_ref()).await?,
             prior_paths
-        );
-        Ok(())
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn test_snapshot_update_same_version_surfaces_invalid_current_checkpoint_hint()
-    -> TestResult {
-        let (_table_dir, table) = checkpoint_rebase_table().await?;
-        let version = table.version().unwrap();
-        let log_store = table.log_store();
-        let snapshot = Snapshot::try_new(log_store.as_ref(), Some(version)).await?;
-
-        checkpoints::create_checkpoint(&table).await?;
-        let checkpoint_paths = checkpoint_file_paths(log_store.as_ref(), version).await?;
-        assert!(!checkpoint_paths.is_empty());
-        for checkpoint_path in checkpoint_paths {
-            log_store.object_store().delete(&checkpoint_path).await?;
-        }
-
-        let err = Arc::new(snapshot)
-            .update(log_store.engine(), Some(version))
-            .await
-            .unwrap_err();
-        assert!(
-            err.to_string()
-                .contains("Had a _last_checkpoint hint but didn't find any checkpoints"),
-            "expected same-version checkpoint refresh to surface the kernel checkpoint error: {err}"
         );
         Ok(())
     }

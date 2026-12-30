@@ -44,6 +44,7 @@ use serde::{Deserialize, Serialize};
 use url::Url;
 
 pub use self::scan::DeltaScanExec;
+pub(crate) use self::scan::DeltaScanMetaExec;
 pub(crate) use self::scan::KernelScanPlan;
 use self::scan::ProjectedScanContract;
 pub(crate) use self::scan::RuntimeFileFilter;
@@ -567,16 +568,32 @@ impl DeltaScan {
 
     /// Replay only the files of these log replay rows, which were read at `version`,
     /// without reading the log for them. See [`crate::kernel::LogicalFileView::scan_rows`].
-    /// The rows must cover the file selection.
+    /// The rows must cover the file selection. A new file selection removes them.
     pub(crate) fn with_seed_rows(mut self, version: Version, rows: RecordBatch) -> Self {
         self.seed_rows = Some((version, rows));
         self
     }
 
+    #[cfg(test)]
+    pub(crate) fn seed_rows(&self) -> Option<&(Version, RecordBatch)> {
+        self.seed_rows.as_ref()
+    }
+
     /// [Select files][Self::with_file_selection] from Add actions.
     /// File metadata comes from the scan snapshot.
     pub fn with_adds(self, adds: impl IntoIterator<Item = Add>) -> Self {
-        self.with_file_selection(FileSelection::from_adds(adds))
+        let adds: Vec<Add> = adds.into_iter().collect();
+        // If the snapshot holds all selected files in memory, replay only those files.
+        let seed_rows = self
+            .snapshot
+            .snapshot()
+            .materialized_files()
+            .and_then(|files| files.seed_rows_for(adds.iter().map(|add| add.path.as_str())));
+        let scan = self.with_file_selection(FileSelection::from_adds(adds));
+        match seed_rows {
+            Some((version, rows)) => scan.with_seed_rows(version, rows),
+            None => scan,
+        }
     }
 
     /// [Select files][Self::with_file_selection] by path.
@@ -591,6 +608,7 @@ impl DeltaScan {
     /// `INSERT OVERWRITE` rejects a selection even if it's empty or lists all active files.
     /// You can still append with a runtime log store.
     pub fn with_file_selection(mut self, selection: FileSelection) -> Self {
+        self.seed_rows = None;
         self.file_selection = Some(selection);
         self
     }
@@ -2546,6 +2564,109 @@ mod tests {
         let returned_rows = batches.iter().map(|batch| batch.num_rows()).sum::<usize>();
         assert_eq!(returned_rows, expected_raw_rows - deleted_rows);
 
+        Ok(())
+    }
+
+    /// `with_adds` through the builder replays only the selected files, and reads
+    /// the same rows as a scan without a seed. If a selected file is not in the
+    /// snapshot, it replays all files.
+    #[tokio::test]
+    async fn test_with_adds_seeds_the_selected_files() -> TestResult {
+        let table = TestTables::Simple.table_builder()?.load().await?;
+        let snapshot = table.eager_snapshot().await?;
+        let adds: Vec<_> = snapshot
+            .try_log_data()?
+            .iter()
+            .map(|f| f.to_add())
+            .collect();
+        let selected = adds[1..].to_vec();
+        let provider = DeltaScan::builder()
+            .with_eager_snapshot(snapshot.clone())
+            .with_adds(selected.clone())
+            .build()
+            .await?;
+        assert_eq!(
+            provider.seed_rows.as_ref().map(|(_, rows)| rows.num_rows()),
+            Some(selected.len())
+        );
+
+        // The seeded scan reads the same rows as a scan without a seed.
+        let session = Arc::new(create_session().into_inner());
+        let state = session.state_ref().read().clone();
+        let mut rows = Vec::new();
+        for provider in [
+            provider.clone(),
+            provider.with_file_selection(FileSelection::from_adds(selected)),
+        ] {
+            let plan = provider.scan(&state, None, &[], None).await?;
+            let batches: Vec<_> = collect_partitioned(plan, session.task_ctx())
+                .await?
+                .into_iter()
+                .flatten()
+                .collect();
+            let text = arrow::util::pretty::pretty_format_batches(&batches)?.to_string();
+            let mut lines: Vec<_> = text.lines().map(str::to_string).collect();
+            lines.sort();
+            rows.push(lines);
+        }
+        assert_eq!(rows[0], rows[1]);
+        // More lines than the 4 of a table with no rows.
+        assert!(rows[0].len() > 4, "{:?}", rows[0]);
+
+        let mut missing = adds[0].clone();
+        missing.path = "missing.parquet".to_string();
+        let provider = DeltaScan::builder()
+            .with_eager_snapshot(snapshot)
+            .with_adds([missing])
+            .build()
+            .await?;
+        assert!(provider.seed_rows.is_none());
+        Ok(())
+    }
+
+    /// A later file selection replaces the selection of `with_adds` and its seed,
+    /// also through the builder.
+    #[tokio::test]
+    async fn test_with_file_paths_after_with_adds() -> TestResult {
+        let table = TestTables::Simple.table_builder()?.load().await?;
+        let snapshot = table.eager_snapshot().await?;
+        let adds: Vec<_> = snapshot
+            .try_log_data()?
+            .iter()
+            .map(|f| f.to_add())
+            .collect();
+        let session = Arc::new(create_session().into_inner());
+        let state = session.state_ref().read().clone();
+
+        let path = table.table_url().join(&adds[2].path)?.to_string();
+        let built = DeltaScan::builder()
+            .with_eager_snapshot(snapshot.clone())
+            .with_adds(adds[..1].to_vec())
+            .with_file_paths([path.clone()])
+            .build()
+            .await?;
+        let scan = DeltaScan::builder()
+            .with_eager_snapshot(snapshot)
+            .build()
+            .await?;
+        let mut rows = Vec::new();
+        for provider in [
+            scan.clone().with_file_paths([path.clone()]),
+            scan.with_adds(adds[..1].to_vec()).with_file_paths([path]),
+            built,
+        ] {
+            let plan = provider.scan(&state, None, &[], None).await?;
+            let batches = collect_partitioned(plan, session.task_ctx()).await?;
+            rows.push(
+                batches
+                    .iter()
+                    .flatten()
+                    .map(|b| b.num_rows())
+                    .sum::<usize>(),
+            );
+        }
+        assert_eq!(rows, [rows[0]; 3]);
+        assert!(rows[0] > 0);
         Ok(())
     }
 
