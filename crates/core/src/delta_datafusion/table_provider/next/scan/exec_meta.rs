@@ -760,7 +760,7 @@ mod tests {
     }
 
     async fn add_file_diagnostics(table: &DeltaTable) -> TestResult<Vec<(String, Option<usize>)>> {
-        let state = table.snapshot()?;
+        let state = table.state()?;
         let log_store = table.log_store();
         Ok(state
             .snapshot()
@@ -773,7 +773,7 @@ mod tests {
     async fn add_file_dv_diagnostics(
         table: &DeltaTable,
     ) -> TestResult<Vec<(String, Option<usize>, usize)>> {
-        let state = table.snapshot()?;
+        let state = table.state()?;
         let log_store = table.log_store();
         Ok(state
             .snapshot()

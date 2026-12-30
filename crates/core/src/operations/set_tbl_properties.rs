@@ -17,8 +17,8 @@ use crate::kernel::schema::column_mapping::{
 };
 use crate::kernel::transaction::CommitProperties;
 use crate::kernel::{
-    Action, ColumnMetadataKey, EagerSnapshot, Metadata, MetadataExt as _, MetadataValue,
-    ProtocolExt as _, SnapshotMetadataRef, StructField, StructType, resolve_snapshot,
+    Action, ColumnMetadataKey, Metadata, MetadataExt as _, MetadataValue, ProtocolExt as _,
+    Snapshot, SnapshotMetadataRef, StructField, StructType, resolve_snapshot,
 };
 use crate::logstore::LogStoreRef;
 use crate::operations::commit_actions_in_scope;
@@ -28,7 +28,7 @@ use crate::table::config::TableProperty;
 /// Remove constraints from the table
 pub struct SetTablePropertiesBuilder {
     /// A snapshot of the table's state
-    snapshot: Option<EagerSnapshot>,
+    snapshot: Option<Arc<Snapshot>>,
     /// Name of the property
     properties: HashMap<String, String>,
     /// Raise if property doesn't exist
@@ -41,7 +41,7 @@ pub struct SetTablePropertiesBuilder {
 
 impl SetTablePropertiesBuilder {
     /// Create a new builder
-    pub(crate) fn new(log_store: LogStoreRef, snapshot: Option<EagerSnapshot>) -> Self {
+    pub(crate) fn new(log_store: LogStoreRef, snapshot: Option<Arc<Snapshot>>) -> Self {
         Self {
             properties: HashMap::new(),
             raise_if_not_exists: true,
@@ -182,7 +182,7 @@ impl std::future::IntoFuture for SetTablePropertiesBuilder {
 
             let properties = this.properties;
             let (actions, operation) = plan_set_table_properties_actions(
-                snapshot.snapshot().metadata_state(),
+                snapshot.metadata_state(),
                 properties,
                 this.raise_if_not_exists,
             )?;
@@ -338,7 +338,7 @@ pub mod tests {
 
         let table = set_column_mapping_mode(table, "name").await?;
 
-        let snapshot = table.snapshot()?;
+        let snapshot = table.state()?;
         let configuration = snapshot.metadata().configuration();
         assert_eq!(
             configuration
@@ -380,7 +380,7 @@ pub mod tests {
 
         // The current mode is accepted and leaves the schema as it is.
         let unchanged = set_column_mapping_mode(table.clone(), "name").await?;
-        assert_eq!(unchanged.snapshot()?.schema(), snapshot.schema());
+        assert_eq!(unchanged.state()?.schema(), snapshot.schema());
 
         Ok(())
     }
@@ -400,7 +400,7 @@ pub mod tests {
     ) -> crate::DeltaResult<()> {
         let table = set_column_mapping_mode(table_with(configuration).await?, "name").await?;
 
-        let snapshot = table.snapshot()?;
+        let snapshot = table.state()?;
         let protocol = snapshot.protocol();
         let has_feature = |features: Option<&[TableFeature]>| {
             features.is_some_and(|features| features.contains(&TableFeature::ColumnMapping))

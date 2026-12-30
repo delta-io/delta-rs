@@ -163,7 +163,7 @@ async fn column_mapping_drop_column_is_metadata_only() -> TestResult {
     let (_temp_dir, table_path, table) = copied_column_mapping_table().await?;
     let before = collect_data_files(&table_path)?;
     let max_column_id_before = table
-        .snapshot()?
+        .state()?
         .metadata()
         .configuration()
         .get("delta.columnMapping.maxColumnId")
@@ -180,7 +180,7 @@ async fn column_mapping_drop_column_is_metadata_only() -> TestResult {
     );
 
     // The dropped field is gone and the survivor keeps its original physical name.
-    let schema = table.snapshot()?.schema();
+    let schema = table.state()?.schema();
     assert!(
         schema.field("Super Name").is_none(),
         "dropped column should be absent from the logical schema"
@@ -197,7 +197,7 @@ async fn column_mapping_drop_column_is_metadata_only() -> TestResult {
     // Column id 2 is now unused, but the high-water mark must not be lowered or reused.
     assert_eq!(
         table
-            .snapshot()?
+            .state()?
             .metadata()
             .configuration()
             .get("delta.columnMapping.maxColumnId")
@@ -265,7 +265,7 @@ async fn column_mapping_schema_merge_roundtrip() -> TestResult {
     use deltalake_core::operations::write::SchemaMode;
 
     let (_temp_dir, _table_path, table) = copied_column_mapping_table().await?;
-    let before = table.snapshot()?.schema();
+    let before = table.state()?.schema();
 
     let batch = RecordBatch::try_new(
         Arc::new(Schema::new(vec![
@@ -284,7 +284,7 @@ async fn column_mapping_schema_merge_roundtrip() -> TestResult {
         .with_schema_mode(SchemaMode::Merge)
         .await?;
 
-    let schema = table.snapshot()?.schema();
+    let schema = table.state()?.schema();
     for name in ["Company Very Short", "Super Name"] {
         assert_eq!(schema.field(name), before.field(name));
     }
@@ -324,7 +324,7 @@ async fn column_mapping_schema_overwrite_changes_partitioning() -> TestResult {
     use deltalake_core::protocol::SaveMode;
 
     let (_temp_dir, _table_path, table) = copied_column_mapping_table().await?;
-    let before = table.snapshot()?.schema();
+    let before = table.state()?.schema();
 
     let table = table
         .write(vec![column_mapping_batch()])
@@ -333,7 +333,7 @@ async fn column_mapping_schema_overwrite_changes_partitioning() -> TestResult {
         .with_partition_columns(["Super Name"])
         .await?;
 
-    let snapshot = table.snapshot()?;
+    let snapshot = table.state()?;
     assert_eq!(snapshot.schema(), before);
     assert_eq!(snapshot.metadata().partition_columns(), &["Super Name"]);
 
@@ -381,8 +381,8 @@ async fn column_mapping_partition_evolution_roundtrip() -> TestResult {
         ])
         .with_configuration([("delta.columnMapping.mode", Some("name"))])
         .await?;
-    let before = table.snapshot()?.schema();
-    assert!(table.snapshot()?.metadata().partition_columns().is_empty());
+    let before = table.state()?.schema();
+    assert!(table.state()?.metadata().partition_columns().is_empty());
 
     // Write 1: append to the unpartitioned table.
     let table = table
@@ -403,7 +403,7 @@ async fn column_mapping_partition_evolution_roundtrip() -> TestResult {
             ],
         )?])
         .await?;
-    assert!(table.snapshot()?.metadata().partition_columns().is_empty());
+    assert!(table.state()?.metadata().partition_columns().is_empty());
 
     let batches = read_all(&table).await?;
     assert_batches_sorted_eq! {
@@ -447,11 +447,8 @@ async fn column_mapping_partition_evolution_roundtrip() -> TestResult {
         .with_partition_columns(["region"])
         .await?;
 
-    assert_eq!(
-        table.snapshot()?.metadata().partition_columns(),
-        &["region"]
-    );
-    let schema = table.snapshot()?.schema();
+    assert_eq!(table.state()?.metadata().partition_columns(), &["region"]);
+    let schema = table.state()?.schema();
     for name in ["Company Very Short", "Super Name", "seats"] {
         assert_eq!(schema.field(name), before.field(name));
     }
@@ -486,10 +483,10 @@ async fn column_mapping_partition_evolution_roundtrip() -> TestResult {
         .await?;
 
     assert_eq!(
-        table.snapshot()?.metadata().partition_columns(),
+        table.state()?.metadata().partition_columns(),
         &["Company Very Short"]
     );
-    let schema = table.snapshot()?.schema();
+    let schema = table.state()?.schema();
     for name in ["Company Very Short", "Super Name", "seats"] {
         assert_eq!(schema.field(name), before.field(name));
     }
@@ -539,16 +536,13 @@ async fn assert_partitioned_base_state(
 ) -> TestResult {
     let table = open_table(table_url.clone()).await?;
     assert_eq!(
-        table.snapshot()?.version(),
+        table.state()?.version(),
         version,
         "a rejected write must not commit"
     );
+    assert_eq!(table.state()?.metadata().partition_columns(), &["region"]);
     assert_eq!(
-        table.snapshot()?.metadata().partition_columns(),
-        &["region"]
-    );
-    assert_eq!(
-        &table.snapshot()?.schema(),
+        &table.state()?.schema(),
         schema,
         "a rejected write must not change the schema"
     );
@@ -623,13 +617,10 @@ async fn column_mapping_append_partition_change_is_rejected_without_side_effects
         ],
     )?;
     let table = table.write(vec![base.clone()]).await?;
-    assert_eq!(
-        table.snapshot()?.metadata().partition_columns(),
-        &["region"]
-    );
+    assert_eq!(table.state()?.metadata().partition_columns(), &["region"]);
 
-    let version = table.snapshot()?.version();
-    let schema = table.snapshot()?.schema();
+    let version = table.state()?.version();
+    let schema = table.state()?.schema();
     let files = collect_data_files(&table_path)?;
     assert_partitioned_base_state(&table_url, &table_path, version, &schema, &files).await?;
 
@@ -695,11 +686,8 @@ async fn column_mapping_append_partition_change_is_rejected_without_side_effects
         .with_schema_mode(SchemaMode::Merge)
         .with_partition_columns(["region"])
         .await?;
-    assert_eq!(
-        table.snapshot()?.metadata().partition_columns(),
-        &["region"]
-    );
-    assert_eq!(table.snapshot()?.schema().fields().count(), 5);
+    assert_eq!(table.state()?.metadata().partition_columns(), &["region"]);
+    assert_eq!(table.state()?.schema().fields().count(), 5);
 
     let batches = read_all(&table).await?;
     assert_batches_sorted_eq! {
@@ -732,7 +720,7 @@ async fn column_mapping_schema_overwrite_changes_columns() -> TestResult {
     use deltalake_core::protocol::SaveMode;
 
     let (_temp_dir, _table_path, table) = copied_column_mapping_table().await?;
-    let before = table.snapshot()?.schema();
+    let before = table.state()?.schema();
 
     let batch = RecordBatch::try_new(
         Arc::new(Schema::new(vec![
@@ -750,7 +738,7 @@ async fn column_mapping_schema_overwrite_changes_columns() -> TestResult {
         .with_schema_mode(SchemaMode::Overwrite)
         .await?;
 
-    let snapshot = table.snapshot()?;
+    let snapshot = table.state()?;
     let schema = snapshot.schema();
     assert_eq!(
         schema.field("Company Very Short"),
@@ -825,7 +813,7 @@ async fn column_mapping_schema_overwrite_with_predicate_keeps_columns() -> TestR
     let table = table
         .write(vec![batch("B", Arc::new(Int32Array::from(vec![2])))?])
         .await?;
-    let before = table.snapshot()?.schema();
+    let before = table.state()?.schema();
 
     let table = table
         .write(vec![batch("A", Arc::new(Int64Array::from(vec![10])))?])
@@ -834,7 +822,7 @@ async fn column_mapping_schema_overwrite_with_predicate_keeps_columns() -> TestR
         .with_replace_where(col("id").eq(lit("A")))
         .await?;
 
-    let schema = table.snapshot()?.schema();
+    let schema = table.state()?.schema();
     let value = schema.field("value").ok_or("value field is missing")?;
     assert_eq!(value.data_type(), &DataType::LONG);
     assert_eq!(
@@ -862,7 +850,7 @@ async fn column_mapping_schema_overwrite_with_predicate_keeps_columns() -> TestR
 async fn column_mapping_guardrails_legacy_writers_reject() -> TestResult {
     let (_temp_dir, table_path, table) = copied_column_mapping_table().await?;
     let table_url = Url::from_directory_path(table_path.canonicalize()?).unwrap();
-    let arrow_schema = table.snapshot()?.snapshot().arrow_schema();
+    let arrow_schema = table.state()?.snapshot().arrow_schema();
 
     let err = RecordBatchWriter::for_table(&table)
         .expect_err("record batch writer should reject column-mapped tables");
@@ -1201,7 +1189,7 @@ async fn column_mapping_create_assigns_metadata() -> TestResult {
         .with_configuration([("delta.columnMapping.mode", Some("name"))])
         .await?;
 
-    let snapshot = table.snapshot()?;
+    let snapshot = table.state()?;
     assert_eq!(snapshot.protocol().min_reader_version(), 2);
     assert_eq!(snapshot.protocol().min_writer_version(), 5);
 
@@ -1280,7 +1268,7 @@ async fn column_mapping_create_write_read_roundtrip() -> TestResult {
         .map(|field| field.name().to_string())
         .collect();
         // The on-disk parquet columns are exactly the physical names the create assigned
-        let snapshot = table.snapshot()?;
+        let snapshot = table.state()?;
         let schema = snapshot.schema();
         let physical_names: Vec<String> = schema
             .fields()
@@ -1541,7 +1529,7 @@ async fn column_mapping_merge_schema_evolution_roundtrip() -> TestResult {
         )?;
         table = table.write(vec![batch]).await?;
     }
-    let before = table.snapshot()?.schema();
+    let before = table.state()?.schema();
 
     let source_batch = RecordBatch::try_new(
         Arc::new(ArrowSchema::new(vec![
@@ -1575,7 +1563,7 @@ async fn column_mapping_merge_schema_evolution_roundtrip() -> TestResult {
         })?
         .await?;
 
-    let snapshot = table.snapshot()?;
+    let snapshot = table.state()?;
     let schema = snapshot.schema();
     for name in ["id", "value"] {
         assert_eq!(schema.field(name), before.field(name));

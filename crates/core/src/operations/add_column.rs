@@ -12,7 +12,7 @@ use crate::kernel::schema::column_mapping::{
 use crate::kernel::schema::merge_delta_struct;
 use crate::kernel::transaction::CommitProperties;
 use crate::kernel::{
-    Action, EagerSnapshot, MetadataExt as _, ProtocolExt as _, SnapshotMetadataRef, StructField,
+    Action, MetadataExt as _, ProtocolExt as _, Snapshot, SnapshotMetadataRef, StructField,
     StructTypeExt, resolve_snapshot,
 };
 use crate::logstore::LogStoreRef;
@@ -23,7 +23,7 @@ use crate::{DeltaResult, DeltaTable, DeltaTableError};
 /// Add new columns and/or nested fields to a table
 pub struct AddColumnBuilder {
     /// A snapshot of the table's state
-    snapshot: Option<EagerSnapshot>,
+    snapshot: Option<Arc<Snapshot>>,
     /// Fields to add/merge into schema
     fields: Option<Vec<StructField>>,
     /// Delta object store for handling data files
@@ -34,7 +34,7 @@ pub struct AddColumnBuilder {
 
 impl AddColumnBuilder {
     /// Create a new builder
-    pub(crate) fn new(log_store: LogStoreRef, snapshot: Option<EagerSnapshot>) -> Self {
+    pub(crate) fn new(log_store: LogStoreRef, snapshot: Option<Arc<Snapshot>>) -> Self {
         Self {
             snapshot,
             log_store,
@@ -126,8 +126,7 @@ impl std::future::IntoFuture for AddColumnBuilder {
                 Some(v) => v,
                 None => return Err(DeltaTableError::Generic("No fields provided".to_string())),
             };
-            let (actions, operation) =
-                plan_add_column_actions(snapshot.snapshot().metadata_state(), fields)?;
+            let (actions, operation) = plan_add_column_actions(snapshot.metadata_state(), fields)?;
 
             commit_actions_in_scope(
                 &this.log_store,
@@ -161,7 +160,7 @@ mod tests {
             ])
             .with_configuration([("delta.columnMapping.mode", Some("name"))])
             .await?;
-        let before = table.snapshot()?.schema();
+        let before = table.state()?.schema();
 
         let zip = StructType::try_new([StructField::nullable("zip", DataType::STRING)])?;
         let table = table
@@ -172,7 +171,7 @@ mod tests {
             ])
             .await?;
 
-        let snapshot = table.snapshot()?;
+        let snapshot = table.state()?;
         let schema = snapshot.schema();
         validate_schema_column_mapping(&schema, ColumnMappingMode::Name)?;
         assert_eq!(schema.field("id"), before.field("id"));

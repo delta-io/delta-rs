@@ -27,7 +27,7 @@ use futures::{StreamExt as _, TryStreamExt as _};
 use itertools::Itertools;
 use parking_lot::Mutex;
 
-use crate::kernel::EagerSnapshot;
+use crate::kernel::Snapshot;
 use crate::{DeltaResult, DeltaTableError};
 
 #[derive(Debug)]
@@ -402,7 +402,7 @@ pub(crate) fn generalize_filter(
 fn join_schema(
     source: &LogicalPlan,
     target_name: &TableReference,
-    table_snapshot: &EagerSnapshot,
+    table_snapshot: &Snapshot,
 ) -> DeltaResult<DFSchema> {
     let target = DFSchema::try_from_qualified_schema(
         target_name.clone(),
@@ -413,7 +413,7 @@ fn join_schema(
 
 pub(crate) async fn try_construct_early_filter(
     join_predicate: Expr,
-    table_snapshot: &EagerSnapshot,
+    table_snapshot: &Snapshot,
     session_state: &dyn Session,
     source: &LogicalPlan,
     source_name: &TableReference,
@@ -546,7 +546,7 @@ pub(crate) struct StreamingEarlyFilter {
 /// filter is then returned by [`try_construct_early_filter`].
 pub(crate) async fn try_construct_streaming_early_filter(
     join_predicate: Expr,
-    table_snapshot: &EagerSnapshot,
+    table_snapshot: &Snapshot,
     session_state: &dyn Session,
     source: &LogicalPlan,
     source_name: &TableReference,
@@ -679,7 +679,10 @@ mod tests {
         let table = setup_table(Some(vec!["id"])).await;
 
         assert_eq!(table.version(), Some(0));
-        assert_eq!(table.snapshot().unwrap().log_data().num_files(), 0);
+        assert_eq!(
+            table.eager_snapshot().await.unwrap().log_data().num_files(),
+            0
+        );
 
         let ctx = SessionContext::new();
         let batch = RecordBatch::try_new(
@@ -713,7 +716,7 @@ mod tests {
 
         let pred = try_construct_early_filter(
             join_predicate,
-            table.snapshot().unwrap().snapshot(),
+            table.state().unwrap().snapshot(),
             &ctx.state(),
             &source,
             &source_name,
@@ -771,7 +774,10 @@ mod tests {
         let table = setup_table(Some(vec!["modified"])).await;
 
         assert_eq!(table.version(), Some(0));
-        assert_eq!(table.snapshot().unwrap().log_data().num_files(), 0);
+        assert_eq!(
+            table.eager_snapshot().await.unwrap().log_data().num_files(),
+            0
+        );
 
         let ctx = SessionContext::new();
         let batch = RecordBatch::try_new(
@@ -804,7 +810,7 @@ mod tests {
 
         let pred = try_construct_early_filter(
             join_predicate,
-            table.snapshot().unwrap().snapshot(),
+            table.state().unwrap().snapshot(),
             &ctx.state(),
             &source,
             &source_name,
@@ -826,7 +832,10 @@ mod tests {
         let table = setup_table(Some(vec!["modified"])).await;
 
         assert_eq!(table.version(), Some(0));
-        assert_eq!(table.snapshot().unwrap().log_data().num_files(), 0);
+        assert_eq!(
+            table.eager_snapshot().await.unwrap().log_data().num_files(),
+            0
+        );
 
         let ctx = SessionContext::new();
         let batch = RecordBatch::try_new(
@@ -862,7 +871,7 @@ mod tests {
 
         let pred = try_construct_early_filter(
             join_predicate,
-            table.snapshot().unwrap().snapshot(),
+            table.state().unwrap().snapshot(),
             &ctx.state(),
             &source,
             &source_name,
@@ -886,7 +895,10 @@ mod tests {
         let table = setup_table(Some(vec!["modified"])).await;
 
         assert_eq!(table.version(), Some(0));
-        assert_eq!(table.snapshot().unwrap().log_data().num_files(), 0);
+        assert_eq!(
+            table.eager_snapshot().await.unwrap().log_data().num_files(),
+            0
+        );
 
         let ctx = SessionContext::new();
         let batch = RecordBatch::try_new(
@@ -925,7 +937,7 @@ mod tests {
 
         let pred = try_construct_early_filter(
             join_predicate,
-            table.snapshot().unwrap().snapshot(),
+            table.state().unwrap().snapshot(),
             &ctx.state(),
             &source_plan,
             &source_name,
@@ -952,7 +964,10 @@ mod tests {
         let table = setup_table(Some(vec!["modified"])).await;
 
         assert_eq!(table.version(), Some(0));
-        assert_eq!(table.snapshot().unwrap().log_data().num_files(), 0);
+        assert_eq!(
+            table.eager_snapshot().await.unwrap().log_data().num_files(),
+            0
+        );
 
         let ctx = SessionContext::new();
         let batch = RecordBatch::try_new(
@@ -994,7 +1009,7 @@ mod tests {
 
         let pred = try_construct_early_filter(
             join_predicate,
-            table.snapshot().unwrap().snapshot(),
+            table.state().unwrap().snapshot(),
             &ctx.state(),
             &source_plan,
             &source_name,
@@ -1024,7 +1039,10 @@ mod tests {
         let table = setup_table(Some(vec!["modified"])).await;
 
         assert_eq!(table.version(), Some(0));
-        assert_eq!(table.snapshot().unwrap().log_data().num_files(), 0);
+        assert_eq!(
+            table.eager_snapshot().await.unwrap().log_data().num_files(),
+            0
+        );
 
         let ctx = SessionContext::new();
         let batch = RecordBatch::try_new(
@@ -1066,7 +1084,7 @@ mod tests {
 
         let pred = try_construct_early_filter(
             join_predicate,
-            table.snapshot().unwrap().snapshot(),
+            table.state().unwrap().snapshot(),
             &ctx.state(),
             &source_plan,
             &source_name,
@@ -1197,7 +1215,7 @@ mod tests {
             .with_column("key", KernelDataType::Primitive(target_type), true, None)
             .await
             .unwrap();
-        let snapshot = table.snapshot().unwrap().snapshot();
+        let snapshot = table.state().unwrap().snapshot();
         let target_type = snapshot.arrow_schema().field(0).data_type().clone();
 
         let ctx = SessionContext::new();
@@ -1298,7 +1316,7 @@ mod tests {
         try_construct_early_filter(
             col(Column::new(Some(source_name.clone()), source_column))
                 .eq(col(Column::new(Some(target_name.clone()), target_column))),
-            table.snapshot().unwrap().snapshot(),
+            table.state().unwrap().snapshot(),
             &ctx.state(),
             &source,
             &source_name,

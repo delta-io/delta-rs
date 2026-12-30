@@ -15,6 +15,7 @@ use tracing::{debug, error, warn};
 use crate::kernel::{Version, spawn_blocking_with_span};
 use crate::logstore::{DELTA_LOG_REGEX, LogStore, with_operation};
 use crate::table::config::{TablePropertiesExt as _, TableProperty};
+use crate::table::state::DeltaTableState;
 use crate::{DeltaResult, DeltaTableError};
 use crate::{DeltaTable, open_table_with_version};
 
@@ -75,7 +76,7 @@ pub(crate) async fn create_checkpoint_for(
 /// The checkpoint is written inside its own operation scope, so on an isolating backend such as
 /// LakeFS it lands on a transaction branch that is merged when the checkpoint is complete.
 pub async fn create_checkpoint(table: &DeltaTable) -> DeltaResult<()> {
-    let version = table.snapshot()?.version();
+    let version = table.state()?.version();
     with_operation(&table.log_store(), |log_store| async move {
         create_checkpoint_for(version, log_store.as_ref()).await
     })
@@ -86,15 +87,23 @@ pub async fn create_checkpoint(table: &DeltaTable) -> DeltaResult<()> {
 /// the `logRetentionDuration` property of the Delta Table, 30 days by default.
 ///
 /// The cleanup runs inside its own operation scope, see [`create_checkpoint`].
-pub async fn cleanup_metadata(table: &DeltaTable) -> DeltaResult<usize> {
-    let snapshot = table.snapshot()?;
+///
+/// The table state is reloaded at its version when log files were deleted, so that it does not
+/// refer to them anymore.
+pub async fn cleanup_metadata(table: &mut DeltaTable) -> DeltaResult<usize> {
+    let snapshot = table.state()?;
     let version = snapshot.version();
     let log_retention_timestamp = Utc::now().timestamp_millis()
         - snapshot.table_config().log_retention_duration().as_millis() as i64;
-    with_operation(&table.log_store(), |log_store| async move {
+    let log_store = table.log_store();
+    let deleted = with_operation(&log_store, |log_store| async move {
         cleanup_expired_logs_for(version, log_store.as_ref(), log_retention_timestamp).await
     })
-    .await
+    .await?;
+    if deleted > 0 {
+        table.state = Some(DeltaTableState::try_new(log_store.as_ref(), Some(version)).await?);
+    }
+    Ok(deleted)
 }
 
 /// Loads table from given table [Url] at given `version` and creates checkpoint for it.
@@ -106,7 +115,7 @@ pub async fn create_checkpoint_from_table_url_and_cleanup(
     cleanup: Option<bool>,
 ) -> DeltaResult<()> {
     let table = open_table_with_version(table_url, version).await?;
-    let snapshot = table.snapshot()?;
+    let snapshot = table.state()?;
 
     let catalog_managed = table.log_store().is_catalog_managed();
     if catalog_managed && cleanup == Some(true) {
@@ -374,7 +383,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(table.version(), Some(0));
-        assert_eq!(table.snapshot().unwrap().schema().as_ref(), &table_schema);
+        assert_eq!(table.state().unwrap().schema().as_ref(), &table_schema);
         let res = create_checkpoint_for(0, table.log_store.as_ref()).await;
         assert!(res.is_ok());
 
@@ -438,7 +447,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(table.version(), Some(0));
-        assert_eq!(table.snapshot().unwrap().schema().as_ref(), &table_schema);
+        assert_eq!(table.state().unwrap().schema().as_ref(), &table_schema);
         match create_checkpoint_for(1, table.log_store.as_ref()).await {
             Ok(_) => {
                 /*
@@ -513,7 +522,7 @@ mod tests {
                 .await
                 .unwrap();
             assert_eq!(table.version(), Some(0));
-            assert_eq!(table.snapshot().unwrap().schema().as_ref(), &table_schema);
+            assert_eq!(table.state().unwrap().schema().as_ref(), &table_schema);
 
             let part_cols: Vec<String> = vec![];
             let metadata =
@@ -595,7 +604,7 @@ mod tests {
             let log_retention_timestamp = (Utc::now().timestamp_millis()
                 + Duration::days(31).num_milliseconds())
                 - table
-                    .snapshot()
+                    .state()
                     .unwrap()
                     .table_config()
                     .log_retention_duration()
@@ -623,7 +632,7 @@ mod tests {
             let log_retention_timestamp = (Utc::now().timestamp_millis()
                 + Duration::days(32).num_milliseconds())
                 - table
-                    .snapshot()
+                    .state()
                     .unwrap()
                     .table_config()
                     .log_retention_duration()
@@ -659,6 +668,27 @@ mod tests {
                 .join("00000000000000000001.json");
             let res = table.log_store().object_store().get(&path).await;
             assert!(res.is_ok());
+        }
+
+        /// The state of the table was loaded before the checkpoint, so it lists the commit
+        /// that the cleanup deletes.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn test_cleanup_metadata_reloads_the_table_state() {
+            let table = setup_table().await;
+            let mut table = table
+                .set_tbl_properties()
+                .with_properties(HashMap::from([(
+                    "delta.logRetentionDuration".to_string(),
+                    "interval 0 seconds".to_string(),
+                )]))
+                .await
+                .unwrap();
+            create_checkpoint(&table).await.unwrap();
+
+            let deleted = cleanup_metadata(&mut table).await.unwrap();
+            assert!(deleted > 0);
+            let files = table.eager_snapshot().await.unwrap();
+            assert_eq!(files.log_data().num_files(), 1);
         }
 
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -745,7 +775,7 @@ mod tests {
                 "Expected {count} transactions"
             );
             let pre_checkpoint_actions: Vec<_> = table
-                .snapshot()?
+                .state()?
                 .snapshot()
                 .file_views(&table.log_store, None)
                 .try_collect()
@@ -766,7 +796,7 @@ mod tests {
             );
 
             let post_checkpoint_actions: Vec<_> = table
-                .snapshot()?
+                .state()?
                 .snapshot()
                 .file_views(&table.log_store, None)
                 .try_collect()
@@ -1291,8 +1321,8 @@ mod table_rule_tests {
     async fn metadata_cleanup_is_refused_on_catalog_managed_tables() {
         let dir = tempfile::tempdir().unwrap();
         write_table(dir.path());
-        let (table, _) = open(dir.path(), true).await;
-        let err = cleanup_metadata(&table).await.unwrap_err();
+        let (mut table, _) = open(dir.path(), true).await;
+        let err = cleanup_metadata(&mut table).await.unwrap_err();
         assert!(err.to_string().contains("catalog-managed"), "{err}");
         assert!(
             dir.path()

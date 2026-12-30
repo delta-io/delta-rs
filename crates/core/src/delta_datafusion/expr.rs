@@ -1381,7 +1381,7 @@ mod test {
                 expr: col("value").cast_to(
                         &arrow_schema::DataType::Utf8,
                         &table
-                            .snapshot()
+                            .state()
                             .unwrap()
                             .snapshot()
                             .input_schema()
@@ -1540,7 +1540,7 @@ mod test {
             assert_eq!(test.expected, actual);
 
             let actual_expr = table
-                .snapshot()
+                .state()
                 .unwrap()
                 .snapshot()
                 .parse_predicate_expression(actual, &session.state())

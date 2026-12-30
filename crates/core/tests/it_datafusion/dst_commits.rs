@@ -597,7 +597,7 @@ async fn read_state(store: &Arc<GatedStore>, bounds: &BTreeMap<String, i64>) -> 
     if table.version().is_none() {
         return State::empty();
     }
-    let metadata = table.snapshot().unwrap().metadata();
+    let metadata = table.state().unwrap().metadata();
     let mut constraints = BTreeMap::new();
     for key in metadata.configuration().keys() {
         if let Some(name) = key.strip_prefix("delta.constraints.") {

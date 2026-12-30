@@ -11,8 +11,7 @@ use crate::kernel::contains_float16;
 #[cfg(feature = "nanosecond-timestamps")]
 use crate::kernel::contains_timestamp_nanos;
 use crate::kernel::{
-    Action, EagerSnapshot, Protocol, ProtocolExt as _, Schema, contains_timestampntz,
-    contains_variant,
+    Action, Protocol, ProtocolExt as _, Schema, Snapshot, contains_timestampntz, contains_variant,
 };
 use crate::protocol::DeltaOperation;
 use crate::table::config::TablePropertiesExt as _;
@@ -123,7 +122,7 @@ impl ProtocolChecker {
     }
 
     /// Check append-only at the high level (operation level)
-    pub fn check_append_only(&self, snapshot: &EagerSnapshot) -> Result<(), TransactionError> {
+    pub fn check_append_only(&self, snapshot: &Snapshot) -> Result<(), TransactionError> {
         if snapshot.table_properties().append_only() {
             return Err(TransactionError::DeltaTableAppendOnly);
         }
@@ -132,7 +131,7 @@ impl ProtocolChecker {
 
     fn check_can_write_feature(
         &self,
-        snapshot: &EagerSnapshot,
+        snapshot: &Snapshot,
         contains_feature: bool,
         feature: TableFeature,
     ) -> Result<(), TransactionError> {
@@ -155,7 +154,7 @@ impl ProtocolChecker {
     /// Check can write_timestamp_ntz
     pub fn check_can_write_timestamp_ntz(
         &self,
-        snapshot: &EagerSnapshot,
+        snapshot: &Snapshot,
         schema: &Schema,
     ) -> Result<(), TransactionError> {
         trace!(
@@ -174,7 +173,7 @@ impl ProtocolChecker {
     /// Requires both timestampNanos and timestampNtz features.
     pub fn check_can_write_timestamp_nanos(
         &self,
-        snapshot: &EagerSnapshot,
+        snapshot: &Snapshot,
         schema: &Schema,
     ) -> Result<(), TransactionError> {
         trace!(
@@ -194,7 +193,7 @@ impl ProtocolChecker {
     /// Check whether the snapshot's protocol supports writing `float16` columns.
     pub fn check_can_write_float16(
         &self,
-        snapshot: &EagerSnapshot,
+        snapshot: &Snapshot,
         schema: &Schema,
     ) -> Result<(), TransactionError> {
         trace!(
@@ -211,7 +210,7 @@ impl ProtocolChecker {
     /// Check can write variant
     pub fn check_can_write_variant(
         &self,
-        snapshot: &EagerSnapshot,
+        snapshot: &Snapshot,
         schema: &Schema,
     ) -> Result<(), TransactionError> {
         trace!(
@@ -892,7 +891,7 @@ mod tests {
             .await
             .expect("failed to make a version 4 table with EnableChangeDataFeed");
         let eager_5 = table
-            .snapshot()
+            .state()
             .expect("Failed to get snapshot from test table");
         assert!(checker_5.can_write_to(eager_5).is_ok());
     }

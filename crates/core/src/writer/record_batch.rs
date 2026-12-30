@@ -75,7 +75,7 @@ impl RecordBatchWriter {
         let writer_properties = default_writer_properties(parquet::basic::Compression::SNAPPY);
 
         // if metadata fails to load, use an empty hashmap and default values for num_indexed_cols and stats_columns
-        let configuration = delta_table.snapshot().map_or_else(
+        let configuration = delta_table.state().map_or_else(
             |_| HashMap::new(),
             |snapshot| snapshot.metadata().configuration().clone(),
         );
@@ -106,7 +106,7 @@ impl RecordBatchWriter {
 
         // Initialize writer properties for the underlying arrow writer
         let writer_properties = default_writer_properties(parquet::basic::Compression::SNAPPY);
-        let configuration = delta_table.snapshot()?.metadata().configuration().clone();
+        let configuration = delta_table.state()?.metadata().configuration().clone();
 
         Ok(Self::new_with_table(
             delta_table,
@@ -132,14 +132,14 @@ impl RecordBatchWriter {
         ensure_legacy_writer_supports_table(table, "RecordBatchWriter")?;
 
         // Initialize an arrow schema ref from the delta table schema
-        let metadata = table.snapshot()?.metadata();
+        let metadata = table.state()?.metadata();
         let arrow_schema: ArrowSchema = (&metadata.parse_schema()?).try_into_arrow()?;
         let arrow_schema_ref = Arc::new(arrow_schema);
         let partition_columns = metadata.partition_columns().into();
 
         // Initialize writer properties for the underlying arrow writer
         let writer_properties = default_writer_properties(parquet::basic::Compression::SNAPPY);
-        let configuration = table.snapshot()?.metadata().configuration().clone();
+        let configuration = table.state()?.metadata().configuration().clone();
 
         Ok(Self::from_parts(
             table.object_store(),
@@ -430,7 +430,7 @@ impl DeltaWriter<RecordBatch> for RecordBatchWriter {
             // its config and table id), not a fresh one.
             // TODO: there is no guarantee the passed `table` is the one the writer was
             // created against.
-            let snapshot = table.snapshot()?;
+            let snapshot = table.state()?;
             let current_meta = snapshot.metadata().clone();
             let current_protocol = snapshot.protocol();
             let new_protocol = current_protocol
@@ -825,7 +825,7 @@ mod tests {
         let table_path = table_dir.path().to_str().unwrap();
         let partition_cols = vec![];
         let table = create_initialized_table(table_path, &partition_cols).await;
-        let schema = table.snapshot().unwrap().snapshot().arrow_schema();
+        let schema = table.state().unwrap().snapshot().arrow_schema();
         let table_uri = crate::ensure_table_uri(table_path).unwrap();
 
         let writer = RecordBatchWriter::try_new(table_uri, schema, None, None).unwrap();
@@ -842,7 +842,7 @@ mod tests {
         let table_path = table_dir.path().to_str().unwrap();
         let partition_cols = vec![];
         let table = create_initialized_table(table_path, &partition_cols).await;
-        let schema = table.snapshot().unwrap().snapshot().arrow_schema();
+        let schema = table.state().unwrap().snapshot().arrow_schema();
         let table_uri = crate::ensure_table_uri(table_path).unwrap();
 
         let writer = RecordBatchWriter::try_new_checked(table_uri, schema, None, None)
@@ -1704,7 +1704,7 @@ mod tests {
             table.load().await.expect("Failed to load table");
             assert_eq!(table.version(), Some(2));
 
-            let new_schema = table.snapshot().unwrap().metadata().parse_schema().unwrap();
+            let new_schema = table.state().unwrap().metadata().parse_schema().unwrap();
             let expected_columns = vec!["id", "value", "modified", "vid", "name"];
             let found_columns: Vec<&String> = new_schema.fields().map(|f| f.name()).collect();
             assert_eq!(
@@ -1766,7 +1766,7 @@ mod tests {
             );
             table.load().await.unwrap();
 
-            let protocol = table.snapshot().unwrap().protocol();
+            let protocol = table.state().unwrap().protocol();
             assert!(
                 protocol
                     .writer_features()
@@ -1822,7 +1822,7 @@ mod tests {
             writer.flush_and_commit(&mut table).await.unwrap();
             table.load().await.unwrap();
 
-            let committed = table.snapshot().unwrap().metadata().parse_schema().unwrap();
+            let committed = table.state().unwrap().metadata().parse_schema().unwrap();
             let names: Vec<&str> = committed.fields().map(|f| f.name().as_str()).collect();
             assert!(
                 names.contains(&"vid") && names.contains(&"name"),
@@ -1872,7 +1872,7 @@ mod tests {
             table.load().await.unwrap();
 
             // The table schema evolved to include `extra`...
-            let committed = table.snapshot().unwrap().metadata().parse_schema().unwrap();
+            let committed = table.state().unwrap().metadata().parse_schema().unwrap();
             assert!(
                 committed.fields().any(|f| f.name() == "extra"),
                 "schema should have evolved to include `extra`",
@@ -1950,7 +1950,7 @@ mod tests {
             assert_eq!(version, 1);
             table.load().await.unwrap();
 
-            let schema = table.snapshot().unwrap().metadata().parse_schema().unwrap();
+            let schema = table.state().unwrap().metadata().parse_schema().unwrap();
             let found: Vec<&String> = schema.fields().map(|f| f.name()).collect();
             assert_eq!(found, vec!["id", "value", "modified", "vid", "name"]);
         }
@@ -2175,7 +2175,7 @@ mod tests {
             assert_eq!(writer.flush_and_commit(&mut table).await.unwrap(), 1);
             assert!(
                 !table
-                    .snapshot()
+                    .state()
                     .unwrap()
                     .protocol()
                     .writer_features()
@@ -2214,7 +2214,7 @@ mod tests {
 
             table.load().await.unwrap();
             assert_eq!(table.version(), Some(2));
-            let snapshot = table.snapshot().unwrap();
+            let snapshot = table.state().unwrap();
             let protocol = snapshot.protocol();
             assert!(
                 protocol
@@ -2279,7 +2279,7 @@ mod tests {
             writer.flush_and_commit(&mut table).await.unwrap();
             assert_eq!(table.version(), Some(1));
             let add_actions: Vec<_> = table
-                .snapshot()
+                .state()
                 .unwrap()
                 .snapshot()
                 .file_views(&table.log_store, None)
@@ -2337,7 +2337,7 @@ mod tests {
             writer.flush_and_commit(&mut table).await.unwrap();
             assert_eq!(table.version(), Some(1));
             let add_actions: Vec<_> = table
-                .snapshot()
+                .state()
                 .unwrap()
                 .snapshot()
                 .file_views(&table.log_store, None)

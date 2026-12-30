@@ -628,7 +628,7 @@ mod local {
         // Execute write to the target table with the proper state
         let target_table = WriteBuilder::new(
             target_table.log_store(),
-            target_table.snapshot().ok().map(|s| s.snapshot()).cloned(),
+            target_table.state().ok().map(|s| s.snapshot()).cloned(),
         )
         .with_input_plan(source_scan)
         .with_session_state(Arc::new(state.clone()))
@@ -770,7 +770,7 @@ mod local {
         //     .await
         //     .unwrap();
         // let schema = table.get_schema().unwrap();
-        // let statistics = table.snapshot()?.datafusion_table_statistics().unwrap();
+        // let statistics = table.state()?.datafusion_table_statistics().unwrap();
         // assert_eq!(statistics.num_rows, Precision::Exact(12));
 
         // // `new_column` statistics
@@ -1868,7 +1868,7 @@ async fn test_schema_merge_append_missing_nullable_column_with_generated_columns
         .unwrap();
 
     // Ensure schema merge didn't strip generated column metadata.
-    let schema = table.snapshot().unwrap().snapshot().arrow_schema();
+    let schema = table.state().unwrap().snapshot().arrow_schema();
     let computed = schema.field_with_name("computed").unwrap();
     assert_eq!(
         computed
@@ -1886,7 +1886,7 @@ async fn test_schema_merge_append_missing_nullable_column_with_generated_columns
         .unwrap();
 
     // Ensure subsequent schema merges also preserve generated column metadata.
-    let schema = table.snapshot().unwrap().snapshot().arrow_schema();
+    let schema = table.state().unwrap().snapshot().arrow_schema();
     let computed = schema.field_with_name("computed").unwrap();
     assert_eq!(
         computed
@@ -2482,7 +2482,7 @@ mod insert_into_tests {
         let final_table = deltalake_core::open_table(url::Url::parse(&table_uri)?).await?;
         assert_eq!(final_table.version(), Some(1)); // CREATE + SQL INSERT = version 1
 
-        let partition_columns = final_table.snapshot()?.metadata().partition_columns();
+        let partition_columns = final_table.state()?.metadata().partition_columns();
         assert_eq!(partition_columns.len(), 1);
         assert_eq!(partition_columns[0], "part");
 
@@ -2869,7 +2869,7 @@ mod insert_into_tests {
             );
         }
 
-        let file_count = final_table.get_file_uris()?.count();
+        let file_count = final_table.get_file_uris().await?.count();
         assert!(
             file_count > 0,
             "Table should have data files after SQL INSERT"

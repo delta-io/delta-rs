@@ -63,7 +63,7 @@ impl JsonWriter {
     pub fn for_table(table: &DeltaTable) -> Result<JsonWriter, DeltaTableError> {
         ensure_legacy_writer_supports_table(table, "JsonWriter")?;
         let (schema, partition_columns) = {
-            let snapshot = table.snapshot()?;
+            let snapshot = table.state()?;
             let partition_columns = snapshot.metadata().partition_columns().to_vec();
             let schema: ArrowSchemaRef = Arc::new(snapshot.schema().as_ref().try_into_arrow()?);
             (schema, partition_columns)
@@ -94,7 +94,7 @@ impl JsonWriter {
     fn read_stats_config(
         table: &DeltaTable,
     ) -> Result<(DataSkippingNumIndexedCols, Option<Vec<String>>), DeltaTableError> {
-        let snapshot = table.snapshot()?;
+        let snapshot = table.state()?;
         let table_config = snapshot.table_config();
         Ok((
             table_config.num_indexed_cols(),
@@ -351,7 +351,7 @@ mod tests {
     async fn test_partition_not_written_to_parquet() {
         let table_dir = tempfile::tempdir().unwrap();
         let table = get_test_table(&table_dir).await;
-        let arrow_schema = table.snapshot().unwrap().snapshot().arrow_schema();
+        let arrow_schema = table.state().unwrap().snapshot().arrow_schema();
         let mut writer = JsonWriter::try_new(
             table.table_url().clone(),
             arrow_schema,
@@ -405,7 +405,7 @@ mod tests {
     async fn test_json_writer_try_new_defaults_include_delta_rs_created_by() {
         let table_dir = tempfile::tempdir().unwrap();
         let table = get_test_table(&table_dir).await;
-        let arrow_schema = table.snapshot().unwrap().snapshot().arrow_schema();
+        let arrow_schema = table.state().unwrap().snapshot().arrow_schema();
 
         let writer = JsonWriter::try_new(
             table.table_url().clone(),
@@ -461,7 +461,7 @@ mod tests {
         let table_dir = tempfile::tempdir().unwrap();
         let table = get_test_table(&table_dir).await;
 
-        let arrow_schema = table.snapshot().unwrap().snapshot().arrow_schema();
+        let arrow_schema = table.state().unwrap().snapshot().arrow_schema();
         let mut writer = JsonWriter::try_new(
             table.table_url().clone(),
             arrow_schema,
@@ -580,7 +580,7 @@ mod tests {
             let table_dir = tempfile::tempdir().unwrap();
             let table = get_test_table(&table_dir).await;
 
-            let arrow_schema = table.snapshot().unwrap().snapshot().arrow_schema();
+            let arrow_schema = table.state().unwrap().snapshot().arrow_schema();
             let mut writer = JsonWriter::try_new(
                 Url::from_directory_path(table_dir.path()).unwrap(),
                 arrow_schema,
@@ -622,7 +622,7 @@ mod tests {
 
             let mut writer = JsonWriter::try_new(
                 table.table_url().clone(),
-                table.snapshot().unwrap().snapshot().arrow_schema(),
+                table.state().unwrap().snapshot().arrow_schema(),
                 Some(vec!["modified".to_string()]),
                 None,
             )
@@ -726,7 +726,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(table.version(), Some(0));
-        let arrow_schema = table.snapshot().unwrap().snapshot().arrow_schema();
+        let arrow_schema = table.state().unwrap().snapshot().arrow_schema();
         let mut writer = JsonWriter::try_new(
             table.table_url().clone(),
             arrow_schema,
@@ -747,7 +747,7 @@ mod tests {
         writer.flush_and_commit(&mut table).await.unwrap();
         assert_eq!(table.version(), Some(1));
         let add_actions: Vec<_> = table
-            .snapshot()
+            .state()
             .unwrap()
             .snapshot()
             .file_views(&table.log_store, None)
@@ -791,7 +791,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(table.version(), Some(0));
-        let arrow_schema = table.snapshot().unwrap().snapshot().arrow_schema();
+        let arrow_schema = table.state().unwrap().snapshot().arrow_schema();
         let mut writer = JsonWriter::try_new(
             table.table_url().clone(),
             arrow_schema,
@@ -812,7 +812,7 @@ mod tests {
         writer.flush_and_commit(&mut table).await.unwrap();
         assert_eq!(table.version(), Some(1));
         let add_actions: Vec<_> = table
-            .snapshot()
+            .state()
             .unwrap()
             .snapshot()
             .file_views(&table.log_store, None)

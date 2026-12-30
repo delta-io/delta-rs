@@ -33,7 +33,7 @@ pub(crate) fn ensure_legacy_writer_supports_table(
     table: &DeltaTable,
     operation: &str,
 ) -> Result<(), DeltaTableError> {
-    ensure_legacy_writer_supports_properties(table.snapshot()?.table_config(), operation)
+    ensure_legacy_writer_supports_properties(table.state()?.table_config(), operation)
 }
 
 pub(crate) fn ensure_legacy_writer_supports_properties(
@@ -209,7 +209,7 @@ pub(crate) async fn flush_and_commit(
     table: &mut DeltaTable,
     commit_properties: Option<CommitProperties>,
 ) -> Result<Version, DeltaTableError> {
-    let snapshot = table.snapshot()?;
+    let snapshot = table.state()?;
     let partition_cols: Vec<String> = snapshot.metadata().partition_columns().into();
     let partition_by = if !partition_cols.is_empty() {
         Some(partition_cols)
