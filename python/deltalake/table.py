@@ -1637,6 +1637,9 @@ class DeltaTable:
 
         reader = self._table.scan(columns=columns, predicate=predicate)
         table = pyarrow.RecordBatchReader.from_stream(reader).read_all()
+        if table.num_columns == 0:
+            # Casting to an empty schema loses the row count in PyArrow.
+            return table
         target = pyarrow.schema(self.schema().to_arrow())
         if columns is not None:
             target = pyarrow.schema([target.field(name) for name in columns])
