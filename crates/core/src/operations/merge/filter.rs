@@ -75,16 +75,19 @@ fn same_ordering_type(source_ty: &DataType, target_ty: &DataType) -> bool {
     if source_ty == target_ty {
         return true;
     }
-    matches!(
-        (source_ty, target_ty),
+    match (source_ty, target_ty) {
         (
             DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View,
             DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View,
-        ) | (
-            DataType::Binary | DataType::LargeBinary | DataType::BinaryView,
-            DataType::Binary | DataType::LargeBinary | DataType::BinaryView,
         )
-    )
+        | (
+            DataType::Binary | DataType::LargeBinary | DataType::BinaryView,
+            DataType::Binary | DataType::LargeBinary | DataType::BinaryView,
+        ) => true,
+        (DataType::Decimal128(_, s1), DataType::Decimal128(_, s2))
+        | (DataType::Decimal256(_, s1), DataType::Decimal256(_, s2)) => s1 == s2,
+        _ => false,
+    }
 }
 
 fn expr_types_match(
@@ -1077,6 +1080,31 @@ mod tests {
                 false,
             ));
         assert_eq!(pred.unwrap(), filter);
+    }
+
+    #[test]
+    fn test_same_ordering_type_handles_decimal_scale() {
+        use super::{DataType, same_ordering_type};
+        assert!(same_ordering_type(
+            &DataType::Decimal128(4, 1),
+            &DataType::Decimal128(6, 1)
+        ));
+        assert!(!same_ordering_type(
+            &DataType::Decimal128(6, 1),
+            &DataType::Decimal128(6, 2)
+        ));
+        assert!(same_ordering_type(
+            &DataType::Decimal256(10, 2),
+            &DataType::Decimal256(20, 2)
+        ));
+        assert!(!same_ordering_type(
+            &DataType::Decimal256(10, 2),
+            &DataType::Decimal256(10, 3)
+        ));
+        assert!(!same_ordering_type(
+            &DataType::Decimal128(6, 1),
+            &DataType::Decimal256(6, 1)
+        ));
     }
 
     /// return a join predicate for the source and target tables
