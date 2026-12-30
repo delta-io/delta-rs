@@ -519,7 +519,7 @@ async fn datafusion_insert_into_runs_in_one_scope() {
 #[tokio::test]
 async fn public_checkpoint_functions_own_a_scope() {
     let store = IsolatingLogStore::new();
-    let table = table_with_data(&store).await;
+    let mut table = table_with_data(&store).await;
 
     create_checkpoint(&table).await.unwrap();
     assert_eq!(
@@ -561,7 +561,7 @@ async fn public_checkpoint_functions_own_a_scope() {
     );
 
     store.reset();
-    let deleted = cleanup_metadata(&table).await.unwrap();
+    let deleted = cleanup_metadata(&mut table).await.unwrap();
     assert_eq!(deleted, 0);
     assert_eq!(
         assert_single_operation("cleanup_metadata", &store),

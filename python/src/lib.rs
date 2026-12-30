@@ -1890,36 +1890,18 @@ impl RawDeltaTable {
     }
 
     pub fn cleanup_metadata(&self, py: Python) -> PyResult<()> {
-        let (_result, new_state) = py.detach(|| {
+        py.detach(|| {
             #[allow(clippy::await_holding_lock)]
             rt().block_on(async {
                 match self._table.lock() {
-                    Ok(table) => {
-                        let result = cleanup_metadata(&table)
-                            .await
-                            .map_err(PythonError::from)
-                            .map_err(PyErr::from)?;
-
-                        let new_state = if result > 0 {
-                            Some(
-                                DeltaTableState::try_new(&table.log_store(), table.version())
-                                    .await
-                                    .map_err(PythonError::from)?,
-                            )
-                        } else {
-                            None
-                        };
-
-                        Ok((result, new_state))
-                    }
+                    Ok(mut table) => cleanup_metadata(&mut table)
+                        .await
+                        .map_err(PythonError::from)
+                        .map_err(PyErr::from),
                     Err(e) => Err(PyRuntimeError::new_err(e.to_string())),
                 }
             })
         })?;
-
-        if new_state.is_some() {
-            self.set_state(new_state)?;
-        }
 
         Ok(())
     }
