@@ -75,7 +75,7 @@ pub(crate) async fn create_checkpoint_for(
 /// The checkpoint is written inside its own operation scope, so on an isolating backend such as
 /// LakeFS it lands on a transaction branch that is merged when the checkpoint is complete.
 pub async fn create_checkpoint(table: &DeltaTable) -> DeltaResult<()> {
-    let version = table.snapshot()?.version();
+    let version = table.state()?.version();
     with_operation(&table.log_store(), |log_store| async move {
         create_checkpoint_for(version, log_store.as_ref()).await
     })
@@ -87,7 +87,7 @@ pub async fn create_checkpoint(table: &DeltaTable) -> DeltaResult<()> {
 ///
 /// The cleanup runs inside its own operation scope, see [`create_checkpoint`].
 pub async fn cleanup_metadata(table: &DeltaTable) -> DeltaResult<usize> {
-    let snapshot = table.snapshot()?;
+    let snapshot = table.state()?;
     let version = snapshot.version();
     let log_retention_timestamp = Utc::now().timestamp_millis()
         - snapshot.table_config().log_retention_duration().as_millis() as i64;
@@ -106,7 +106,7 @@ pub async fn create_checkpoint_from_table_url_and_cleanup(
     cleanup: Option<bool>,
 ) -> DeltaResult<()> {
     let table = open_table_with_version(table_url, version).await?;
-    let snapshot = table.snapshot()?;
+    let snapshot = table.state()?;
 
     let catalog_managed = table.log_store().is_catalog_managed();
     if catalog_managed && cleanup == Some(true) {
@@ -374,7 +374,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(table.version(), Some(0));
-        assert_eq!(table.snapshot().unwrap().schema().as_ref(), &table_schema);
+        assert_eq!(table.state().unwrap().schema().as_ref(), &table_schema);
         let res = create_checkpoint_for(0, table.log_store.as_ref()).await;
         assert!(res.is_ok());
 
@@ -438,7 +438,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(table.version(), Some(0));
-        assert_eq!(table.snapshot().unwrap().schema().as_ref(), &table_schema);
+        assert_eq!(table.state().unwrap().schema().as_ref(), &table_schema);
         match create_checkpoint_for(1, table.log_store.as_ref()).await {
             Ok(_) => {
                 /*
@@ -513,7 +513,7 @@ mod tests {
                 .await
                 .unwrap();
             assert_eq!(table.version(), Some(0));
-            assert_eq!(table.snapshot().unwrap().schema().as_ref(), &table_schema);
+            assert_eq!(table.state().unwrap().schema().as_ref(), &table_schema);
 
             let part_cols: Vec<String> = vec![];
             let metadata =
@@ -595,7 +595,7 @@ mod tests {
             let log_retention_timestamp = (Utc::now().timestamp_millis()
                 + Duration::days(31).num_milliseconds())
                 - table
-                    .snapshot()
+                    .state()
                     .unwrap()
                     .table_config()
                     .log_retention_duration()
@@ -623,7 +623,7 @@ mod tests {
             let log_retention_timestamp = (Utc::now().timestamp_millis()
                 + Duration::days(32).num_milliseconds())
                 - table
-                    .snapshot()
+                    .state()
                     .unwrap()
                     .table_config()
                     .log_retention_duration()
@@ -745,7 +745,7 @@ mod tests {
                 "Expected {count} transactions"
             );
             let pre_checkpoint_actions: Vec<_> = table
-                .snapshot()?
+                .state()?
                 .snapshot()
                 .file_views(&table.log_store, None)
                 .try_collect()
@@ -766,7 +766,7 @@ mod tests {
             );
 
             let post_checkpoint_actions: Vec<_> = table
-                .snapshot()?
+                .state()?
                 .snapshot()
                 .file_views(&table.log_store, None)
                 .try_collect()

@@ -1287,7 +1287,7 @@ mod tests {
         table.load().await?;
 
         let provider = crate::delta_datafusion::table_provider::next::DeltaScan::new(
-            table.snapshot()?.snapshot().clone(),
+            table.state()?.snapshot().clone(),
             DeltaScanConfig::default().with_schema(
                 crate::delta_datafusion::table_provider::next::test_multi_partitioned_override_schema(),
             ),
@@ -1815,7 +1815,7 @@ mod tests {
 
         // for scans with predicates, we gather full statistics
         let predicates = table
-            .snapshot()?
+            .state()?
             .schema()
             .field_names()
             .map(|c| col(c).is_not_null())
@@ -1854,7 +1854,7 @@ mod tests {
 
         // for scans with predicates, we gather full statistics
         let predicates = table
-            .snapshot()?
+            .state()?
             .schema()
             .field_names()
             .map(|c| col(c).is_not_null())
@@ -1885,7 +1885,7 @@ mod tests {
 
         // for scans with predicates, we gather full statistics
         let predicates = table
-            .snapshot()?
+            .state()?
             .schema()
             .field_names()
             .map(|c| col(c).is_not_null())
@@ -3985,7 +3985,7 @@ mod tests {
         let mut table = open_fs_path("../test/tests/data/multi_partitioned");
         table.load().await?;
         let provider = crate::delta_datafusion::table_provider::next::DeltaScan::new(
-            table.snapshot()?.snapshot().clone(),
+            table.state()?.snapshot().clone(),
             DeltaScanConfig::default().with_schema(
                 crate::delta_datafusion::table_provider::next::test_multi_partitioned_override_schema(),
             ),

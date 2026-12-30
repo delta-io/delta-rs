@@ -163,7 +163,7 @@ async fn column_mapping_drop_column_is_metadata_only() -> TestResult {
     let (_temp_dir, table_path, table) = copied_column_mapping_table().await?;
     let before = collect_data_files(&table_path)?;
     let max_column_id_before = table
-        .snapshot()?
+        .state()?
         .metadata()
         .configuration()
         .get("delta.columnMapping.maxColumnId")
@@ -180,7 +180,7 @@ async fn column_mapping_drop_column_is_metadata_only() -> TestResult {
     );
 
     // The dropped field is gone and the survivor keeps its original physical name.
-    let schema = table.snapshot()?.schema();
+    let schema = table.state()?.schema();
     assert!(
         schema.field("Super Name").is_none(),
         "dropped column should be absent from the logical schema"
@@ -197,7 +197,7 @@ async fn column_mapping_drop_column_is_metadata_only() -> TestResult {
     // Column id 2 is now unused, but the high-water mark must not be lowered or reused.
     assert_eq!(
         table
-            .snapshot()?
+            .state()?
             .metadata()
             .configuration()
             .get("delta.columnMapping.maxColumnId")
@@ -283,7 +283,7 @@ async fn column_mapping_schema_evolution_rejected() -> TestResult {
 async fn column_mapping_guardrails_legacy_writers_reject() -> TestResult {
     let (_temp_dir, table_path, table) = copied_column_mapping_table().await?;
     let table_url = Url::from_directory_path(table_path.canonicalize()?).unwrap();
-    let arrow_schema = table.snapshot()?.snapshot().arrow_schema();
+    let arrow_schema = table.state()?.snapshot().arrow_schema();
 
     let err = RecordBatchWriter::for_table(&table)
         .expect_err("record batch writer should reject column-mapped tables");
@@ -622,7 +622,7 @@ async fn column_mapping_create_assigns_metadata() -> TestResult {
         .with_configuration([("delta.columnMapping.mode", Some("name"))])
         .await?;
 
-    let snapshot = table.snapshot()?;
+    let snapshot = table.state()?;
     assert_eq!(snapshot.protocol().min_reader_version(), 2);
     assert_eq!(snapshot.protocol().min_writer_version(), 5);
 
@@ -701,7 +701,7 @@ async fn column_mapping_create_write_read_roundtrip() -> TestResult {
         .map(|field| field.name().to_string())
         .collect();
         // The on-disk parquet columns are exactly the physical names the create assigned
-        let snapshot = table.snapshot()?;
+        let snapshot = table.state()?;
         let schema = snapshot.schema();
         let physical_names: Vec<String> = schema
             .fields()

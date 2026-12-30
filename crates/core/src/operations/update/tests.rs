@@ -719,7 +719,7 @@ async fn test_update_struct_field_safe_cast() {
 async fn test_update_struct_field_with_not_null_sibling() {
     for safe_cast in [false, true] {
         let table = not_null_field_table().await;
-        let schema = table.snapshot().unwrap().schema();
+        let schema = table.state().unwrap().schema();
         let (table, _) = table
             .update()
             .with_safe_cast(safe_cast)
@@ -738,7 +738,7 @@ async fn test_update_struct_field_with_not_null_sibling() {
         ];
         let actual = get_data(&table).await;
         assert_batches_sorted_eq!(&expected, &actual);
-        assert_eq!(table.snapshot().unwrap().schema(), schema);
+        assert_eq!(table.state().unwrap().schema(), schema);
     }
 }
 

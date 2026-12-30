@@ -1053,7 +1053,7 @@ mod tests {
             let mut table = crate::open_table(table_uri).await.unwrap();
             table.load().await.unwrap();
 
-            let snapshot = table.snapshot().unwrap().snapshot();
+            let snapshot = table.state().unwrap().snapshot();
             let files: Vec<_> = snapshot
                 .file_views(&table.log_store, None)
                 .try_collect()

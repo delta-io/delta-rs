@@ -894,7 +894,7 @@ async fn test_optimize_execute_reads_and_writes_through_given_log_store()
     let plan = create_merge_plan(
         &tracked_table.log_store(),
         OptimizeType::Compact,
-        tracked_table.snapshot()?.snapshot(),
+        tracked_table.state()?.snapshot(),
         &[],
         Some(NonZeroU64::new(1_000_000).unwrap()),
         DeltaWriterProperties::default()
@@ -907,7 +907,7 @@ async fn test_optimize_execute_reads_and_writes_through_given_log_store()
     let metrics = plan
         .execute(
             tracked_table.log_store(),
-            tracked_table.snapshot()?.snapshot(),
+            tracked_table.state()?.snapshot(),
             1,
             None,
             CommitProperties::default(),
@@ -1040,7 +1040,7 @@ async fn test_conflict_for_remove_actions() -> Result<(), Box<dyn Error>> {
     let plan = create_merge_plan(
         &dt.log_store(),
         OptimizeType::Compact,
-        dt.snapshot()?.snapshot(),
+        dt.state()?.snapshot(),
         &filter,
         None,
         DeltaWriterProperties::default()
@@ -1064,13 +1064,13 @@ async fn test_conflict_for_remove_actions() -> Result<(), Box<dyn Error>> {
     let operation = DeltaOperation::Delete { predicate: None };
     CommitBuilder::default()
         .with_actions(vec![Action::Remove(remove)])
-        .build(Some(other_dt.snapshot()?), other_dt.log_store(), operation)
+        .build(Some(other_dt.state()?), other_dt.log_store(), operation)
         .await?;
 
     let maybe_metrics = plan
         .execute(
             dt.log_store(),
-            dt.snapshot()?.snapshot(),
+            dt.state()?.snapshot(),
             1,
             None,
             CommitProperties::default(),
@@ -1112,7 +1112,7 @@ async fn test_no_conflict_for_append_actions() -> Result<(), Box<dyn Error>> {
     let plan = create_merge_plan(
         &dt.log_store(),
         OptimizeType::Compact,
-        dt.snapshot()?.snapshot(),
+        dt.state()?.snapshot(),
         &filter,
         None,
         DeltaWriterProperties::default()
@@ -1135,7 +1135,7 @@ async fn test_no_conflict_for_append_actions() -> Result<(), Box<dyn Error>> {
     let metrics = plan
         .execute(
             dt.log_store(),
-            dt.snapshot()?.snapshot(),
+            dt.state()?.snapshot(),
             1,
             None,
             CommitProperties::default(),
@@ -1185,7 +1185,7 @@ async fn test_no_conflict_for_remove_actions_in_other_partition() -> Result<(), 
     let plan = create_merge_plan(
         &dt.log_store(),
         OptimizeType::Compact,
-        dt.snapshot()?.snapshot(),
+        dt.state()?.snapshot(),
         &filter,
         None,
         DeltaWriterProperties::default()
@@ -1205,7 +1205,7 @@ async fn test_no_conflict_for_remove_actions_in_other_partition() -> Result<(), 
     let metrics = plan
         .execute(
             dt.log_store(),
-            dt.snapshot()?.snapshot(),
+            dt.state()?.snapshot(),
             1,
             None,
             CommitProperties::default(),
@@ -1256,7 +1256,7 @@ async fn test_conflict_for_remove_actions_with_commit_interval() -> Result<(), B
     let plan = create_merge_plan(
         &dt.log_store(),
         OptimizeType::Compact,
-        dt.snapshot()?.snapshot(),
+        dt.state()?.snapshot(),
         &[],
         Some(target_size),
         DeltaWriterProperties::default()
@@ -1274,7 +1274,7 @@ async fn test_conflict_for_remove_actions_with_commit_interval() -> Result<(), B
     let result = plan
         .execute(
             dt.log_store(),
-            dt.snapshot()?.snapshot(),
+            dt.state()?.snapshot(),
             1,
             Some(Duration::from_secs(0)),
             CommitProperties::default(),
@@ -1316,7 +1316,7 @@ async fn test_zorder_conflict_for_remove_actions() -> Result<(), Box<dyn Error>>
     let plan = create_merge_plan(
         &dt.log_store(),
         OptimizeType::ZOrder(vec!["x".to_string()]),
-        dt.snapshot()?.snapshot(),
+        dt.state()?.snapshot(),
         &[],
         None,
         DeltaWriterProperties::default()
@@ -1333,7 +1333,7 @@ async fn test_zorder_conflict_for_remove_actions() -> Result<(), Box<dyn Error>>
     let result = plan
         .execute(
             dt.log_store(),
-            dt.snapshot()?.snapshot(),
+            dt.state()?.snapshot(),
             1,
             None,
             CommitProperties::default(),
@@ -1378,7 +1378,7 @@ async fn test_commit_interval() -> Result<(), Box<dyn Error>> {
     let plan = create_merge_plan(
         &dt.log_store(),
         OptimizeType::Compact,
-        dt.snapshot()?.snapshot(),
+        dt.state()?.snapshot(),
         &[],
         None,
         DeltaWriterProperties::default()
@@ -1390,7 +1390,7 @@ async fn test_commit_interval() -> Result<(), Box<dyn Error>> {
     let metrics = plan
         .execute(
             dt.log_store(),
-            dt.snapshot()?.snapshot(),
+            dt.state()?.snapshot(),
             1,
             Some(Duration::from_secs(0)), // this will cause as many commits as num_files_added
             CommitProperties::default(),
@@ -2695,7 +2695,7 @@ async fn test_optimize_spark_written_nullable_nested_field() -> Result<(), Box<d
         CommitBuilder::default()
             .with_actions(vec![Action::Add(add)])
             .build(
-                Some(table.snapshot()?),
+                Some(table.state()?),
                 table.log_store(),
                 DeltaOperation::Write {
                     mode: deltalake_core::protocol::SaveMode::Append,

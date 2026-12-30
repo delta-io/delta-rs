@@ -831,7 +831,7 @@ mod tests {
             .await
             .expect("failed to make a version 4 table with EnableChangeDataFeed");
         let eager_5 = table
-            .snapshot()
+            .state()
             .expect("Failed to get snapshot from test table");
         assert!(checker_5.can_write_to(eager_5).is_ok());
     }

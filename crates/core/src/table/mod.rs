@@ -389,12 +389,10 @@ impl DeltaTable {
     ///
     /// Returns [`NotInitialized`](DeltaTableError::NotInitialized) if the table has not been initialized.
     pub async fn eager_snapshot(&self) -> DeltaResult<EagerSnapshot> {
-        self.snapshot()?
-            .eager_snapshot(self.log_store.as_ref())
-            .await
+        self.state()?.eager_snapshot(self.log_store.as_ref()).await
     }
 
-    /// Returns the currently loaded state snapshot.
+    /// Returns the currently loaded table state.
     ///
     /// This method provides access to the currently loaded state of the Delta table.
     ///
@@ -405,7 +403,7 @@ impl DeltaTable {
     /// ## Errors
     ///
     /// Returns [`NotInitialized`](DeltaTableError::NotInitialized) if the table has not been initialized.
-    pub fn snapshot(&self) -> DeltaResult<&DeltaTableState> {
+    pub fn state(&self) -> DeltaResult<&DeltaTableState> {
         self.state.as_ref().ok_or(DeltaTableError::NotInitialized)
     }
 
@@ -588,7 +586,7 @@ mod tests {
         assert_eq!(actual.version(), Some(1));
         assert_eq!(
             actual
-                .snapshot()
+                .state()
                 .unwrap()
                 .snapshot()
                 .try_materialized_log_data()
@@ -607,11 +605,11 @@ mod tests {
         use arrow_array::{Int32Array, RecordBatch, StringArray};
 
         fn holds_active_files(table: &DeltaTable) -> bool {
-            let state = table.snapshot().unwrap();
+            let state = table.state().unwrap();
             state.snapshot().has_materialized_files_for_test()
         }
         fn batch(table: &DeltaTable) -> RecordBatch {
-            let schema = table.snapshot().unwrap().snapshot().arrow_schema();
+            let schema = table.state().unwrap().snapshot().arrow_schema();
             RecordBatch::try_new(
                 schema,
                 vec![

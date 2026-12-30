@@ -2974,7 +2974,7 @@ mod tests {
             "| D  | 100   | 2021-02-02 |",
             "+----+-------+------------+",
         ];
-        let schema = table.snapshot().unwrap().schema();
+        let schema = table.state().unwrap().schema();
         let id_field = schema.field("id").unwrap();
         assert!(!id_field.is_nullable());
         let actual = get_data(&table).await;
@@ -3301,7 +3301,7 @@ mod tests {
 
         let target_provider = provider_as_source(
             DeltaScanNext::builder()
-                .with_snapshot(table.snapshot().unwrap().snapshot().clone())
+                .with_snapshot(table.state().unwrap().snapshot().clone())
                 .with_log_store(table.log_store.clone())
                 .with_session(state.clone().into())
                 .with_file_column(PATH_COLUMN)
@@ -3346,7 +3346,7 @@ mod tests {
 
         let target_provider = provider_as_source(
             DeltaScanNext::builder()
-                .with_snapshot(table.snapshot().unwrap().snapshot().clone())
+                .with_snapshot(table.state().unwrap().snapshot().clone())
                 .with_log_store(table.log_store.clone())
                 .with_session(state.clone().into())
                 .with_file_column(PATH_COLUMN)
@@ -3426,7 +3426,7 @@ mod tests {
         );
 
         let table_for_query =
-            DeltaTable::new_with_state(table.log_store.clone(), table.snapshot().unwrap().clone());
+            DeltaTable::new_with_state(table.log_store.clone(), table.state().unwrap().clone());
         let ctx = SessionContext::new();
         table_for_query
             .update_datafusion_session(&ctx.state())
@@ -4020,7 +4020,7 @@ mod tests {
             .await
             .unwrap();
         let file_column_name = resolve_file_column_name(
-            table.snapshot().unwrap().snapshot().input_schema().as_ref(),
+            table.state().unwrap().snapshot().input_schema().as_ref(),
             None,
         )
         .unwrap();
@@ -4084,7 +4084,7 @@ mod tests {
         );
         let target_file_column = resolve_file_column_name(
             target_table
-                .snapshot()
+                .state()
                 .unwrap()
                 .snapshot()
                 .input_schema()
@@ -4341,13 +4341,7 @@ mod tests {
             .unwrap();
 
         // Verify initial schema nullability
-        let initial_fields: Vec<_> = table
-            .snapshot()
-            .unwrap()
-            .schema()
-            .fields()
-            .cloned()
-            .collect();
+        let initial_fields: Vec<_> = table.state().unwrap().schema().fields().cloned().collect();
         assert!(
             !initial_fields[0].is_nullable(),
             "id should be non-nullable"
@@ -4399,7 +4393,7 @@ mod tests {
             .unwrap();
 
         // Verify schema nullability is preserved after merge
-        let schema = merged_table.snapshot().unwrap().schema();
+        let schema = merged_table.state().unwrap().schema();
         let final_fields: Vec<_> = schema.fields().collect();
         assert!(
             !final_fields[0].is_nullable(),
@@ -4487,8 +4481,8 @@ mod tests {
         );
 
         assert_eq!(
-            table.snapshot().unwrap().schema(),
-            after_table.snapshot().unwrap().schema()
+            table.state().unwrap().schema(),
+            after_table.state().unwrap().schema()
         );
 
         assert_latest_commit_has_metadata_action(&after_table, false).await;
@@ -4544,8 +4538,8 @@ mod tests {
             .unwrap();
 
         assert_eq!(
-            before_table.snapshot().unwrap().schema(),
-            after_table.snapshot().unwrap().schema()
+            before_table.state().unwrap().schema(),
+            after_table.state().unwrap().schema()
         );
 
         assert_latest_commit_has_metadata_action(&after_table, false).await;
@@ -4958,7 +4952,7 @@ mod tests {
         let expected_schema_struct: StructType = Arc::clone(&schema).try_into_kernel().unwrap();
         assert_eq!(
             &expected_schema_struct,
-            table.snapshot().unwrap().schema().as_ref()
+            table.state().unwrap().schema().as_ref()
         );
         assert_batches_sorted_eq!(&expected, &actual);
     }
@@ -5030,7 +5024,7 @@ mod tests {
         let expected_schema_struct: StructType = Arc::clone(&schema).try_into_kernel().unwrap();
         assert_eq!(
             &expected_schema_struct,
-            table.snapshot().unwrap().schema().as_ref()
+            table.state().unwrap().schema().as_ref()
         );
         assert_batches_sorted_eq!(&expected, &actual);
     }
@@ -5102,7 +5096,7 @@ mod tests {
         let expected_schema_struct: StructType = Arc::clone(&schema).try_into_kernel().unwrap();
         assert_eq!(
             &expected_schema_struct,
-            table.snapshot().unwrap().schema().as_ref()
+            table.state().unwrap().schema().as_ref()
         );
         assert_batches_sorted_eq!(&expected, &actual);
     }
@@ -5172,7 +5166,7 @@ mod tests {
         let expected_schema_struct: StructType = Arc::clone(&schema).try_into_kernel().unwrap();
         assert_eq!(
             &expected_schema_struct,
-            table.snapshot().unwrap().schema().as_ref()
+            table.state().unwrap().schema().as_ref()
         );
         assert_batches_sorted_eq!(&expected, &actual);
     }
@@ -5528,7 +5522,7 @@ mod tests {
 
         for safe_cast in [false, true] {
             let table = not_null_field_table().await;
-            let schema = table.snapshot().unwrap().schema();
+            let schema = table.state().unwrap().schema();
             let (table, _) = table
                 .merge(source(), "t.id = src.id")
                 .with_source_alias("src")
@@ -5551,7 +5545,7 @@ mod tests {
             ];
             let actual = get_data(&table).await;
             assert_batches_sorted_eq!(&expected, &actual);
-            assert_eq!(table.snapshot().unwrap().schema(), schema);
+            assert_eq!(table.state().unwrap().schema(), schema);
         }
 
         // In row 2 `s` is NULL. The update builds the struct, so the NOT NULL field `s.a` needs
@@ -6291,7 +6285,7 @@ mod tests {
         #[case] other_column: Option<ArrayRef>,
     ) {
         let (table, _) = setup().await;
-        let table_schema = table.snapshot().unwrap().schema();
+        let table_schema = table.state().unwrap().schema();
 
         let mut columns: Vec<(&str, ArrayRef)> = vec![
             (
@@ -6331,7 +6325,7 @@ mod tests {
         ];
         let actual = get_data(&table).await;
         assert_batches_sorted_eq!(&expected, &actual);
-        assert_eq!(table.snapshot().unwrap().schema(), table_schema);
+        assert_eq!(table.state().unwrap().schema(), table_schema);
     }
 
     #[tokio::test]
@@ -7500,7 +7494,7 @@ mod tests {
         let expected_schema_struct: StructType = schema.as_ref().try_into_kernel().unwrap();
         assert_eq!(
             &expected_schema_struct,
-            table.snapshot().unwrap().schema().as_ref()
+            table.state().unwrap().schema().as_ref()
         );
         assert_batches_sorted_eq!(&expected, &actual);
     }
@@ -8336,7 +8330,7 @@ mod tests {
         let expected_schema_struct: StructType = source_schema.try_into_kernel().unwrap();
         assert_eq!(
             &expected_schema_struct,
-            table.snapshot().unwrap().schema().as_ref()
+            table.state().unwrap().schema().as_ref()
         );
         assert_batches_sorted_eq!(&expected, &actual);
 

@@ -1926,7 +1926,7 @@ mod tests {
         let (table, _) = crate::test_utils::catalog_managed::open(dir.path(), false).await;
 
         CommitBuilder::default()
-            .build(Some(table.snapshot().unwrap()), table.log_store(), append())
+            .build(Some(table.state().unwrap()), table.log_store(), append())
             .await
             .unwrap();
 
@@ -1953,7 +1953,7 @@ mod tests {
 
         let finalized =
             CommitBuilder::from(CommitProperties::default().with_create_checkpoint(true))
-                .build(Some(table.snapshot().unwrap()), store, append())
+                .build(Some(table.state().unwrap()), store, append())
                 .await
                 .expect("a failed publish/checkpoint must not fail a ratified commit");
         assert_eq!(finalized.version(), 3);
@@ -1972,7 +1972,7 @@ mod tests {
         store.fail_catalog_tail.store(true, Ordering::SeqCst);
 
         let err = CommitBuilder::default()
-            .build(Some(table.snapshot().unwrap()), store, append())
+            .build(Some(table.state().unwrap()), store, append())
             .await
             .expect_err("stale state must not be returned as a finalized commit");
         let msg = err.to_string();

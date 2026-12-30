@@ -200,7 +200,7 @@ mod tests {
 
         assert!(
             &result
-                .snapshot()
+                .state()
                 .unwrap()
                 .protocol()
                 .writer_features()
@@ -215,7 +215,7 @@ mod tests {
             .await
             .unwrap();
 
-        let current_protocol = &result.snapshot().unwrap().protocol().clone();
+        let current_protocol = &result.state().unwrap().protocol().clone();
         assert!(
             &current_protocol
                 .writer_features()

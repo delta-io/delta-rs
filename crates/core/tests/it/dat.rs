@@ -108,7 +108,7 @@ async fn check(spec: SnapshotSpec, table_root: Url) -> Result<(), String> {
     let table = load_table(&table_root, &spec.at).await;
     match (table, &spec.expected) {
         (Ok(table), Some(expected)) => {
-            let snapshot = table.snapshot().map_err(|err| err.to_string())?;
+            let snapshot = table.state().map_err(|err| err.to_string())?;
             if sorted(snapshot.protocol()) != sorted(&expected.protocol) {
                 return Err(format!(
                     "protocol {:?}, expected {:?}",

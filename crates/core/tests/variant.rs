@@ -56,7 +56,7 @@ async fn test_load_spark_variant_checkpoint_table() {
         .await
         .expect("Failed to load Spark variant fixture");
 
-    let snapshot = table.snapshot().expect("snapshot should be loaded");
+    let snapshot = table.state().expect("snapshot should be loaded");
     assert_eq!(snapshot.version(), 2);
     assert_eq!(snapshot.protocol().min_reader_version(), 3);
     assert!(
@@ -88,7 +88,7 @@ async fn test_load_spark_variant_stable_feature_checkpoint_table() {
         .await
         .expect("Failed to load Spark stable variant fixture");
 
-    let snapshot = table.snapshot().expect("snapshot should be loaded");
+    let snapshot = table.state().expect("snapshot should be loaded");
     assert_eq!(snapshot.version(), 1);
     assert_eq!(snapshot.protocol().min_reader_version(), 3);
     assert!(
@@ -158,7 +158,7 @@ async fn test_write_variant_data_end_to_end() -> Result<()> {
         .with_save_mode(SaveMode::Append)
         .await?;
 
-    let protocol = table.snapshot().unwrap().protocol();
+    let protocol = table.state().unwrap().protocol();
     assert!(
         protocol
             .reader_features()

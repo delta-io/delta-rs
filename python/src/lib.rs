@@ -358,7 +358,7 @@ impl RawDeltaTable {
 
     fn cloned_state(&self) -> PyResult<Arc<Snapshot>> {
         self.with_table(|t| {
-            t.snapshot()
+            t.state()
                 .map(|snapshot| snapshot.snapshot())
                 .cloned()
                 .map_err(PythonError::from)
@@ -393,7 +393,7 @@ impl RawDeltaTable {
     }
 
     fn snapshot_schema(&self) -> PyResult<delta_kernel::schema::SchemaRef> {
-        self.with_table(|t| Ok(t.snapshot().map_err(PythonError::from)?.schema().clone()))
+        self.with_table(|t| Ok(t.state().map_err(PythonError::from)?.schema().clone()))
     }
 
     /// Clone the table handle, so that a read of the log does not hold the table lock.
@@ -424,7 +424,7 @@ impl RawDeltaTable {
         match self._table.lock() {
             Ok(table) => {
                 let state = table
-                    .snapshot()
+                    .state()
                     .map(|snapshot| snapshot.snapshot())
                     .cloned()
                     .map_err(PythonError::from)
@@ -531,10 +531,7 @@ impl RawDeltaTable {
 
     pub fn metadata(&self) -> PyResult<RawDeltaTableMetaData> {
         let metadata = self.with_table(|t| {
-            let snapshot = t
-                .snapshot()
-                .map_err(PythonError::from)
-                .map_err(PyErr::from)?;
+            let snapshot = t.state().map_err(PythonError::from).map_err(PyErr::from)?;
             Ok(snapshot.metadata().clone())
         })?;
         Ok(RawDeltaTableMetaData {
@@ -550,10 +547,7 @@ impl RawDeltaTable {
 
     pub fn protocol_versions(&self) -> PyResult<(i32, i32, Option<StringVec>, Option<StringVec>)> {
         let table_protocol = self.with_table(|t| {
-            let snapshot = t
-                .snapshot()
-                .map_err(PythonError::from)
-                .map_err(PyErr::from)?;
+            let snapshot = t.state().map_err(PythonError::from).map_err(PyErr::from)?;
             Ok(snapshot.protocol().clone())
         })?;
         Ok((
@@ -620,7 +614,7 @@ impl RawDeltaTable {
     fn get_num_index_cols(&self) -> PyResult<i32> {
         self.with_table(|t| {
             let n_cols = t
-                .snapshot()
+                .state()
                 .map_err(PythonError::from)?
                 .config()
                 .num_indexed_cols();
@@ -633,7 +627,7 @@ impl RawDeltaTable {
 
     fn get_stats_columns(&self) -> PyResult<Option<Vec<String>>> {
         self.with_table(|t| {
-            Ok(t.snapshot()
+            Ok(t.state()
                 .map_err(PythonError::from)?
                 .config()
                 .data_skipping_stats_columns
@@ -728,10 +722,7 @@ impl RawDeltaTable {
     #[getter]
     pub fn schema<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
         let schema = self.with_table(|t| {
-            let snapshot = t
-                .snapshot()
-                .map_err(PythonError::from)
-                .map_err(PyErr::from)?;
+            let snapshot = t.state().map_err(PythonError::from).map_err(PyErr::from)?;
             Ok(snapshot.schema().clone())
         })?;
         schema_to_pyobject(schema, py)
@@ -1632,17 +1623,11 @@ impl RawDeltaTable {
         py: Python<'py>,
     ) -> PyResult<Bound<'py, PyFrozenSet>> {
         let schema = self.with_table(|t| {
-            let snapshot = t
-                .snapshot()
-                .map_err(PythonError::from)
-                .map_err(PyErr::from)?;
+            let snapshot = t.state().map_err(PythonError::from).map_err(PyErr::from)?;
             Ok(snapshot.schema().clone())
         })?;
         let metadata = self.with_table(|t| {
-            let snapshot = t
-                .snapshot()
-                .map_err(PythonError::from)
-                .map_err(PyErr::from)?;
+            let snapshot = t.state().map_err(PythonError::from).map_err(PyErr::from)?;
             Ok(snapshot.metadata().clone())
         })?;
         let column_names: HashSet<&str> =
@@ -1754,7 +1739,7 @@ impl RawDeltaTable {
             let mode = mode.parse().map_err(PythonError::from)?;
 
             let existing_schema = self.with_table(|t| {
-                let snapshot = t.snapshot().map_err(PythonError::from)?;
+                let snapshot = t.state().map_err(PythonError::from)?;
                 Ok(snapshot.schema().clone())
             })?;
 
@@ -1820,7 +1805,7 @@ impl RawDeltaTable {
                     if &schema != existing_schema.as_ref() {
                         let mut metadata = self.with_table(|t| {
                             let snapshot = t
-                                .snapshot()
+                                .state()
                                 .map_err(PythonError::from)
                                 .map_err(PyErr::from)?;
                             Ok(snapshot.metadata().clone())
@@ -2161,7 +2146,7 @@ impl RawDeltaTable {
             // NOTE: this will simplify once we have moved logstore onto state.
             let log_store = self.log_store()?;
             let snapshot =
-                self.with_table(|t| Ok(t.snapshot().map_err(PythonError::from)?.clone()))?;
+                self.with_table(|t| Ok(t.state().map_err(PythonError::from)?.clone()))?;
             rt().block_on(snapshot.transaction_version(log_store.as_ref(), app_id))
                 .map_err(PythonError::from)
                 .map_err(PyErr::from)
@@ -2360,11 +2345,7 @@ Install datafusion=={required}.* (matching major) to use DataFusion SessionConte
         let object_store = log_store.root_object_store();
 
         let config = DeltaScanConfig::new().with_wrap_partition_values(false);
-        let snapshot = table
-            .snapshot()
-            .map_err(PythonError::from)?
-            .snapshot()
-            .clone();
+        let snapshot = table.state().map_err(PythonError::from)?.snapshot().clone();
         let scan = DeltaScanNext::new(snapshot, config).map_err(PythonError::from)?;
         let tokio_scan = Arc::new(
             TokioDeltaScan::new(scan, handle.clone())

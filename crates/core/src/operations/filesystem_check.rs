@@ -320,7 +320,7 @@ mod tests {
             .with_configuration_property(TableProperty::EnableDeletionVectors, Some("true"))
             .with_actions([Action::Add(source_add.clone())])
             .await?;
-        let snapshot = table.snapshot().unwrap();
+        let snapshot = table.state().unwrap();
         let protocol = snapshot.protocol();
         assert_eq!(
             protocol.min_writer_version(),
@@ -344,7 +344,7 @@ mod tests {
             .expect("Failed to run filesystem check");
 
         assert_eq!(metrics.files_removed, vec![source_add.path]);
-        let version = table.snapshot()?.version();
+        let version = table.state()?.version();
         let commit = log_store
             .read_commit_entry(version)
             .await?
@@ -364,7 +364,7 @@ mod tests {
         );
 
         let active_files: Vec<_> = table
-            .snapshot()?
+            .state()?
             .snapshot()
             .active_adds(
                 log_store.as_ref(),
@@ -411,7 +411,7 @@ mod tests {
     -> DeltaResult<()> {
         for &(physical_path, wire_path) in FSCK_PATH_CASES {
             let table = fsck_path_table(physical_path, wire_path).await?;
-            let version = table.snapshot()?.version();
+            let version = table.state()?.version();
             // Use parse to preserve literal percent signs in the object path.
             table
                 .object_store()
@@ -427,7 +427,7 @@ mod tests {
                 metrics.files_removed.is_empty(),
                 "{physical_path}: {metrics:?}"
             );
-            assert_eq!(table.snapshot()?.version(), version);
+            assert_eq!(table.state()?.version(), version);
         }
         Ok(())
     }
@@ -437,18 +437,18 @@ mod tests {
     {
         for &(physical_path, wire_path) in FSCK_PATH_CASES {
             let table = fsck_path_table(physical_path, wire_path).await?;
-            let version = table.snapshot()?.version();
+            let version = table.state()?.version();
             let log_store = table.log_store();
 
             let (table, metrics) = table.filesystem_check().with_dry_run(true).await?;
             assert!(metrics.dry_run);
             assert_eq!(metrics.files_removed, vec![physical_path]);
-            assert_eq!(table.snapshot()?.version(), version);
+            assert_eq!(table.state()?.version(), version);
 
             let (table, metrics) = table.filesystem_check().await?;
             assert!(!metrics.dry_run);
             assert_eq!(metrics.files_removed, vec![physical_path]);
-            assert_eq!(table.snapshot()?.version(), version + 1);
+            assert_eq!(table.state()?.version(), version + 1);
 
             let snapshot = Snapshot::try_new(log_store.as_ref(), None).await?;
             let active_files: Vec<_> = snapshot

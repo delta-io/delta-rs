@@ -161,11 +161,11 @@ mod tests {
             .with_columns([non_null_id_field(), nullable_value_field()])
             .await?;
 
-        assert!(!table.snapshot()?.schema().field("id").unwrap().nullable);
+        assert!(!table.state()?.schema().field("id").unwrap().nullable);
 
         let table = table.drop_column_not_null().with_column("id").await?;
 
-        let schema = table.snapshot()?.schema();
+        let schema = table.state()?.schema();
         assert!(
             schema.field("id").unwrap().nullable,
             "id should be nullable after dropping NOT NULL"

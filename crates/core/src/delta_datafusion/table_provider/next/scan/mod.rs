@@ -2163,7 +2163,7 @@ mod tests {
                 ..Default::default()
             })])
             .build(
-                Some(table.snapshot()?),
+                Some(table.state()?),
                 log_store.clone(),
                 crate::protocol::DeltaOperation::Write {
                     mode: crate::protocol::SaveMode::Append,

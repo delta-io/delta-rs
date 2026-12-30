@@ -100,7 +100,7 @@ async fn test_restore_by_version() -> Result<(), Box<dyn Error>> {
     let result = table.restore().with_version_to_restore(1).await?;
     assert_eq!(result.1.num_restored_file, 1);
     assert_eq!(result.1.num_removed_file, 2);
-    assert_eq!(result.0.snapshot()?.version(), 4);
+    assert_eq!(result.0.state()?.version(), 4);
 
     let mut table = DeltaTable::try_from_url(ensure_table_uri(table_uri).unwrap())
         .await
@@ -143,7 +143,7 @@ async fn test_restore_by_datetime() -> Result<(), Box<dyn Error>> {
     let result = table.restore().with_datetime_to_restore(datetime).await?;
     assert_eq!(result.1.num_restored_file, 1);
     assert_eq!(result.1.num_removed_file, 2);
-    assert_eq!(result.0.snapshot()?.version(), 4);
+    assert_eq!(result.0.state()?.version(), 4);
     Ok(())
 }
 
@@ -187,7 +187,7 @@ async fn test_restore_file_missing() -> Result<(), Box<dyn Error>> {
 
     for file in context
         .table
-        .snapshot()?
+        .state()?
         .all_tombstones(&context.table.log_store())
         .try_collect::<Vec<_>>()
         .await?
@@ -214,7 +214,7 @@ async fn test_restore_allow_file_missing() -> Result<(), Box<dyn Error>> {
 
     for file in context
         .table
-        .snapshot()?
+        .state()?
         .all_tombstones(&context.table.log_store())
         .try_collect::<Vec<_>>()
         .await?

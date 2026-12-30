@@ -341,7 +341,7 @@ pub mod tests {
 
         let table = set_column_mapping_mode(table, "name").await?;
 
-        let snapshot = table.snapshot()?;
+        let snapshot = table.state()?;
         let configuration = snapshot.metadata().configuration();
         assert_eq!(
             configuration
@@ -383,7 +383,7 @@ pub mod tests {
 
         // The current mode is accepted and leaves the schema as it is.
         let unchanged = set_column_mapping_mode(table.clone(), "name").await?;
-        assert_eq!(unchanged.snapshot()?.schema(), snapshot.schema());
+        assert_eq!(unchanged.state()?.schema(), snapshot.schema());
 
         Ok(())
     }
@@ -403,7 +403,7 @@ pub mod tests {
     ) -> crate::DeltaResult<()> {
         let table = set_column_mapping_mode(table_with(configuration).await?, "name").await?;
 
-        let snapshot = table.snapshot()?;
+        let snapshot = table.state()?;
         let protocol = snapshot.protocol();
         let has_feature = |features: Option<&[TableFeature]>| {
             features.is_some_and(|features| features.contains(&TableFeature::ColumnMapping))

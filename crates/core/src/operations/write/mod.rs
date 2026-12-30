@@ -875,7 +875,7 @@ mod tests {
             .await
             .unwrap();
 
-        let snapshot = table.snapshot().unwrap().snapshot();
+        let snapshot = table.state().unwrap().snapshot();
         assert_eq!(
             snapshot.table_configuration().column_mapping_mode(),
             ColumnMappingMode::Name
@@ -1385,14 +1385,14 @@ mod tests {
             .unwrap();
         table.load().await.unwrap();
         assert_eq!(table.version(), Some(1));
-        let new_schema = table.snapshot().unwrap().metadata().parse_schema().unwrap();
+        let new_schema = table.state().unwrap().metadata().parse_schema().unwrap();
         let fields = new_schema.fields();
         let names = fields.map(|f| f.name()).collect::<Vec<_>>();
         assert_eq!(names, vec!["id", "value", "modified", "inserted_by"]);
 
         // <https://github.com/delta-io/delta-rs/issues/2925>
         let metadata = table
-            .snapshot()
+            .state()
             .expect("Failed to retrieve updated snapshot")
             .metadata();
         assert_ne!(
@@ -1460,12 +1460,12 @@ mod tests {
             .unwrap();
 
         assert_eq!(table.version(), Some(1));
-        let new_schema = table.snapshot().unwrap().metadata().parse_schema().unwrap();
+        let new_schema = table.state().unwrap().metadata().parse_schema().unwrap();
         let fields = new_schema.fields();
         let mut names = fields.map(|f| f.name()).collect::<Vec<_>>();
         names.sort();
         assert_eq!(names, vec!["id", "inserted_by", "modified", "value"]);
-        let part_cols = table.snapshot().unwrap().metadata().partition_columns();
+        let part_cols = table.state().unwrap().metadata().partition_columns();
         assert_eq!(part_cols, ["id".to_string(), "value".to_string()]); // we want to preserve partitions
 
         let write_metrics: WriteMetrics = get_write_metrics(&table).await;
@@ -1511,14 +1511,14 @@ mod tests {
             .await?;
 
         assert_eq!(table.version(), Some(1));
-        let schema = table.snapshot().unwrap().metadata().parse_schema()?;
+        let schema = table.state().unwrap().metadata().parse_schema()?;
         let names = schema
             .fields()
             .map(|field| field.name())
             .collect::<Vec<_>>();
         assert_eq!(names, vec!["id", "value", "modified", "inserted_by"]);
         assert_eq!(
-            table.snapshot().unwrap().metadata().partition_columns(),
+            table.state().unwrap().metadata().partition_columns(),
             &vec!["modified".to_string()]
         );
 
@@ -1637,7 +1637,7 @@ mod tests {
             .await
             .unwrap();
 
-        let schema = table.snapshot().unwrap().metadata().parse_schema().unwrap();
+        let schema = table.state().unwrap().metadata().parse_schema().unwrap();
         let value = schema.field("value").unwrap();
         assert_eq!(
             value.metadata.get("delta.invariants"),
@@ -1712,7 +1712,7 @@ mod tests {
         let table = modified_partitioned_table(&batch).await?;
 
         assert_eq!(
-            table.snapshot().unwrap().metadata().partition_columns(),
+            table.state().unwrap().metadata().partition_columns(),
             &vec!["modified".to_string()]
         );
         let initial_num_files = table.eager_snapshot().await.unwrap().log_data().num_files();
@@ -1726,7 +1726,7 @@ mod tests {
 
         assert_eq!(table.version(), Some(1));
         assert_eq!(
-            table.snapshot().unwrap().metadata().partition_columns(),
+            table.state().unwrap().metadata().partition_columns(),
             &vec!["id".to_string()]
         );
 
@@ -1798,14 +1798,14 @@ mod tests {
             .with_partition_columns(["inserted_by"])
             .await?;
 
-        let schema = table.snapshot().unwrap().metadata().parse_schema()?;
+        let schema = table.state().unwrap().metadata().parse_schema()?;
         let names = schema
             .fields()
             .map(|field| field.name())
             .collect::<Vec<_>>();
         assert_eq!(names, vec!["id", "value", "inserted_by"]);
         assert_eq!(
-            table.snapshot().unwrap().metadata().partition_columns(),
+            table.state().unwrap().metadata().partition_columns(),
             &vec!["inserted_by".to_string()]
         );
 
@@ -1833,7 +1833,7 @@ mod tests {
             .with_description("preserve_description")
             .await?;
 
-        let initial_metadata = table.snapshot().unwrap().metadata().clone();
+        let initial_metadata = table.state().unwrap().metadata().clone();
         let initial_created_time = initial_metadata.created_time();
 
         let table = table
@@ -1843,7 +1843,7 @@ mod tests {
             .with_partition_columns(["id"])
             .await?;
 
-        let metadata = table.snapshot().unwrap().metadata();
+        let metadata = table.state().unwrap().metadata();
         assert_eq!(metadata.id(), initial_metadata.id());
         assert_eq!(metadata.name(), Some("preserve_name"));
         assert_eq!(metadata.description(), Some("preserve_description"));
@@ -1868,7 +1868,7 @@ mod tests {
         assert_eq!(table.version(), Some(1));
         assert!(
             table
-                .snapshot()
+                .state()
                 .unwrap()
                 .metadata()
                 .partition_columns()
@@ -1956,7 +1956,7 @@ mod tests {
             .await?;
 
         assert_eq!(
-            table.snapshot().unwrap().metadata().partition_columns(),
+            table.state().unwrap().metadata().partition_columns(),
             &vec!["modified".to_string()]
         );
 
@@ -2049,7 +2049,7 @@ mod tests {
             let table = DeltaTable::new_in_memory()
                 .write(vec![batch.clone()])
                 .await?;
-            let stale_snapshot = table.snapshot()?.snapshot().clone();
+            let stale_snapshot = table.state()?.snapshot().clone();
             let log_store = table.log_store();
             let mut table = table
                 .write(vec![batch.clone()])
@@ -2089,7 +2089,7 @@ mod tests {
         let table = DeltaTable::new_in_memory()
             .write(vec![batch.clone()])
             .await?;
-        let stale_snapshot = table.snapshot()?.snapshot().clone();
+        let stale_snapshot = table.state()?.snapshot().clone();
         let log_store = table.log_store();
         let mut table = table
             .write(vec![batch])
@@ -3573,7 +3573,7 @@ mod tests {
             .await?;
 
         // Verify initial schema has correct nullability
-        let schema = table.snapshot().unwrap().schema();
+        let schema = table.state().unwrap().schema();
         let schema_fields: Vec<_> = schema.fields().collect();
         assert!(!schema_fields[0].is_nullable(), "id should be non-nullable");
         assert!(schema_fields[1].is_nullable(), "name should be nullable");
@@ -3620,7 +3620,7 @@ mod tests {
             .await?;
 
         // Verify that nullability constraints are preserved
-        let schema = table.snapshot().unwrap().schema();
+        let schema = table.state().unwrap().schema();
         let final_fields: Vec<_> = schema.fields().collect();
         assert!(
             !final_fields[0].is_nullable(),
@@ -3679,13 +3679,8 @@ mod tests {
             .await?;
 
         // Capture initial schema for comparison
-        let initial_schema_fields: Vec<_> = table
-            .snapshot()
-            .unwrap()
-            .schema()
-            .fields()
-            .cloned()
-            .collect();
+        let initial_schema_fields: Vec<_> =
+            table.state().unwrap().schema().fields().cloned().collect();
 
         // Test 1: Verify schema is NOT changed even when incoming data has different nullability
         let new_schema_all_nullable = Arc::new(ArrowSchema::new(vec![
@@ -3721,7 +3716,7 @@ mod tests {
             .await?;
 
         // Verify schema was NOT updated
-        let schema = table.snapshot().unwrap().schema();
+        let schema = table.state().unwrap().schema();
         let after_overwrite_fields: Vec<_> = schema.fields().collect();
 
         // Schema should be EXACTLY the same as before
@@ -3817,7 +3812,7 @@ mod tests {
         );
 
         // Verify the table data and schema remain unchanged after failed writes
-        let schema = table.snapshot().unwrap().schema();
+        let schema = table.state().unwrap().schema();
         let final_fields: Vec<_> = schema.fields().collect();
 
         // Schema should still be the original schema
@@ -3874,13 +3869,7 @@ mod tests {
             .await?;
 
         // Capture initial schema
-        let initial_fields: Vec<_> = table
-            .snapshot()
-            .unwrap()
-            .schema()
-            .fields()
-            .cloned()
-            .collect();
+        let initial_fields: Vec<_> = table.state().unwrap().schema().fields().cloned().collect();
 
         // Create new data with all nullable fields (typical from Pandas)
         let new_schema = Arc::new(ArrowSchema::new(vec![
@@ -3908,7 +3897,7 @@ mod tests {
             .await?;
 
         // Verify schema is preserved
-        let schema = table.snapshot().unwrap().schema();
+        let schema = table.state().unwrap().schema();
         let final_fields: Vec<_> = schema.fields().collect();
 
         for (i, field) in final_fields.iter().enumerate() {
@@ -3968,7 +3957,7 @@ mod tests {
             .await
             .unwrap();
 
-        let table_schema = table.snapshot().unwrap().schema();
+        let table_schema = table.state().unwrap().schema();
         let date_field = table_schema.field("sales_date").unwrap();
         assert_eq!(date_field.data_type(), &crate::kernel::DataType::DATE);
 
@@ -4071,7 +4060,7 @@ mod tests {
             .await
             .unwrap();
 
-        let table_schema = table.snapshot().unwrap().schema();
+        let table_schema = table.state().unwrap().schema();
         assert_eq!(
             table_schema.field("name").unwrap().data_type(),
             &crate::kernel::DataType::STRING,
@@ -4264,7 +4253,7 @@ mod tests {
 
         assert!(
             table
-                .snapshot()
+                .state()
                 .unwrap()
                 .metadata()
                 .format_options()

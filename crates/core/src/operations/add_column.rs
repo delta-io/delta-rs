@@ -161,7 +161,7 @@ mod tests {
             ])
             .with_configuration([("delta.columnMapping.mode", Some("name"))])
             .await?;
-        let before = table.snapshot()?.schema();
+        let before = table.state()?.schema();
 
         let zip = StructType::try_new([StructField::nullable("zip", DataType::STRING)])?;
         let table = table
@@ -172,7 +172,7 @@ mod tests {
             ])
             .await?;
 
-        let snapshot = table.snapshot()?;
+        let snapshot = table.state()?;
         let schema = snapshot.schema();
         validate_schema_column_mapping(&schema, ColumnMappingMode::Name)?;
         assert_eq!(schema.field("id"), before.field("id"));

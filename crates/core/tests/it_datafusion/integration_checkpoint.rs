@@ -267,7 +267,7 @@ async fn test_checkpoint_protection_read_write() -> TestResult {
 
     let table = deltalake_core::open_table(table_url.clone()).await?;
     assert_eq!(table.version(), Some(2));
-    let protocol = table.snapshot()?.protocol();
+    let protocol = table.state()?.protocol();
     assert_eq!(protocol.min_reader_version(), 1);
     assert_eq!(protocol.min_writer_version(), 7);
     // Kernel has a named `TableFeature::CheckpointProtection` variant, so compare its Debug name.
@@ -310,7 +310,7 @@ async fn test_checkpoint_protection_read_write() -> TestResult {
 
     // The appended data is readable and the feature remains in the protocol
     let table = deltalake_core::open_table(table_url).await?;
-    let protocol = table.snapshot()?.protocol();
+    let protocol = table.state()?.protocol();
     assert!(
         protocol.writer_features().is_some_and(|features| features
             .iter()
@@ -369,7 +369,7 @@ async fn test_checkpoint_protection_old_version_does_not_bypass_constraint() -> 
 
     // At version 0 the protocol is minReader=1/minWriter=2 with *no* writerFeatures.
     // checkpointProtection must not appear — it was only introduced in v1.
-    let proto_v0 = table_v0.snapshot()?.protocol();
+    let proto_v0 = table_v0.state()?.protocol();
     assert_eq!(proto_v0.min_reader_version(), 1);
     assert_eq!(proto_v0.min_writer_version(), 2);
     assert!(
@@ -383,7 +383,7 @@ async fn test_checkpoint_protection_old_version_does_not_bypass_constraint() -> 
 
     // ── Step 2: create_checkpoint via the old-version handle ──────────────────────────
     // This is the exact API path Ion flagged.  create_checkpoint reads the version from
-    // `table.snapshot()?.version()` — which is 0 here — and calls
+    // `table.state()?.version()` — which is 0 here — and calls
     // `create_checkpoint_for(0, ...)`.  The kernel Snapshot is built at_version(0), so it
     // sees only the v0 protocol and has no checkpointProtection restriction to satisfy.
     create_checkpoint(&table_v0).await?;
@@ -423,7 +423,7 @@ async fn test_checkpoint_protection_old_version_does_not_bypass_constraint() -> 
         Some(2),
         "latest version must still be 2 after old-version checkpoint was created"
     );
-    let proto_latest = table_latest.snapshot()?.protocol();
+    let proto_latest = table_latest.state()?.protocol();
     assert!(
         proto_latest
             .writer_features()
@@ -475,7 +475,7 @@ async fn test_checkpoint_with_domain_meta() -> DeltaResult<()> {
         deltalake_core::open_table(Url::parse(&format!("file://{table_path}")).unwrap()).await?;
     assert_eq!(table.version(), Some(108));
     let metadata = table
-        .snapshot()
+        .state()
         .unwrap()
         .snapshot()
         .domain_metadata(&table.log_store(), "delta.clustering")

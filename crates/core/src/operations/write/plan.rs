@@ -928,7 +928,7 @@ mod tests {
         let session = create_session().state();
         let configuration = HashMap::new();
         let prepared = prepare_write(WritePreparationInput {
-            snapshot: Some(table.snapshot().unwrap().snapshot()),
+            snapshot: Some(table.state().unwrap().snapshot()),
             session: &session,
             source: source_plan_for_batch(batch),
             mode: SaveMode::Append,
@@ -973,7 +973,7 @@ mod tests {
         let session = create_session().state();
         let configuration = HashMap::new();
         let prepared = prepare_write(WritePreparationInput {
-            snapshot: Some(table.snapshot().unwrap().snapshot()),
+            snapshot: Some(table.state().unwrap().snapshot()),
             session: &session,
             source: source_plan_for_batch(batch),
             mode: SaveMode::Append,
@@ -1014,7 +1014,7 @@ mod tests {
         let session = create_session().state();
         let configuration = HashMap::new();
         let prepared = prepare_write(WritePreparationInput {
-            snapshot: Some(table.snapshot().unwrap().snapshot()),
+            snapshot: Some(table.state().unwrap().snapshot()),
             session: &session,
             source: source_plan_for_batch(batch),
             mode: SaveMode::Overwrite,
@@ -1073,7 +1073,7 @@ mod tests {
             .unwrap();
 
         let prepared_append = prepare_write(WritePreparationInput {
-            snapshot: Some(table_with_snapshot.snapshot().unwrap().snapshot()),
+            snapshot: Some(table_with_snapshot.state().unwrap().snapshot()),
             session: &session,
             source: source_plan_for_batch(get_record_batch(None, false)),
             mode: SaveMode::Append,
@@ -1088,7 +1088,7 @@ mod tests {
         .unwrap();
 
         let overwrite_plan_append = plan_overwrite_rewrite(
-            Some(table_with_snapshot.snapshot().unwrap().snapshot()),
+            Some(table_with_snapshot.state().unwrap().snapshot()),
             &table_with_snapshot.log_store(),
             &session,
             SaveMode::Append,
@@ -1111,7 +1111,7 @@ mod tests {
         let session = create_session().state();
         let configuration = HashMap::new();
         let prepared = prepare_write(WritePreparationInput {
-            snapshot: Some(table.snapshot().unwrap().snapshot()),
+            snapshot: Some(table.state().unwrap().snapshot()),
             session: &session,
             source: source_plan_for_batch(get_record_batch(None, false)),
             mode: SaveMode::Append,
@@ -1126,7 +1126,7 @@ mod tests {
         .unwrap();
 
         let _ = plan_overwrite_rewrite(
-            Some(table.snapshot().unwrap().snapshot()),
+            Some(table.state().unwrap().snapshot()),
             &table.log_store(),
             &session,
             SaveMode::Overwrite,
@@ -1156,7 +1156,7 @@ mod tests {
         let session = create_session().state();
         let configuration = HashMap::new();
         let prepared = prepare_write(WritePreparationInput {
-            snapshot: Some(table.snapshot().unwrap().snapshot()),
+            snapshot: Some(table.state().unwrap().snapshot()),
             session: &session,
             source: source_plan_for_batch(batch),
             mode: SaveMode::Overwrite,
@@ -1171,7 +1171,7 @@ mod tests {
         .unwrap();
 
         let overwrite_plan = plan_overwrite_rewrite(
-            Some(table.snapshot().unwrap().snapshot()),
+            Some(table.state().unwrap().snapshot()),
             &table.log_store(),
             &session,
             SaveMode::Overwrite,
@@ -1211,7 +1211,7 @@ mod tests {
         let session = create_session().state();
         let configuration = HashMap::new();
         let prepared = prepare_write(WritePreparationInput {
-            snapshot: Some(table.snapshot().unwrap().snapshot()),
+            snapshot: Some(table.state().unwrap().snapshot()),
             session: &session,
             source: source_plan_for_batch(batch),
             mode: SaveMode::Overwrite,
@@ -1226,7 +1226,7 @@ mod tests {
         .unwrap();
 
         let overwrite_plan = plan_overwrite_rewrite(
-            Some(table.snapshot().unwrap().snapshot()),
+            Some(table.state().unwrap().snapshot()),
             &table.log_store(),
             &session,
             SaveMode::Overwrite,
@@ -1276,7 +1276,7 @@ mod tests {
         let session = create_session().state();
         let configuration = HashMap::new();
         let prepared = prepare_write(WritePreparationInput {
-            snapshot: Some(table.snapshot().unwrap().snapshot()),
+            snapshot: Some(table.state().unwrap().snapshot()),
             session: &session,
             source: source_plan_for_batch(batch),
             mode: SaveMode::Overwrite,
@@ -1291,7 +1291,7 @@ mod tests {
         .unwrap();
 
         let overwrite_plan = plan_overwrite_rewrite(
-            Some(table.snapshot().unwrap().snapshot()),
+            Some(table.state().unwrap().snapshot()),
             &table.log_store(),
             &session,
             SaveMode::Overwrite,
@@ -1337,7 +1337,7 @@ mod tests {
         let session = create_session().state();
         let configuration = HashMap::new();
         let prepared = prepare_write(WritePreparationInput {
-            snapshot: Some(table.snapshot().unwrap().snapshot()),
+            snapshot: Some(table.state().unwrap().snapshot()),
             session: &session,
             source: source_plan_for_batch(batch),
             mode: SaveMode::Overwrite,
@@ -1352,7 +1352,7 @@ mod tests {
         .unwrap();
 
         let overwrite_plan = plan_overwrite_rewrite(
-            Some(table.snapshot().unwrap().snapshot()),
+            Some(table.state().unwrap().snapshot()),
             &table.log_store(),
             &session,
             SaveMode::Overwrite,

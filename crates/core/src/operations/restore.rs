@@ -241,7 +241,7 @@ async fn execute(
     }
 
     let current_snapshot: &Snapshot = &snapshot;
-    let snapshot_restored = table.snapshot()?;
+    let snapshot_restored = table.state()?;
     let target_snapshot: &Snapshot = snapshot_restored.snapshot();
     let version = target_snapshot.version();
 
@@ -399,7 +399,7 @@ mod tests {
         CommitBuilder::default()
             .with_actions(actions)
             .build(
-                Some(table.snapshot()?),
+                Some(table.state()?),
                 table.log_store(),
                 DeltaOperation::Write {
                     mode: SaveMode::Append,

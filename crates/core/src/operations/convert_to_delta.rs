@@ -670,7 +670,7 @@ mod tests {
         );
 
         // Execute the future, blocking the current thread until completion
-        let mut files = file_paths_from(table.snapshot().unwrap(), &table.log_store())
+        let mut files = file_paths_from(table.state().unwrap(), &table.log_store())
             .await
             .unwrap();
 
@@ -681,7 +681,7 @@ mod tests {
         );
 
         let mut schema_fields = table
-            .snapshot()
+            .state()
             .expect("Failed to get snapshot")
             .schema()
             .fields()
@@ -1124,7 +1124,7 @@ mod tests {
 
         // The converted file carries no statistics
         let files: Vec<_> = table
-            .snapshot()
+            .state()
             .expect("The table should hold a snapshot")
             .snapshot()
             .file_views(&table.log_store(), None)
@@ -1155,7 +1155,7 @@ mod tests {
 
         // The partition columns keep the order of the directories
         assert_eq!(
-            table.snapshot().unwrap().metadata().partition_columns(),
+            table.state().unwrap().metadata().partition_columns(),
             &["year".to_string(), "month".to_string()]
         );
         assert_delta_table(
@@ -1286,7 +1286,7 @@ mod tests {
             .with_location(temp_dir.path().to_str().unwrap())
             .await
             .expect("Failed to convert to Delta table");
-        let state = table.snapshot().unwrap();
+        let state = table.state().unwrap();
 
         assert_eq!(state.version(), 0);
 
@@ -1371,7 +1371,7 @@ mod tests {
         let table = builder.await.expect("Failed to convert to Delta table");
 
         let files: Vec<_> = table
-            .snapshot()
+            .state()
             .unwrap()
             .snapshot()
             .file_views(&table.log_store(), None)

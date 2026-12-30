@@ -752,7 +752,7 @@ mod tests {
             .with_save_mode(SaveMode::Append)
             .await?;
 
-        let state = table.snapshot()?;
+        let state = table.state()?;
         let log_store = table.log_store();
         let before = state.add_actions_table(log_store.as_ref(), true).await?;
 

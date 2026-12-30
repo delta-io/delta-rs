@@ -903,7 +903,7 @@ mod tests {
             .with_save_mode(SaveMode::Append)
             .await
             .unwrap();
-        let state = table.snapshot().unwrap();
+        let state = table.state().unwrap();
         assert_eq!(state.version(), 1);
         assert_eq!(
             table.eager_snapshot().await.unwrap().log_data().num_files(),
@@ -911,7 +911,7 @@ mod tests {
         );
 
         let (table, metrics) = table.delete().await.unwrap();
-        let state = table.snapshot().unwrap();
+        let state = table.state().unwrap();
 
         assert_eq!(state.version(), 2);
         assert_eq!(
@@ -1120,7 +1120,7 @@ mod tests {
             .with_save_mode(SaveMode::Append)
             .await
             .unwrap();
-        let state = table.snapshot().unwrap();
+        let state = table.state().unwrap();
         assert_eq!(state.version(), 1);
         assert_eq!(
             table.eager_snapshot().await.unwrap().log_data().num_files(),
@@ -1148,7 +1148,7 @@ mod tests {
             .with_save_mode(SaveMode::Append)
             .await
             .unwrap();
-        let state = table.snapshot().unwrap();
+        let state = table.state().unwrap();
         assert_eq!(state.version(), 2);
         assert_eq!(
             table.eager_snapshot().await.unwrap().log_data().num_files(),
@@ -1160,7 +1160,7 @@ mod tests {
             .with_predicate(col("value").eq(lit(1)))
             .await
             .unwrap();
-        let state = table.snapshot().unwrap();
+        let state = table.state().unwrap();
         assert_eq!(state.version(), 3);
         assert_eq!(
             table.eager_snapshot().await.unwrap().log_data().num_files(),
@@ -1352,7 +1352,7 @@ mod tests {
             .with_save_mode(SaveMode::Append)
             .await
             .unwrap();
-        let state = table.snapshot().unwrap();
+        let state = table.state().unwrap();
         assert_eq!(state.version(), 1);
         assert_eq!(
             table.eager_snapshot().await.unwrap().log_data().num_files(),
@@ -1364,7 +1364,7 @@ mod tests {
             .with_predicate(col("modified").eq(lit("2021-02-03")))
             .await
             .unwrap();
-        let state = table.snapshot().unwrap();
+        let state = table.state().unwrap();
         assert_eq!(state.version(), 2);
         assert_eq!(
             table.eager_snapshot().await.unwrap().log_data().num_files(),
@@ -2088,7 +2088,7 @@ mod tests {
             .await
             .unwrap();
 
-        let state = table.snapshot().unwrap();
+        let state = table.state().unwrap();
         assert_eq!(state.version(), 1);
         assert_eq!(
             table.eager_snapshot().await.unwrap().log_data().num_files(),
@@ -2105,7 +2105,7 @@ mod tests {
             .await
             .unwrap();
 
-        let state = table.snapshot().unwrap();
+        let state = table.state().unwrap();
         assert_eq!(state.version(), 2);
         assert_eq!(
             table.eager_snapshot().await.unwrap().log_data().num_files(),

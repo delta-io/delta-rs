@@ -54,7 +54,7 @@ async fn test_out_of_crate_bridge_exposes_file_selection_paths() -> TestResult {
         .with_save_mode(SaveMode::Append)
         .await?;
 
-    let snapshot = table.snapshot()?.snapshot().clone();
+    let snapshot = table.state()?.snapshot().clone();
     let log_store = table.log_store();
     let session = SessionContext::new().state();
 
@@ -155,7 +155,7 @@ async fn test_public_file_selection_api_selects_paths() -> TestResult {
         .to_string();
 
     let direct_provider = DeltaScanNext::new(
-        table.snapshot()?.snapshot().clone(),
+        table.state()?.snapshot().clone(),
         DeltaScanConfig::default(),
     )?
     .with_file_paths([path.clone()]);

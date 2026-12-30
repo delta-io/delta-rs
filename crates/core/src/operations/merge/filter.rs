@@ -624,7 +624,7 @@ mod tests {
 
         let pred = try_construct_early_filter(
             join_predicate,
-            table.snapshot().unwrap().snapshot(),
+            table.state().unwrap().snapshot(),
             &ctx.state(),
             &source,
             &source_name,
@@ -718,7 +718,7 @@ mod tests {
 
         let pred = try_construct_early_filter(
             join_predicate,
-            table.snapshot().unwrap().snapshot(),
+            table.state().unwrap().snapshot(),
             &ctx.state(),
             &source,
             &source_name,
@@ -779,7 +779,7 @@ mod tests {
 
         let pred = try_construct_early_filter(
             join_predicate,
-            table.snapshot().unwrap().snapshot(),
+            table.state().unwrap().snapshot(),
             &ctx.state(),
             &source,
             &source_name,
@@ -845,7 +845,7 @@ mod tests {
 
         let pred = try_construct_early_filter(
             join_predicate,
-            table.snapshot().unwrap().snapshot(),
+            table.state().unwrap().snapshot(),
             &ctx.state(),
             &source_plan,
             &source_name,
@@ -917,7 +917,7 @@ mod tests {
 
         let pred = try_construct_early_filter(
             join_predicate,
-            table.snapshot().unwrap().snapshot(),
+            table.state().unwrap().snapshot(),
             &ctx.state(),
             &source_plan,
             &source_name,
@@ -992,7 +992,7 @@ mod tests {
 
         let pred = try_construct_early_filter(
             join_predicate,
-            table.snapshot().unwrap().snapshot(),
+            table.state().unwrap().snapshot(),
             &ctx.state(),
             &source_plan,
             &source_name,

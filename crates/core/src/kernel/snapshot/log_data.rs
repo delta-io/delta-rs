@@ -566,7 +566,7 @@ mod df_tests {
         let log_store = table_from_struct_stats.log_store();
 
         let json_adds: Vec<_> = table_from_json_stats
-            .snapshot()
+            .state()
             .unwrap()
             .snapshot()
             .file_views(&log_store, None)
@@ -583,7 +583,7 @@ mod df_tests {
             .unwrap();
 
         let struct_adds: Vec<_> = table_from_struct_stats
-            .snapshot()
+            .state()
             .unwrap()
             .snapshot()
             .file_views(&log_store, None)

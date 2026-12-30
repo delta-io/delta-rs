@@ -1739,7 +1739,7 @@ mod compact_planner_tests {
             .load()
             .await?;
         let (log_store, mut operations) = recording_log_store(table.log_store());
-        let snapshot = table.snapshot()?.snapshot().clone();
+        let snapshot = table.state()?.snapshot().clone();
         let files: Vec<LogicalFileView> = snapshot
             .file_views(log_store.as_ref(), None)
             .try_collect()
@@ -1814,7 +1814,7 @@ mod compact_planner_tests {
             .table_builder()?
             .load()
             .await?;
-        let snapshot = table.snapshot()?.snapshot();
+        let snapshot = table.state()?.snapshot();
         let filters = [("x", FilterOp::Eq, FilterValue::Scalar("B B"))];
         let plan = create_merge_plan(
             table.log_store().as_ref(),

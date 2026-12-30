@@ -260,7 +260,7 @@ mod tests {
 
     fn get_constraint(table: &DeltaTable, name: &str) -> String {
         table
-            .snapshot()
+            .state()
             .unwrap()
             .metadata()
             .configuration()
@@ -609,7 +609,7 @@ mod tests {
         appended.update_state().await?;
         assert!(
             appended
-                .snapshot()?
+                .state()?
                 .table_config()
                 .get_constraints()
                 .is_empty()

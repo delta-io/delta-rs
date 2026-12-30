@@ -3,7 +3,7 @@
 //! # Example
 //! ```rust ignore
 //! let table = open_table(Url::from_directory_path("/abs/path/to/table").unwrap())?;
-//! let builder = CdfLoadBuilder::new(table.log_store(), table.snapshot())
+//! let builder = CdfLoadBuilder::new(table.log_store(), table.state())
 //!     .with_starting_version(3);
 //!
 //! let ctx = SessionContext::new();
@@ -1476,7 +1476,7 @@ pub(crate) mod tests {
         let (log_store, mut operations) = recording_log_store(fixture.log_store());
         let mut table = DeltaTable::new(log_store);
         table.load().await?;
-        let latest = table.snapshot()?.version();
+        let latest = table.state()?.version();
         drain_recorded_object_store_operations(&mut operations).await;
 
         let ctx = SessionContext::new();

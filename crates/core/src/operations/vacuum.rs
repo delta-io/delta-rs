@@ -1052,7 +1052,7 @@ mod tests {
         CommitBuilder::default()
             .with_actions(actions)
             .build(
-                Some(table.snapshot()?),
+                Some(table.state()?),
                 table.log_store(),
                 DeltaOperation::Write {
                     mode: SaveMode::Append,
@@ -1353,7 +1353,7 @@ mod tests {
         let table =
             open_table(ensure_table_uri("../test/tests/data/simple_table").unwrap()).await?;
         let log_store = table.log_store();
-        let eager = table.snapshot()?.snapshot();
+        let eager = table.state()?.snapshot();
         let lazy = Snapshot::try_new(log_store.as_ref(), None).await?;
         let builder = VacuumBuilder::new(log_store, None)
             .with_retention_period(Duration::hours(0))
@@ -1477,7 +1477,7 @@ mod tests {
         let table = open_table(table_uri).await?;
 
         let (_table, result) =
-            VacuumBuilder::new(table.log_store(), Some(table.snapshot()?.snapshot.clone()))
+            VacuumBuilder::new(table.log_store(), Some(table.state()?.snapshot.clone()))
                 .with_retention_period(Duration::hours(0))
                 .with_dry_run(true)
                 .with_mode(VacuumMode::Lite)
@@ -1488,7 +1488,7 @@ mod tests {
         assert!(result.files_deleted.is_empty());
 
         let (_table, result) =
-            VacuumBuilder::new(table.log_store(), Some(table.snapshot()?.snapshot.clone()))
+            VacuumBuilder::new(table.log_store(), Some(table.state()?.snapshot.clone()))
                 .with_retention_period(Duration::hours(0))
                 .with_dry_run(true)
                 .with_mode(VacuumMode::Full)
@@ -1519,7 +1519,7 @@ mod tests {
         let table = open_table(table_uri).await?;
 
         let (_table, result) =
-            VacuumBuilder::new(table.log_store(), Some(table.snapshot()?.snapshot.clone()))
+            VacuumBuilder::new(table.log_store(), Some(table.state()?.snapshot.clone()))
                 .with_retention_period(Duration::hours(0))
                 .with_dry_run(true)
                 .with_mode(VacuumMode::Full)
@@ -1633,7 +1633,7 @@ mod tests {
 
         // First, vacuum without keeping any particular versions
         let (_table, result) =
-            VacuumBuilder::new(table.log_store(), Some(table.snapshot()?.snapshot.clone()))
+            VacuumBuilder::new(table.log_store(), Some(table.state()?.snapshot.clone()))
                 .with_retention_period(Duration::hours(0))
                 .with_dry_run(true)
                 .with_mode(VacuumMode::Full)
@@ -1645,7 +1645,7 @@ mod tests {
 
         // Next, vacuum with specific versions retained
         let (_table, result) =
-            VacuumBuilder::new(table.log_store(), Some(table.snapshot()?.snapshot.clone()))
+            VacuumBuilder::new(table.log_store(), Some(table.state()?.snapshot.clone()))
                 .with_retention_period(Duration::hours(0))
                 .with_keep_versions(&versions_to_keep)
                 .with_dry_run(true)
@@ -1672,7 +1672,7 @@ mod tests {
 
         // First, vacuum without keeping any particular versions
         let (_table, result) =
-            VacuumBuilder::new(table.log_store(), Some(table.snapshot()?.snapshot.clone()))
+            VacuumBuilder::new(table.log_store(), Some(table.state()?.snapshot.clone()))
                 .with_retention_period(Duration::hours(0))
                 .with_dry_run(true)
                 .with_mode(VacuumMode::Full)
@@ -1684,7 +1684,7 @@ mod tests {
 
         // Next, vacuum with specific versions retained
         let (_table, result) =
-            VacuumBuilder::new(table.log_store(), Some(table.snapshot()?.snapshot.clone()))
+            VacuumBuilder::new(table.log_store(), Some(table.state()?.snapshot.clone()))
                 .with_retention_period(Duration::hours(0))
                 .with_keep_versions(&versions_to_keep)
                 .with_dry_run(true)
@@ -1723,7 +1723,7 @@ mod tests {
         let table = open_table(table_uri).await?;
 
         let (_table, ascending_result) =
-            VacuumBuilder::new(table.log_store(), Some(table.snapshot()?.snapshot.clone()))
+            VacuumBuilder::new(table.log_store(), Some(table.state()?.snapshot.clone()))
                 .with_retention_period(Duration::hours(0))
                 .with_keep_versions(&[0, 1, 2, 3])
                 .with_dry_run(true)
@@ -1732,7 +1732,7 @@ mod tests {
                 .await?;
 
         let (_table, descending_result) =
-            VacuumBuilder::new(table.log_store(), Some(table.snapshot()?.snapshot.clone()))
+            VacuumBuilder::new(table.log_store(), Some(table.state()?.snapshot.clone()))
                 .with_retention_period(Duration::hours(0))
                 .with_keep_versions(&[3, 2, 1, 0])
                 .with_dry_run(true)
@@ -1785,7 +1785,7 @@ mod tests {
 
         let (mut table, result) = VacuumBuilder::new(
             table.log_store(),
-            Some(table.snapshot().unwrap().snapshot.clone()),
+            Some(table.state().unwrap().snapshot.clone()),
         )
         .with_retention_period(Duration::hours(0))
         .with_keep_versions(&[2, 3])
@@ -1823,7 +1823,7 @@ mod tests {
 
         let result = VacuumBuilder::new(
             table.log_store(),
-            Some(table.snapshot().unwrap().snapshot.clone()),
+            Some(table.state().unwrap().snapshot.clone()),
         )
         .with_retention_period(Duration::hours(1))
         .with_dry_run(true)
@@ -1838,7 +1838,7 @@ mod tests {
 
         let (table, result) = VacuumBuilder::new(
             table.log_store(),
-            Some(table.snapshot().unwrap().snapshot.clone()),
+            Some(table.state().unwrap().snapshot.clone()),
         )
         .with_retention_period(Duration::hours(0))
         .with_dry_run(true)
@@ -1852,7 +1852,7 @@ mod tests {
 
         let (table, result) = VacuumBuilder::new(
             table.log_store(),
-            Some(table.snapshot().unwrap().snapshot.clone()),
+            Some(table.state().unwrap().snapshot.clone()),
         )
         .with_retention_period(Duration::hours(169))
         .with_dry_run(true)
@@ -1871,7 +1871,7 @@ mod tests {
         let empty: Vec<String> = Vec::new();
         let (_table, result) = VacuumBuilder::new(
             table.log_store(),
-            Some(table.snapshot().unwrap().snapshot.clone()),
+            Some(table.state().unwrap().snapshot.clone()),
         )
         .with_retention_period(Duration::hours(retention_hours as i64))
         .with_dry_run(true)
@@ -1948,7 +1948,7 @@ mod tests {
         set_last_modified(&temp_dir.path().join(stale_orphan_path), stale_time);
 
         let remove_actions = table
-            .snapshot()?
+            .state()?
             .snapshot()
             .file_views(&table.log_store(), None)
             .map_ok(|file| {
@@ -1970,11 +1970,7 @@ mod tests {
         };
         CommitBuilder::default()
             .with_actions(actions)
-            .build(
-                Some(table.snapshot()?),
-                table.log_store().clone(),
-                operation,
-            )
+            .build(Some(table.state()?), table.log_store().clone(), operation)
             .await?;
         table.update_state().await?;
 
@@ -1983,7 +1979,7 @@ mod tests {
         set_last_modified(&temp_dir.path().join(recent_orphan_path), recent_time);
 
         let (_table, result) =
-            VacuumBuilder::new(table.log_store(), Some(table.snapshot()?.snapshot.clone()))
+            VacuumBuilder::new(table.log_store(), Some(table.state()?.snapshot.clone()))
                 .with_retention_period(Duration::seconds(5))
                 .with_dry_run(true)
                 .with_mode(VacuumMode::Full)
@@ -2020,7 +2016,7 @@ mod tests {
             let operation = DeltaOperation::Delete { predicate: None };
             CommitBuilder::default()
                 .with_actions(actions)
-                .build(Some(table.snapshot()?), table.log_store(), operation)
+                .build(Some(table.state()?), table.log_store(), operation)
                 .await?;
             table.update_state().await
         }
@@ -2062,7 +2058,7 @@ mod tests {
 
         for mode in [VacuumMode::Lite, VacuumMode::Full] {
             let (_table, result) =
-                VacuumBuilder::new(table.log_store(), Some(table.snapshot()?.snapshot.clone()))
+                VacuumBuilder::new(table.log_store(), Some(table.state()?.snapshot.clone()))
                     .with_retention_period(Duration::days(1))
                     .with_enforce_retention_duration(false)
                     .with_dry_run(true)
@@ -2131,7 +2127,7 @@ mod tests {
         // The recent file should NOT be deleted because it's too new
         let (_table, result) = VacuumBuilder::new(
             table.log_store(),
-            Some(table.snapshot().unwrap().snapshot.clone()),
+            Some(table.state().unwrap().snapshot.clone()),
         )
         .with_retention_period(Duration::days(7))
         .with_dry_run(true)
@@ -2245,8 +2241,7 @@ mod tests {
             Url::from_directory_path(std::fs::canonicalize(table_path).unwrap()).unwrap();
         let table = open_table(table_uri).await?;
 
-        let builder =
-            VacuumBuilder::new(table.log_store(), Some(table.snapshot()?.snapshot.clone()));
+        let builder = VacuumBuilder::new(table.log_store(), Some(table.state()?.snapshot.clone()));
         assert_eq!(builder.scan_concurrency, None);
         assert_eq!(
             resolve_scan_concurrency(builder.scan_concurrency),
@@ -2278,8 +2273,7 @@ mod tests {
         let multi_level = ["date".to_string(), "group".to_string()];
         assert!(should_try_parallel_vacuum(&multi_level));
 
-        let builder =
-            VacuumBuilder::new(table.log_store(), Some(table.snapshot()?.snapshot.clone()));
+        let builder = VacuumBuilder::new(table.log_store(), Some(table.state()?.snapshot.clone()));
         // Parallel scan is enabled by default for multi-level tables.
         assert!(builder.parallel_scan);
         let use_parallel = builder.parallel_scan && should_try_parallel_vacuum(&multi_level);
@@ -2847,7 +2841,7 @@ mod tests {
         ]));
 
         let (_table, result) =
-            VacuumBuilder::new(table.log_store(), Some(table.snapshot()?.snapshot.clone()))
+            VacuumBuilder::new(table.log_store(), Some(table.state()?.snapshot.clone()))
                 .with_retention_period(Duration::seconds(5))
                 .with_dry_run(true)
                 .with_mode(VacuumMode::Full)
@@ -2882,14 +2876,13 @@ mod tests {
             recent_orphan,
         ) = multi_level_full_vacuum_fixture().await?;
 
-        let builder =
-            VacuumBuilder::new(table.log_store(), Some(table.snapshot()?.snapshot.clone()))
-                .with_retention_period(Duration::seconds(5))
-                .with_dry_run(true)
-                .with_mode(VacuumMode::Full)
-                .with_enforce_retention_duration(false)
-                .parallel_scan(false)
-                .with_clock(Arc::new(MockClock::new(current_time_millis)));
+        let builder = VacuumBuilder::new(table.log_store(), Some(table.state()?.snapshot.clone()))
+            .with_retention_period(Duration::seconds(5))
+            .with_dry_run(true)
+            .with_mode(VacuumMode::Full)
+            .with_enforce_retention_duration(false)
+            .parallel_scan(false)
+            .with_clock(Arc::new(MockClock::new(current_time_millis)));
         assert!(!builder.parallel_scan);
 
         let (_table, result) = builder.await?;
@@ -2921,7 +2914,7 @@ mod tests {
         ) = multi_level_full_vacuum_fixture().await?;
 
         let clock: Arc<dyn Clock> = Arc::new(MockClock::new(current_time_millis));
-        let snapshot = table.snapshot()?.snapshot.clone();
+        let snapshot = table.state()?.snapshot.clone();
 
         let (_t1, parallel) = VacuumBuilder::new(table.log_store(), Some(snapshot.clone()))
             .with_retention_period(Duration::seconds(5))
