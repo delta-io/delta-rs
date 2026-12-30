@@ -41,17 +41,6 @@ use crate::{
     },
 };
 
-#[derive(Debug)]
-pub(crate) struct ReplayStats {
-    pub(crate) num_scanned: usize,
-}
-
-impl ReplayStats {
-    fn new() -> Self {
-        Self { num_scanned: 0 }
-    }
-}
-
 pin_project! {
     /// Stream that processes kernel scan metadata into file contexts with statistics.
     ///
@@ -63,8 +52,6 @@ pin_project! {
     /// - **Partition values**: Extracted from file metadata
     /// - **Transforms**: Column mapping expressions for physical-to-logical translation
     pub(crate) struct ScanFileStream<'a, S> {
-        pub(crate) metrics: ReplayStats,
-
         engine: Arc<dyn Engine>,
 
         table_root: Url,
@@ -91,7 +78,6 @@ impl<'a, S> ScanFileStream<'a, S> {
         stream: S,
     ) -> Self {
         Self {
-            metrics: ReplayStats::new(),
             dv_stream: ReceiverStreamBuilder::new(100),
             engine,
             table_root: scan.table_root().clone(),
@@ -176,8 +162,6 @@ where
                         this.dv_stream.spawn_blocking(load_dv);
                     }
                 }
-
-                this.metrics.num_scanned += ctx.count;
 
                 let stats_projection = match StatsProjection::for_scan(this.kernel_scan.as_ref()) {
                     Ok(projection) => projection,
@@ -379,6 +363,8 @@ pub(crate) struct ScanFileContext {
     pub stats: Statistics,
     /// Physical row count from the Delta log, if present.
     pub num_records: Option<u64>,
+    /// Number of rows that the deletion vector removes, if the file has one.
+    pub deleted_rows: Option<u64>,
     /// Partition values for the file.
     pub partitions: Option<StructData>,
 }
@@ -391,6 +377,8 @@ impl ScanFileContext {
             transform: inner.transform,
             stats,
             num_records: inner.num_records,
+            // `validate_dv_mask` rejects a negative count.
+            deleted_rows: inner.dv_info.cardinality().ok().flatten(),
             partitions,
         }
     }
@@ -416,7 +404,6 @@ struct ScanContext {
     files: Vec<ScanFileContextInner>,
     /// Errors encountered during the scan.
     errs: DataFusionErrorBuilder,
-    count: usize,
 }
 
 impl ScanContext {
@@ -425,7 +412,6 @@ impl ScanContext {
             table_root,
             files: Vec::new(),
             errs: DataFusionErrorBuilder::new(),
-            count: 0,
         }
     }
 
@@ -438,14 +424,12 @@ impl ScanContext {
             table_root,
             files,
             errs,
-            count,
         } = self;
         errs.error_or(())?;
         Ok(ScanContext {
             table_root,
             files,
             errs: DataFusionErrorBuilder::new(),
-            count,
         })
     }
 }
@@ -504,7 +488,6 @@ fn visit_scan_file(ctx: &mut ScanContext, scan_file: ScanFile) {
         },
         num_records: scan_file.stats.map(|stats| stats.num_records),
     });
-    ctx.count += 1;
 }
 
 #[cfg(test)]

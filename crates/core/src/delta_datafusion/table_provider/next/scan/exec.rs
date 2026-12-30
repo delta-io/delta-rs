@@ -1866,6 +1866,11 @@ mod tests {
             assert_eq!(col_stat.max_value, Precision::Absent);
         }
 
+        // for scans with a limit, the row count is only an estimate
+        let scan = provider.scan(&session.state(), None, &[], Some(2)).await?;
+        let statistics = StatisticsContext::new().compute(scan.as_ref(), &StatisticsArgs::new())?;
+        assert_eq!(statistics.num_rows, Precision::Inexact(5));
+
         // for scans with predicates, we gather full statistics
         let predicates = table
             .snapshot()?
@@ -2900,6 +2905,42 @@ mod tests {
             assert_eq!(batches.iter().map(RecordBatch::num_rows).sum::<usize>(), 5);
             assert_eq!(store.dv_footer_reads.load(Ordering::Relaxed), 1);
         }
+        Ok(())
+    }
+
+    #[rstest::rstest]
+    #[case::live_rows_cover_the_limit(true, 3, 1)]
+    #[case::deleted_rows_do_not_count(true, 4, 2)]
+    #[case::keeps_dv_file_past_the_limit(false, 1, 2)]
+    #[tokio::test]
+    async fn test_limit_with_deletion_vector(
+        #[case] dv_file_first: bool,
+        #[case] limit: usize,
+        #[case] expected_files: usize,
+    ) -> TestResult {
+        // One file has 6 rows, of which its deletion vector removes 3. The other has 2 rows.
+        let fixture = physical_dv_fixture()?;
+        if !dv_file_first {
+            let commit = fixture.path().join("_delta_log/00000000000000000000.json");
+            let actions = std::fs::read_to_string(&commit)?;
+            let reversed: Vec<_> = actions.lines().rev().collect();
+            std::fs::write(&commit, reversed.join("\n"))?;
+        }
+        let table =
+            crate::open_table(url::Url::from_directory_path(fixture.path()).unwrap()).await?;
+        let session = create_session().into_inner();
+        let provider = table.table_provider().await?;
+
+        let plan = provider
+            .scan(&session.state(), None, &[], Some(limit))
+            .await?;
+        let metrics = plan.metrics().unwrap();
+        let batches = collect(plan, session.task_ctx()).await?;
+
+        let files_scanned = metrics.sum_by_name("count_files_scanned").unwrap();
+        assert_eq!(files_scanned.as_usize(), expected_files);
+        let rows: usize = batches.iter().map(RecordBatch::num_rows).sum();
+        assert!(rows >= limit);
         Ok(())
     }
 
