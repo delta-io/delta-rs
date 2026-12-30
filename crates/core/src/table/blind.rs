@@ -1155,6 +1155,219 @@ mod tests {
         );
     }
 
+    /// Creates a table with `checkpoint_interval`, and opens it for blind appends.
+    async fn table_with_checkpoint_interval(checkpoint_interval: Option<&str>) -> BlindDeltaTable {
+        let table = CreateBuilder::new()
+            .with_location("memory:///")
+            .with_columns(vec![StructField::new("id", DataType::LONG, true)])
+            .with_configuration([("delta.checkpointInterval", checkpoint_interval)])
+            .await
+            .unwrap();
+        BlindDeltaTable::try_new_with_log_store(table.log_store())
+            .await
+            .unwrap()
+    }
+
+    fn application_version(version: i64) -> BlindCommitOptions {
+        BlindCommitOptions::default().with_transaction_id("consumer", version)
+    }
+
+    #[tokio::test]
+    async fn test_blind_commit_does_not_read_the_log() {
+        use crate::test_utils::object_store::{
+            drain_recorded_object_store_operations, recording_log_store,
+        };
+
+        let base = table_for_application_transactions().await.log_store();
+        let (log_store, mut operations) = recording_log_store(base.clone());
+        let mut table = BlindDeltaTable::try_new_with_log_store(log_store)
+            .await
+            .unwrap();
+        assert!(
+            !drain_recorded_object_store_operations(&mut operations)
+                .await
+                .is_empty(),
+            "opening the table reads the log"
+        );
+
+        for version in 1..=3 {
+            let add = application_transaction_add(&format!("part-{version}.parquet"));
+            let committed = table
+                .commit_with(vec![add], application_version(version))
+                .await
+                .unwrap();
+            assert_eq!(committed, version as u64);
+            assert_eq!(
+                drain_recorded_object_store_operations(&mut operations).await,
+                vec![],
+                "commit {version} read from the store"
+            );
+        }
+
+        // The handle must be in the same state as a table opened from the log.
+        let reopened = BlindDeltaTable::try_new_with_log_store(base).await.unwrap();
+        for table in [&table, &reopened] {
+            assert_eq!(table.version(), 3);
+            assert_eq!(
+                table.transaction_version("consumer").await.unwrap(),
+                Some(3)
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn test_blind_commit_succeeds_when_the_log_cannot_be_read_afterwards() {
+        use object_store::ObjectStoreExt as _;
+
+        // With an interval of 1 every commit refreshes the table.
+        for checkpoint_interval in [None, Some("1")] {
+            let mut table = table_with_checkpoint_interval(checkpoint_interval).await;
+            let log_store = table.log_store();
+
+            for version in 1..=2 {
+                // A checkpoint that cannot be read makes every load of this version fail.
+                let checkpoint = format!("_delta_log/{version:020}.checkpoint.parquet");
+                log_store
+                    .object_store()
+                    .put(&checkpoint.into(), "invalid".into())
+                    .await
+                    .unwrap();
+
+                let add = application_transaction_add(&format!("part-{version}.parquet"));
+                let committed = table.commit(vec![add]).await.unwrap_or_else(|error| {
+                    panic!("interval {checkpoint_interval:?}, commit {version}: {error}")
+                });
+                assert_eq!(committed, version);
+                assert_eq!(table.version(), version);
+                assert!(
+                    log_store
+                        .read_commit_entry(version)
+                        .await
+                        .unwrap()
+                        .is_some()
+                );
+                assert!(
+                    BlindDeltaTable::try_new_with_log_store(log_store.clone())
+                        .await
+                        .is_err()
+                );
+            }
+        }
+    }
+
+    /// Writes a checkpoint like another process does, so open blind handles don't know it.
+    async fn checkpoint_latest_version(log_store: &LogStoreRef) {
+        let mut table = crate::DeltaTable::new(log_store.clone());
+        table.load().await.unwrap();
+        crate::checkpoints::create_checkpoint(&table).await.unwrap();
+    }
+
+    async fn delete_commit(log_store: &LogStoreRef, version: u64) {
+        use object_store::ObjectStoreExt as _;
+
+        let path = crate::logstore::commit_uri_from_version(Some(version));
+        log_store.object_store().delete(&path).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_blind_commit_adopts_new_checkpoints_at_the_checkpoint_interval() {
+        let mut table = table_with_checkpoint_interval(Some("2")).await;
+        let log_store = table.log_store();
+        let add = application_transaction_add("part-1.parquet");
+        table
+            .commit_with(vec![add], application_version(1))
+            .await
+            .unwrap();
+
+        // Each version is committed after a checkpoint of the previous version, and after the
+        // removal of the commits that the checkpoint covers.
+        for (version, covered) in [(2, vec![0, 1]), (3, vec![2])] {
+            checkpoint_latest_version(&log_store).await;
+            for commit in covered {
+                delete_commit(&log_store, commit).await;
+            }
+            let add = application_transaction_add(&format!("part-{version}.parquet"));
+            assert_eq!(table.commit(vec![add]).await.unwrap(), version);
+            assert_eq!(table.snapshot().checkpoint_version(), Some(version - 1));
+            assert_eq!(
+                table.transaction_version("consumer").await.unwrap(),
+                Some(1)
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn test_blind_commit_to_clustered_table_survives_log_cleanup() {
+        use crate::kernel::spawn_blocking_with_span;
+        use crate::logstore::logstore_for;
+        use delta_kernel::transaction::create_table::create_table;
+        use delta_kernel::transaction::data_layout::DataLayout;
+
+        let table_url = Url::parse("memory:///").unwrap();
+        let log_store = logstore_for(&table_url, StorageConfig::default()).unwrap();
+        let engine = log_store.engine();
+        let schema =
+            Arc::new(StructType::try_new([StructField::new("id", DataType::LONG, true)]).unwrap());
+        spawn_blocking_with_span(move || {
+            let _ = create_table(table_url.as_str(), schema, "test", true)
+                .with_data_layout(DataLayout::clustered(["id"]))
+                .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))
+                .unwrap()
+                .commit(engine.as_ref())
+                .unwrap();
+        })
+        .await
+        .unwrap();
+
+        let mut table = BlindDeltaTable::try_new_with_log_store(log_store.clone())
+            .await
+            .unwrap();
+        for version in 1..=3 {
+            let add = application_transaction_add(&format!("part-{version}.parquet"));
+            assert_eq!(table.commit(vec![add]).await.unwrap(), version);
+            match version {
+                1 => checkpoint_latest_version(&log_store).await,
+                // The checkpoint of version 1 covers these commits.
+                2 => {
+                    delete_commit(&log_store, 0).await;
+                    delete_commit(&log_store, 1).await;
+                }
+                _ => {}
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn test_cancelled_refresh_does_not_leave_the_handle_behind_its_own_commit() {
+        use crate::test_utils::object_store::{
+            drain_recorded_object_store_operations, recording_log_store,
+        };
+
+        // With an interval of 1 every commit refreshes the table.
+        let base = table_with_checkpoint_interval(Some("1")).await.log_store();
+        let (log_store, mut operations) = recording_log_store(base);
+        let mut table = BlindDeltaTable::try_new_with_log_store(log_store)
+            .await
+            .unwrap();
+        drain_recorded_object_store_operations(&mut operations).await;
+
+        // The commit reads nothing before it writes the version, so the first read is the refresh.
+        tokio::select! {
+            biased;
+            _ = operations.recv() => {}
+            result = table.commit(vec![application_transaction_add("part-1.parquet")]) => {
+                panic!("the commit finished: {result:?}")
+            }
+        }
+        assert_eq!(table.version(), 1);
+
+        let version = table
+            .commit(vec![application_transaction_add("part-2.parquet")])
+            .await
+            .unwrap();
+        assert_eq!(version, 2);
+    }
+
     #[tokio::test]
     async fn test_consecutive_commits() {
         use crate::writer::{DeltaWriter, RecordBatchWriter};
