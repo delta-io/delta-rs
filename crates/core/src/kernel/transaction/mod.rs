@@ -1523,6 +1523,32 @@ mod tests {
     }
 
     #[test]
+    fn reserved_commit_info_keys_match_typed_fields() {
+        // Specify every field so adding a typed field requires checking its serialized name.
+        let info = CommitInfo {
+            timestamp: Some(1),
+            in_commit_timestamp: Some(1),
+            user_id: Some(String::new()),
+            user_name: Some(String::new()),
+            operation: Some(String::new()),
+            operation_parameters: Some(HashMap::new()),
+            read_version: Some(0),
+            isolation_level: Some(IsolationLevel::Serializable),
+            is_blind_append: Some(false),
+            engine_info: Some(String::new()),
+            txn_id: Some(String::new()),
+            info: HashMap::new(),
+            user_metadata: Some(String::new()),
+        };
+        let serialized = serde_json::to_value(info).unwrap();
+        let fields = serialized.as_object().unwrap();
+        for key in fields.keys() {
+            assert!(RESERVED_COMMIT_INFO_KEYS.contains(&key.as_str()), "{key}");
+        }
+        assert_eq!(fields.len(), RESERVED_COMMIT_INFO_KEYS.len());
+    }
+
+    #[test]
     fn test_commit_data_strips_and_promotes_reserved_metadata() {
         let data = CommitData::new(
             vec![],
@@ -1556,23 +1582,27 @@ mod tests {
         assert_ne!(info.engine_info.as_deref(), Some("custom-engine"));
         assert_eq!(info.info.get("custom"), Some(&json!({"kept": true})));
 
-        for key in [
-            "timestamp",
-            "userId",
-            "userName",
-            "operation",
-            "operationParameters",
-            "readVersion",
-            "isolationLevel",
-            "isBlindAppend",
-            "engineInfo",
-            "userMetadata",
-        ] {
+        for &key in RESERVED_COMMIT_INFO_KEYS {
             assert!(
                 !info.info.contains_key(key),
                 "reserved key {key} must not remain in flattened commit info"
             );
         }
+    }
+
+    #[test]
+    fn commit_info_serializes_in_commit_timestamp_once() {
+        let mut data = CommitData::new(
+            vec![],
+            append(),
+            HashMap::from([("inCommitTimestamp".to_owned(), json!(1))]),
+            vec![],
+        );
+        assert!(data.update_commit_info(0, Some(100)));
+
+        // Deserialize the bytes directly so duplicate fields cannot collapse into a JSON map.
+        let action: Action = serde_json::from_slice(&data.get_bytes().unwrap()).unwrap();
+        assert_eq!(action, data.actions[0]);
     }
 
     #[test]
@@ -1691,6 +1721,7 @@ mod tests {
                 ("userName".to_owned(), json!(123)),
                 ("readVersion".to_owned(), json!("abc")),
                 ("isBlindAppend".to_owned(), json!("not-a-bool")),
+                ("txnId".to_owned(), json!(123)),
                 ("custom".to_owned(), json!("kept")),
             ]),
             vec![],
@@ -1703,6 +1734,8 @@ mod tests {
         assert!(!info.info.contains_key("userName"));
         assert!(!info.info.contains_key("readVersion"));
         assert!(!info.info.contains_key("isBlindAppend"));
+        assert!(!info.info.contains_key("txnId"));
+        assert!(uuid::Uuid::parse_str(info.txn_id.as_deref().unwrap()).is_ok());
     }
 
     #[cfg(feature = "datafusion")]

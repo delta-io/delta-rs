@@ -86,6 +86,7 @@ def _manual_write_transaction_parts(
 
 def test_custom_metadata_json_values_round_trip(tmp_path: pathlib.Path) -> None:
     custom_metadata = {
+        "txnId": "job-42",
         "intValue": 7,
         "nested": {"flag": True, "items": [1, None, {"name": "value"}]},
         "boolValue": False,
@@ -99,12 +100,14 @@ def test_custom_metadata_json_values_round_trip(tmp_path: pathlib.Path) -> None:
     )
 
     history = next(DeltaTable(tmp_path).history(1))
+    assert history["txnId"] == "job-42"
     assert history["intValue"] == 7
     assert history["nested"] == {"flag": True, "items": [1, None, {"name": "value"}]}
     assert history["boolValue"] is False
     assert history["nullValue"] is None
 
     raw_commit_info = _commit_info_from_log(tmp_path)
+    assert raw_commit_info["txnId"] == "job-42"
     assert raw_commit_info["intValue"] == 7
 
 
@@ -173,6 +176,8 @@ def test_operation_parameters_merge_without_duplicate_json_keys(
         ({"readVersion": "1"}, "readVersion"),
         ({"isolationLevel": "NotAnIsolationLevel"}, "isolationLevel"),
         ({"userName": 123}, "userName"),
+        ({"txnId": 123}, "txnId"),
+        ({"inCommitTimestamp": 123}, "inCommitTimestamp"),
         ({"timestamp": 123}, "timestamp"),
         ({"operation": "WRITE"}, "operation"),
         ({"engineInfo": "custom-engine"}, "engineInfo"),
