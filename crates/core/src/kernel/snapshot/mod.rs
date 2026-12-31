@@ -220,6 +220,14 @@ fn is_missing_table(error: &delta_kernel::Error) -> bool {
 }
 
 impl Snapshot {
+    /// Wrap a kernel snapshot. Active files are read from the log when they are requested.
+    pub(crate) fn from_kernel(inner: Arc<KernelSnapshot>) -> Self {
+        Self {
+            inner,
+            materialized_files: None,
+        }
+    }
+
     /// Build a snapshot of the table at `table_root` using the provided kernel `engine`.
     ///
     /// When `version` is `None` the latest available version is loaded. This is the engine-aware
@@ -273,10 +281,7 @@ impl Snapshot {
             }
         };
 
-        Ok(Self {
-            inner: snapshot,
-            materialized_files: None,
-        })
+        Ok(Self::from_kernel(snapshot))
     }
 
     /// Create a new [`Snapshot`] instance
