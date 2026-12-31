@@ -54,8 +54,8 @@ use crate::delta_datafusion::{
 };
 use crate::errors::{DeltaResult, DeltaTableError};
 use crate::kernel::transaction::{CommitBuilder, CommitProperties, DEFAULT_RETRIES, PROTOCOL};
-use crate::kernel::{Action, Add, DataType, PartitionsExt, Remove, StructType, Version};
-use crate::kernel::{EagerSnapshot, LogicalFileView, resolve_snapshot};
+use crate::kernel::{Action, Add, DataType, PartitionsExt, Remove, Snapshot, StructType, Version};
+use crate::kernel::{LogicalFileView, resolve_snapshot};
 use crate::logstore::with_operation;
 use crate::logstore::{LogStore, LogStoreRef, ObjectStoreRef};
 use crate::protocol::DeltaOperation;
@@ -281,7 +281,7 @@ pub enum OptimizeType {
 /// table's configuration is read. Otherwise a default value is used.
 pub struct OptimizeBuilder<'a> {
     /// A snapshot of the to-be-optimized table's state
-    snapshot: Option<EagerSnapshot>,
+    snapshot: Option<Arc<Snapshot>>,
     /// Delta object store for handling data files
     log_store: LogStoreRef,
     /// Filters to select specific table partitions to be optimized
@@ -308,7 +308,7 @@ pub struct OptimizeBuilder<'a> {
 
 impl<'a> OptimizeBuilder<'a> {
     /// Create a new [`OptimizeBuilder`]
-    pub(crate) fn new(log_store: LogStoreRef, snapshot: Option<EagerSnapshot>) -> Self {
+    pub(crate) fn new(log_store: LogStoreRef, snapshot: Option<Arc<Snapshot>>) -> Self {
         Self {
             snapshot,
             log_store,
@@ -665,53 +665,25 @@ type ParquetReadStream = BoxStream<'static, Result<RecordBatch, ParquetError>>;
 
 #[derive(Clone)]
 struct SelectedFileScanFactory {
-    snapshot: EagerSnapshot,
+    snapshot: Arc<Snapshot>,
     log_store: LogStoreRef,
     scan_config: DeltaScanConfig,
-    row_by_path: Arc<HashMap<String, (usize, usize)>>,
+    /// Table version at which the bins were planned.
+    version: Version,
 }
 
 impl SelectedFileScanFactory {
-    fn new(snapshot: &EagerSnapshot, log_store: LogStoreRef, scan_config: DeltaScanConfig) -> Self {
-        let row_by_path = snapshot
-            .snapshot()
-            .materialized_files()
-            .into_iter()
-            .flat_map(|materialized_files| materialized_files.batches.iter().enumerate())
-            .flat_map(|(batch_index, batch)| {
-                (0..batch.num_rows()).map(move |row| {
-                    let path = LogicalFileView::new(batch.clone(), row).path().into_owned();
-                    (path, (batch_index, row))
-                })
-            })
-            .collect();
-        Self {
-            snapshot: snapshot.clone(),
-            log_store,
-            scan_config,
-            row_by_path: Arc::new(row_by_path),
-        }
-    }
-
     fn provider_for(&self, files: &MergeBin) -> Result<DeltaScanNext, DeltaTableError> {
         let provider = DeltaScanNext::new(self.snapshot.clone(), self.scan_config.clone())?
-            .with_log_store(self.log_store.clone());
-        let provider = match self.seed_rows(files) {
-            Some(seed_rows) => provider.with_seed_rows(seed_rows),
+            .with_log_store(self.log_store.clone())
+            .with_adds(files.iter().cloned());
+        // Without the rows of the bin the scan reads the log to find its files.
+        Ok(match &files.scan_rows {
+            Some(rows) => provider.with_seed_rows(self.version, rows.clone()),
             None => provider,
-        };
-        Ok(provider.with_adds(files.iter().cloned()))
-    }
-
-    /// Positions of the bin's files, or `None` if one is not materialized.
-    fn seed_rows(&self, files: &MergeBin) -> Option<Vec<(usize, usize)>> {
-        files
-            .iter()
-            .map(|add| self.row_by_path.get(&add.path).copied())
-            .collect()
+        })
     }
 }
-
 impl MergePlan {
     /// Rewrites files in a single partition.
     ///
@@ -890,7 +862,7 @@ impl MergePlan {
     pub async fn execute(
         mut self,
         log_store: LogStoreRef,
-        snapshot: &EagerSnapshot,
+        snapshot: &Snapshot,
         max_concurrent_tasks: usize,
         min_commit_interval: Option<Duration>,
         commit_properties: CommitProperties,
@@ -916,17 +888,18 @@ impl MergePlan {
         // `OptimizeBuilder` registers the parent store before it opens the write scope, so this
         // only registers a store for callers that run a plan directly with an unscoped store.
         update_datafusion_session(read_session.as_ref(), log_store.as_ref())?;
+        let scan_factory = SelectedFileScanFactory {
+            snapshot: Arc::new(snapshot.clone()),
+            log_store: log_store.clone(),
+            scan_config: self.scan_config.clone(),
+            version: self.read_table_version,
+        };
 
         let mut stream = match operations {
             OptimizeOperations::Compact(bins) => {
                 let read_context = Arc::new(SessionContext::new_with_state(
                     read_session.as_ref().clone(),
                 ));
-                let scan_factory = SelectedFileScanFactory::new(
-                    snapshot,
-                    log_store.clone(),
-                    self.scan_config.clone(),
-                );
                 let task_parameters = self.task_parameters.clone();
 
                 futures::stream::iter(bins)
@@ -978,11 +951,6 @@ impl MergePlan {
                     object_store,
                 )?);
                 let task_parameters = self.task_parameters.clone();
-                let scan_factory = SelectedFileScanFactory::new(
-                    snapshot,
-                    log_store.clone(),
-                    self.scan_config.clone(),
-                );
 
                 // For each rewrite evaluate the predicate and then modify each expression
                 // to either compute the new value or obtain the old one then write these batches
@@ -1116,7 +1084,7 @@ impl MergePlan {
                         self.task_parameters.input_parameters.clone().try_into()?,
                     )
                     .await?;
-                snapshot = commit.snapshot().snapshot;
+                snapshot = commit.snapshot().snapshot().as_ref().clone();
                 commits_made += 1;
             }
 
@@ -1143,7 +1111,7 @@ impl MergePlan {
 pub async fn create_merge_plan(
     log_store: &dyn LogStore,
     optimize_type: OptimizeType,
-    snapshot: &EagerSnapshot,
+    snapshot: &Snapshot,
     filters: &[FilterLiteral<'_>],
     target_size: Option<NonZeroU64>,
     writer_properties: DeltaWriterProperties,
@@ -1168,7 +1136,7 @@ pub async fn create_merge_plan(
 async fn create_merge_plan_with_deleted_rows_ratio(
     log_store: &dyn LogStore,
     optimize_type: OptimizeType,
-    snapshot: &EagerSnapshot,
+    snapshot: &Snapshot,
     filters: &[FilterLiteral<'_>],
     target_size: Option<NonZeroU64>,
     max_deleted_rows_ratio: f64,
@@ -1255,6 +1223,9 @@ async fn create_merge_plan_with_deleted_rows_ratio(
 struct MergeBin {
     files: Vec<Add>,
     size_bytes: u64,
+    /// The log replay rows of `files`. The rewrite scan replays the files from them, so it
+    /// does not read the log again.
+    scan_rows: Option<RecordBatch>,
 }
 
 impl MergeBin {
@@ -1262,6 +1233,7 @@ impl MergeBin {
         MergeBin {
             files: Vec::new(),
             size_bytes: 0,
+            scan_rows: None,
         }
     }
 
@@ -1390,9 +1362,23 @@ fn exceeds_deleted_rows_ratio(file: &LogicalFileView, max_ratio: f64) -> bool {
     deleted_rows / num_records as f64 > max_ratio
 }
 
+/// Give every bin the log replay rows of its files, from the rows that the planner read.
+fn keep_scan_rows(
+    operations: &mut HashMap<String, (IndexMap<String, Scalar>, Vec<MergeBin>)>,
+    rows_by_path: &HashMap<String, LogicalFileView>,
+) -> DeltaResult<()> {
+    for bin in operations.values_mut().flat_map(|(_, bins)| bins) {
+        let rows: Option<Vec<_>> = bin.iter().map(|add| rows_by_path.get(&add.path)).collect();
+        bin.scan_rows = rows
+            .map(|rows| LogicalFileView::scan_rows(&rows))
+            .transpose()?;
+    }
+    Ok(())
+}
+
 async fn build_compaction_plan(
     log_store: &dyn LogStore,
-    snapshot: &EagerSnapshot,
+    snapshot: &Snapshot,
     filters: &[FilterLiteral<'_>],
     target_size: NonZeroU64,
     max_deleted_rows_ratio: f64,
@@ -1403,6 +1389,7 @@ async fn build_compaction_plan(
     let mut planner_stats = PlannerStats::preserve_locality();
     let mut partition_files: HashMap<String, PartitionFileEntry> = HashMap::new();
     let mut files_with_many_deleted_rows: HashSet<String> = HashSet::new();
+    let mut rows_by_path: HashMap<String, LogicalFileView> = HashMap::new();
     let partition_columns = snapshot.metadata().partition_columns();
     let table_schema = snapshot.schema();
 
@@ -1444,8 +1431,10 @@ async fn build_compaction_plan(
             continue;
         }
 
+        let add = file.to_add();
+        rows_by_path.insert(add.path.clone(), file);
         entry.2.push(OrderedFileCandidate {
-            add: file.to_add(),
+            add,
             stable_ordinal,
             size_bytes: object_meta.size,
         });
@@ -1479,6 +1468,7 @@ async fn build_compaction_plan(
             .max(bins.iter().map(MergeBin::len).max().unwrap_or(0));
     }
     operations.retain(|_, (_, files)| !files.is_empty());
+    keep_scan_rows(&mut operations, &rows_by_path)?;
 
     metrics.partitions_optimized = operations.len() as u64;
 
@@ -1521,7 +1511,7 @@ fn validate_zorder_column(schema: &StructType, column: &str) -> Result<(), Delta
 async fn build_zorder_plan(
     log_store: &dyn LogStore,
     zorder_columns: Vec<String>,
-    snapshot: &EagerSnapshot,
+    snapshot: &Snapshot,
     partition_keys: &[String],
     filters: &[FilterLiteral<'_>],
     max_input_bytes_per_bin: Option<NonZeroU64>,
@@ -1559,6 +1549,7 @@ async fn build_zorder_plan(
         )?))
     };
 
+    let mut rows_by_path: HashMap<String, LogicalFileView> = HashMap::new();
     let mut file_stream = snapshot.file_views(log_store, predicate);
     while let Some(file) = file_stream.next().await {
         let file = file?;
@@ -1568,11 +1559,13 @@ async fn build_zorder_plan(
             snapshot.table_configuration().column_mapping_mode(),
         )?;
         metrics.total_considered_files += 1;
+        let add = file.to_add();
+        rows_by_path.insert(add.path.clone(), file);
         partition_files
             .entry(partition_values.hive_partition_path())
             .or_insert_with(|| (partition_values, MergeBin::new()))
             .1
-            .add(file.to_add());
+            .add(add);
         debug!(
             num_partitions = partition_files.len(),
             "built zorder partition plan"
@@ -1589,6 +1582,7 @@ async fn build_zorder_plan(
         let bins = plan_zorder_bins(files, max_input_bytes_per_bin)?;
         operations.insert(part, (partition, bins));
     }
+    keep_scan_rows(&mut operations, &rows_by_path)?;
 
     let max_bin_span_files = operations
         .values()
@@ -1779,32 +1773,47 @@ mod compact_planner_tests {
     async fn test_bin_scan_replays_only_the_bin_files() -> DeltaResult<()> {
         use crate::delta_datafusion::{FileSelection, MissingSelectedFilePolicy, create_session};
         use crate::test_utils::TestTables;
+        use crate::test_utils::object_store::{
+            drain_recorded_object_store_operations, recording_log_store,
+        };
 
         let table = TestTables::Delta0_8_0SpecialPartitioned
             .table_builder()?
             .load()
             .await?;
-        let snapshot = table.snapshot()?.snapshot();
-        let adds: Vec<_> = snapshot
-            .try_log_data()?
+        let (log_store, mut operations) = recording_log_store(table.log_store());
+        let snapshot = table.state()?.snapshot().clone();
+        let files: Vec<LogicalFileView> = snapshot
+            .file_views(log_store.as_ref(), None)
+            .try_collect()
+            .await?;
+        let bin_file = files
             .iter()
-            .map(|file| file.to_add())
-            .collect();
-        let bin_file = adds
-            .iter()
-            .find(|add| add.partition_values["x"].as_deref() == Some("B B"))
+            .find(|file| file.partition_values_map()["x"].as_deref() == Some("B B"))
             .expect("file for partition B B");
-        let factory =
-            SelectedFileScanFactory::new(snapshot, table.log_store(), DeltaScanConfig::default());
-        let bin = MergeBin::from_file(bin_file.clone());
+        let mut bin = MergeBin::from_file(bin_file.to_add());
+        bin.scan_rows = Some(LogicalFileView::scan_rows(&[bin_file])?);
+        let factory = SelectedFileScanFactory {
+            snapshot: snapshot.clone(),
+            log_store: log_store.clone(),
+            scan_config: DeltaScanConfig::default(),
+            version: snapshot.version(),
+        };
         let provider = factory.provider_for(&bin)?;
+        let (seed_version, seed_rows) = provider.seed_rows().expect("bin seed").clone();
 
-        // Request both files so the bin's seed alone determines which rows are visible.
-        let selection = FileSelection::from_adds(adds)
+        // Request both files so the rows of the bin alone determine which files are read.
+        let selection = FileSelection::from_adds(files.iter().map(|file| file.to_add()))
             .with_missing_file_policy(MissingSelectedFilePolicy::Ignore);
-        let batches = create_session()
-            .into_inner()
-            .read_table(Arc::new(provider.with_file_selection(selection)))?
+        // A session has a store for local files already, so register the recording one.
+        let session = create_session().into_inner();
+        session.register_object_store(log_store.root_url(), log_store.root_object_store());
+        drain_recorded_object_store_operations(&mut operations).await;
+        let provider = provider
+            .with_file_selection(selection)
+            .with_seed_rows(seed_version, seed_rows);
+        let batches = session
+            .read_table(Arc::new(provider))?
             .select_columns(&["x"])?
             .collect()
             .await?;
@@ -1812,6 +1821,74 @@ mod compact_planner_tests {
             &["+-----+", "| x   |", "+-----+", "| B B |", "+-----+"],
             &batches
         );
+
+        // The table state holds no files, and the scan did not read the log to get them.
+        assert!(!snapshot.has_materialized_files_for_test());
+        let log_reads: Vec<_> = drain_recorded_object_store_operations(&mut operations)
+            .await
+            .into_iter()
+            .filter(|operation| operation.is_log_replay_read())
+            .collect();
+        assert!(
+            log_reads.is_empty(),
+            "the bin scan read the log: {log_reads:?}"
+        );
+
+        // The same scan without the rows of the bin has to read the log.
+        bin.scan_rows = None;
+        session
+            .read_table(Arc::new(factory.provider_for(&bin)?))?
+            .select_columns(&["x"])?
+            .collect()
+            .await?;
+        assert!(
+            drain_recorded_object_store_operations(&mut operations)
+                .await
+                .iter()
+                .any(|operation| operation.is_log_replay_read())
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_planned_bins_keep_the_scan_rows_of_their_files() -> DeltaResult<()> {
+        use crate::delta_datafusion::create_session;
+        use crate::test_utils::TestTables;
+        use crate::{FilterOp, FilterValue};
+
+        // The table has one file in each of its two partitions.
+        let table = TestTables::Delta0_8_0SpecialPartitioned
+            .table_builder()?
+            .load()
+            .await?;
+        let snapshot = table.state()?.snapshot();
+        let filters = [("x", FilterOp::Eq, FilterValue::Scalar("B B"))];
+        let plan = create_merge_plan(
+            table.log_store().as_ref(),
+            OptimizeType::ZOrder(vec!["y".to_string()]),
+            snapshot,
+            &filters,
+            None,
+            DeltaWriterProperties::default(),
+            create_session().into_inner().state(),
+        )
+        .await?;
+        let OptimizeOperations::ZOrder(_, partitions) = &plan.operations else {
+            panic!("expected a z-order plan");
+        };
+        let bins: Vec<&MergeBin> = partitions.values().flat_map(|(_, bins)| bins).collect();
+        assert_eq!(bins.len(), 1);
+        assert_eq!(bins[0].files.len(), 1);
+        assert_eq!(
+            bins[0].files[0].partition_values["x"].as_deref(),
+            Some("B B")
+        );
+        let rows = bins[0].scan_rows.clone().expect("the bin has its rows");
+        assert_eq!(rows.num_rows(), 1);
+        assert_eq!(LogicalFileView::new(rows, 0).path(), bins[0].files[0].path);
+
+        // Planning leaves the table state without files.
+        assert!(!snapshot.has_materialized_files_for_test());
         Ok(())
     }
 }
@@ -1995,10 +2072,10 @@ pub(super) mod zorder {
                     "| int | str | int_large |",
                     "+-----+-----+-----------+",
                     "| 5   |     | 5         |",
-                    "| 4   | x   | 40        |",
-                    "| 2   | x   | 2000      |",
                     "| 3   | a   | 300       |",
                     "| 1   | a   | 10000     |",
+                    "| 4   | x   | 40        |",
+                    "| 2   | x   | 2000      |",
                     "+-----+-----+-----------+",
                 ];
 
@@ -2241,8 +2318,10 @@ pub(super) mod zorder {
                 // `num_columns` bits, offset by `col_pos` when interleaving.
                 // So if there are 3 columns, and we are the second column, then
                 // we place values at index: 1, 4, 7, 10, etc.
-                let bit_pos = (bit_i * num_columns) + col_pos;
-                let out_pos = (row_offset * 8) + bit_pos;
+                // Keys compare from the most significant bit of each byte, while bit
+                // indices start at the least significant one, hence the `^ 7`.
+                let bit_pos = ((bit_i ^ 7) * num_columns) + col_pos;
+                let out_pos = (row_offset * 8) + (bit_pos ^ 7);
                 // Safety: we pre-sized the output vector in the outer function
                 unsafe { set_bit_raw(out.as_mut_ptr(), out_pos) };
             }
@@ -2305,14 +2384,22 @@ pub(super) mod zorder {
             assert_eq!(
                 data.value_data(),
                 &[
-                    28, 0, 0, 133, 128, 13, 130, 0, 9, 128, 4, 9, 128, 32, 9, 2, 0, 9, 130, 4, 1,
-                    16, 32, 9, 18, 32, 9, 147, 36, 73, 16, 36, 1, 0, 0, 1, 2, 0, 8, 0, 0, 1, 144,
-                    4, 9, 2, 0, 9, 28, 0, 0, 26, 129, 13, 2, 0, 9, 128, 32, 9, 0, 0, 0, 0, 0, 0, 0,
-                    0, 0, 0, 0, 0, 0, 0, 0, 19, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-                    0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+                    0, 0, 49, 27, 0, 133, 9, 0, 130, 9, 4, 128, 9, 32, 128, 9, 0, 2, 1, 4, 130, 9,
+                    32, 16, 9, 32, 18, 73, 36, 150, 1, 36, 16, 1, 0, 0, 8, 0, 2, 1, 0, 0, 9, 4,
+                    144, 9, 0, 2, 0, 0, 49, 27, 0, 114, 9, 0, 2, 9, 32, 128, 0, 0, 0, 0, 0, 0, 0,
+                    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 22, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+                    0, 0, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
                     0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0
                 ]
             );
+        }
+
+        #[test]
+        fn test_keeps_increasing_rows_in_order() {
+            let column: ArrayRef = Arc::new(UInt8Array::from_iter_values(0..=u8::MAX));
+            let keys = zorder_key(&[column.clone(), column]).unwrap();
+            let keys: &BinaryArray = as_generic_binary_array(&keys);
+            assert!(keys.iter().is_sorted());
         }
 
         #[tokio::test]
@@ -2588,7 +2675,7 @@ mod compaction_commit_tests {
                 .unwrap();
         }
 
-        let snapshot = table.snapshot().unwrap().snapshot().clone();
+        let snapshot = table.state().unwrap().snapshot().clone();
         let files: Vec<_> = snapshot
             .file_views(table.log_store().as_ref(), None)
             .try_collect()

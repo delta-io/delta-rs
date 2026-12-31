@@ -23,6 +23,7 @@
 use std::cmp::max;
 use std::collections::HashSet;
 use std::ops::BitXor;
+use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use chrono::{DateTime, Utc};
@@ -34,8 +35,8 @@ use serde::Serialize;
 
 use crate::kernel::transaction::{CommitBuilder, CommitProperties};
 use crate::kernel::{
-    Action, ActiveAddOptions, Add, AddStatsPolicy, EagerSnapshot, LogicalFileView,
-    ProtocolExt as _, ProtocolInner, Remove, Snapshot, Version, resolve_snapshot,
+    Action, ActiveAddOptions, Add, AddStatsPolicy, LogicalFileView, ProtocolExt as _,
+    ProtocolInner, Remove, Snapshot, Version, resolve_snapshot,
 };
 use crate::logstore::with_operation;
 use crate::logstore::{LogStore, LogStoreRef};
@@ -78,7 +79,7 @@ pub struct RestoreMetrics {
 /// See this module's documentation for more information
 pub struct RestoreBuilder {
     /// A snapshot of the to-be-restored table's state
-    snapshot: Option<EagerSnapshot>,
+    snapshot: Option<Arc<Snapshot>>,
     /// Delta object store for handling data files
     log_store: LogStoreRef,
     /// Version to restore
@@ -95,7 +96,7 @@ pub struct RestoreBuilder {
 
 impl RestoreBuilder {
     /// Create a new [`RestoreBuilder`]
-    pub(crate) fn new(log_store: LogStoreRef, snapshot: Option<EagerSnapshot>) -> Self {
+    pub(crate) fn new(log_store: LogStoreRef, snapshot: Option<Arc<Snapshot>>) -> Self {
         Self {
             snapshot,
             log_store,
@@ -145,12 +146,14 @@ async fn plan_restore_file_changes(
     target: &Snapshot,
     deletion_timestamp: i64,
 ) -> DeltaResult<(Vec<Add>, Vec<Remove>)> {
+    // The restored files are committed as new add actions, so they need their full stats.
+    // A checkpoint can hold the stats only in their parsed form, which a raw JSON read misses.
     let target_files: Vec<_> = target
         .active_adds(
             log_store,
             ActiveAddOptions {
                 predicate: None,
-                stats: AddStatsPolicy::RawJson,
+                stats: AddStatsPolicy::Parsed,
             },
         )
         .try_collect()
@@ -213,7 +216,7 @@ fn restore_file_key(file: &LogicalFileView) -> (Path, Option<String>) {
 #[allow(clippy::too_many_arguments)]
 async fn execute(
     log_store: LogStoreRef,
-    snapshot: EagerSnapshot,
+    snapshot: Arc<Snapshot>,
     version_to_restore: Option<Version>,
     datetime_to_restore: Option<DateTime<Utc>>,
     ignore_missing_files: bool,
@@ -237,9 +240,9 @@ async fn execute(
         }
     }
 
-    let current_snapshot: &Snapshot = snapshot.snapshot();
-    let snapshot_restored = table.snapshot()?;
-    let target_snapshot: &Snapshot = snapshot_restored.snapshot().snapshot();
+    let current_snapshot: &Snapshot = &snapshot;
+    let snapshot_restored = table.state()?;
+    let target_snapshot: &Snapshot = snapshot_restored.snapshot();
     let version = target_snapshot.version();
 
     if version >= current_snapshot.version() {
@@ -383,6 +386,7 @@ mod tests {
     use std::collections::HashMap;
 
     use super::*;
+    use crate::kernel::EagerSnapshot;
     use crate::kernel::{
         DataType, DeletionVectorDescriptor, PrimitiveType, Snapshot, StorageType, StructField,
     };
@@ -395,7 +399,7 @@ mod tests {
         CommitBuilder::default()
             .with_actions(actions)
             .build(
-                Some(table.snapshot()?),
+                Some(table.state()?),
                 table.log_store(),
                 DeltaOperation::Write {
                     mode: SaveMode::Append,
@@ -609,6 +613,71 @@ mod tests {
         assert_eq!(removes[0].deletion_timestamp, Some(123));
         assert!(!current.has_materialized_files_for_test());
         assert!(!target.has_materialized_files_for_test());
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn restore_keeps_stats_from_a_checkpoint_with_only_struct_stats() -> DeltaResult<()> {
+        // The checkpoint at version 1 of this table holds the stats only as `stats_parsed`.
+        let file = "struct-stats.parquet";
+        let mut table = DeltaTable::new_in_memory()
+            .create()
+            .with_columns([StructField::new(
+                "id".to_string(),
+                DataType::Primitive(PrimitiveType::Integer),
+                true,
+            )])
+            .with_configuration([
+                ("delta.checkpoint.writeStatsAsJson", Some("false")),
+                ("delta.checkpoint.writeStatsAsStruct", Some("true")),
+            ])
+            .await?;
+        let mut add = crate::test_utils::make_test_add(file, &[], 1_725_000_000_000);
+        add.stats = Some(
+            r#"{"numRecords":1,"minValues":{"id":0},"maxValues":{"id":0},"nullCount":{"id":0}}"#
+                .to_string(),
+        );
+        commit_actions(&table, vec![Action::Add(add)]).await?;
+        table.load().await?;
+        crate::checkpoints::create_checkpoint(&table).await?;
+
+        // Remove the file of the checkpoint from the table, so the restore has to add it back.
+        let remove = Remove {
+            path: file.to_string(),
+            data_change: true,
+            deletion_timestamp: Some(1_725_000_001_000),
+            ..Default::default()
+        };
+        commit_actions(&table, vec![Action::Remove(remove)]).await?;
+        table.load().await?;
+
+        let (table, metrics) = table
+            .restore()
+            .with_version_to_restore(1)
+            .with_ignore_missing_files(true)
+            .await?;
+        assert_eq!(metrics.num_restored_file, 1);
+
+        let version = table.version().unwrap();
+        let commit = table
+            .log_store()
+            .read_commit_entry(version)
+            .await?
+            .expect("the restore commit exists");
+        let restored = crate::logstore::get_actions(version, &commit)?
+            .into_iter()
+            .find_map(|action| match action {
+                Action::Add(add) if add.path == file => Some(add),
+                _ => None,
+            })
+            .expect("the restore adds the removed file back");
+        let stats: serde_json::Value =
+            serde_json::from_str(restored.stats.as_deref().expect("the add has stats"))?;
+        assert_eq!(stats["numRecords"], 1);
+        assert_eq!(stats["minValues"]["id"], 0);
+        assert_eq!(stats["maxValues"]["id"], 0);
+        assert_eq!(stats["nullCount"]["id"], 0);
 
         Ok(())
     }

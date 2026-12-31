@@ -420,8 +420,8 @@ async fn test_read_table_features() -> DeltaResult<()> {
     let table_uri =
         Url::from_directory_path(std::fs::canonicalize(path)?).expect("Failed to create Url path");
     let table = deltalake_core::open_table(table_uri).await?;
-    let rf = table.snapshot()?.protocol().reader_features();
-    let wf = table.snapshot()?.protocol().writer_features();
+    let rf = table.state()?.protocol().reader_features();
+    let wf = table.state()?.protocol().writer_features();
 
     assert!(rf.is_some());
     assert!(wf.is_some());
@@ -443,7 +443,7 @@ async fn read_delta_table_from_dlt() {
     .await
     .unwrap();
     assert_eq!(table.version(), Some(1));
-    assert!(table.snapshot().is_ok());
+    assert!(table.state().is_ok());
 }
 
 #[tokio::test]
@@ -453,7 +453,7 @@ async fn read_delta_table_with_null_stats_in_notnull_struct() {
     let table_uri = Url::from_directory_path(std::fs::canonicalize(&table_path).unwrap()).unwrap();
     let table = deltalake_core::open_table(table_uri).await.unwrap();
     assert_eq!(table.version(), Some(1));
-    assert!(table.snapshot().is_ok());
+    assert!(table.state().is_ok());
 }
 
 #[tokio::test]
@@ -468,5 +468,5 @@ async fn read_delta_table_with_renamed_partitioning_column() {
     .await
     .unwrap();
     assert_eq!(table.version(), Some(4));
-    assert!(table.snapshot().is_ok());
+    assert!(table.state().is_ok());
 }

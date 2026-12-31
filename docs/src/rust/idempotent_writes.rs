@@ -18,7 +18,7 @@ async fn append_batch(
     batch: RecordBatch,
 ) -> Result<(DeltaTable, bool), DeltaTableError> {
     let last = table
-        .snapshot()?
+        .state()?
         .transaction_version(table.log_store().as_ref(), APP_ID)
         .await?;
     if last.is_some_and(|version| batch_id <= version) {
@@ -76,7 +76,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             // was taken. Refresh and check whether it already covered this batch.
             table.update_incremental(None).await?;
             let last = table
-                .snapshot()?
+                .state()?
                 .transaction_version(table.log_store().as_ref(), APP_ID)
                 .await?;
             if last.is_none_or(|version| version < 2) {

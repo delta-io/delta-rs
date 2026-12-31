@@ -760,7 +760,7 @@ mod tests {
     }
 
     async fn add_file_diagnostics(table: &DeltaTable) -> TestResult<Vec<(String, Option<usize>)>> {
-        let state = table.snapshot()?;
+        let state = table.state()?;
         let log_store = table.log_store();
         Ok(state
             .snapshot()
@@ -773,7 +773,7 @@ mod tests {
     async fn add_file_dv_diagnostics(
         table: &DeltaTable,
     ) -> TestResult<Vec<(String, Option<usize>, usize)>> {
-        let state = table.snapshot()?;
+        let state = table.state()?;
         let log_store = table.log_store();
         Ok(state
             .snapshot()
@@ -1149,7 +1149,7 @@ mod tests {
                     .with_batch_size(2),
             );
             session.register_table("delta_table", Arc::clone(&provider))?;
-            for (clause, expected) in [("LIMIT 2", 2), ("LIMIT 5 OFFSET 2", 4)] {
+            for (clause, expected) in [("LIMIT 4", 4), ("LIMIT 5 OFFSET 2", 4)] {
                 let plan = session
                     .sql(&format!("SELECT part FROM delta_table {clause}"))
                     .await?
@@ -1161,7 +1161,7 @@ mod tests {
                         .downcast_ref::<DeltaScanMetaExec>()
                         .is_some_and(|exec| {
                             exec.input.len() == partitions
-                                && (clause != "LIMIT 2" || exec.fetch() == Some(2))
+                                && (clause != "LIMIT 4" || exec.fetch() == Some(4))
                         }))
                 })?;
                 let batches = datafusion::physical_plan::collect(plan, session.task_ctx()).await?;

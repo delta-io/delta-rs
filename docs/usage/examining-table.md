@@ -197,7 +197,7 @@ data frame of the add actions data using `DeltaTable.get_add_actions`:
     ```rust
     let delta_path = Url::from_directory_path("/tmp/some-table").unwrap();
     let table = open_table(delta_path).await?;
-    let actions = table.snapshot()?.add_actions_table(true)?;
+    let actions = table.eager_snapshot().await?.add_actions_table(true)?;
     println!("{}", pretty_format_batches(&vec![actions])?);
     ```
 This works even with past versions of the table:
@@ -215,7 +215,7 @@ This works even with past versions of the table:
     let delta_path = Url::from_directory_path("/rust/tests/data/simple_table").unwrap();
     let mut table = deltalake::open_table(delta_path).await?;
     table.load_version(0).await?;
-    let actions = table.snapshot()?.add_actions_table(true)?;
+    let actions = table.eager_snapshot().await?.add_actions_table(true)?;
     println!("{}", pretty_format_batches(&vec![actions])?);
     ```
 

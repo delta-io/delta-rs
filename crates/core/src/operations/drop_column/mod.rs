@@ -38,7 +38,7 @@ use crate::delta_datafusion::expr::{
 };
 use crate::kernel::transaction::{CommitBuilder, CommitProperties, PROTOCOL};
 use crate::kernel::{
-    Action, EagerSnapshot, MetadataExt as _, ProtocolExt as _, SnapshotMetadataRef, StructTypeExt,
+    Action, MetadataExt as _, ProtocolExt as _, Snapshot, SnapshotMetadataRef, StructTypeExt,
     resolve_snapshot,
 };
 use crate::logstore::{LogStoreRef, with_operation};
@@ -50,7 +50,7 @@ use crate::{DeltaResult, DeltaTable, DeltaTableError};
 /// Drop one or more columns, or fields nested inside them, from a column-mapped table.
 pub struct DropColumnsBuilder {
     /// A snapshot of the table's state
-    snapshot: Option<EagerSnapshot>,
+    snapshot: Option<Arc<Snapshot>>,
     /// The names of the columns to drop
     column_names: Vec<String>,
     /// Raise if a requested column doesn't exist
@@ -65,7 +65,7 @@ pub struct DropColumnsBuilder {
 
 impl DropColumnsBuilder {
     /// Create a new builder
-    pub(crate) fn new(log_store: LogStoreRef, snapshot: Option<EagerSnapshot>) -> Self {
+    pub(crate) fn new(log_store: LogStoreRef, snapshot: Option<Arc<Snapshot>>) -> Self {
         Self {
             column_names: Vec::new(),
             raise_if_not_exists: true,
@@ -558,7 +558,6 @@ impl std::future::IntoFuture for DropColumnsBuilder {
                 ));
             }
             if snapshot
-                .snapshot()
                 .metadata_state()
                 .table_configuration
                 .column_mapping_mode()
@@ -579,7 +578,7 @@ impl std::future::IntoFuture for DropColumnsBuilder {
                 .unwrap_or_else(|| Arc::new(create_session().into_inner().state()));
 
             let Some((actions, operation)) = plan_drop_columns_actions(
-                snapshot.snapshot().metadata_state(),
+                snapshot.metadata_state(),
                 &this.column_names,
                 this.raise_if_not_exists,
                 &clustering_columns,

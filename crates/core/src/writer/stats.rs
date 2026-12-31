@@ -10,6 +10,8 @@ use std::{
 use chrono::Timelike;
 use delta_kernel::expressions::{ColumnName, Scalar};
 use delta_kernel::table_properties::DataSkippingNumIndexedCols;
+#[cfg(feature = "float16-in-dev")]
+use half::f16;
 use indexmap::IndexMap;
 use parquet::basic::Type;
 use parquet::basic::{ConvertedType, DecimalType, LogicalType};
@@ -212,26 +214,47 @@ fn stats_from_metadata(
             continue;
         }
 
+        let is_binary = matches!(&column_descr.physical_type(), Type::BYTE_ARRAY)
+            && matches!(column_descr.logical_type_ref(), Some(LogicalType::String)).not();
+        if is_binary {
+            warn!(
+                "Skipping column {} because it's a binary field.",
+                &column_descr.name().to_string()
+            );
+            continue;
+        }
+        let logical_type = column_descr
+            .logical_type_ref()
+            .or(converted_to_logical_type(column_descr.converted_type()));
+
         let maybe_stats: Option<AggregatedStats> = row_group_metadata
             .iter()
-            .flat_map(|g| {
-                g.column(idx).statistics().into_iter().filter_map(|s| {
-                    let is_binary = matches!(&column_descr.physical_type(), Type::BYTE_ARRAY)
-                        && matches!(column_descr.logical_type_ref(), Some(LogicalType::String))
-                            .not();
-                    if is_binary {
-                        warn!(
-                            "Skipping column {} because it's a binary field.",
-                            &column_descr.name().to_string()
-                        );
-                        None
-                    } else {
-                        let logical_type = column_descr
-                            .logical_type_ref()
-                            .or(converted_to_logical_type(column_descr.converted_type()));
-                        Some(AggregatedStats::from((s, logical_type)))
+            .filter_map(|g| {
+                let col_meta = g.column(idx);
+                match col_meta.statistics() {
+                    Some(s) => {
+                        let mut agg = AggregatedStats::from((s, logical_type));
+                        // A row group with missing min/max invalidates the file bounds
+                        // unless it is provably empty or all-null.
+                        if !agg.has_nan && (agg.min.is_none() || agg.max.is_none()) {
+                            let num_values = col_meta.num_values();
+                            let is_all_null = num_values == 0
+                                || s.null_count_opt().is_some_and(|n| n as i64 >= num_values);
+                            if !is_all_null {
+                                agg.bounds_unknown = true;
+                            }
+                        }
+                        Some(agg)
                     }
-                })
+                    None if g.num_rows() > 0 => Some(AggregatedStats {
+                        min: None,
+                        max: None,
+                        null_count: 0,
+                        has_nan: false,
+                        bounds_unknown: true,
+                    }),
+                    None => None,
+                }
             })
             .reduce(|mut left, right| {
                 left += right;
@@ -267,6 +290,8 @@ enum StatsScalar {
     Boolean(bool),
     Int32(i32),
     Int64(i64),
+    #[cfg(feature = "float16-in-dev")]
+    Float16(f16),
     Float32(f32),
     Float64(f64),
     Date(chrono::NaiveDate),
@@ -369,6 +394,23 @@ impl StatsScalar {
                     }),
                 }
             }
+            #[cfg(feature = "float16-in-dev")]
+            (Statistics::FixedLenByteArray(v), Some(LogicalType::Float16)) => {
+                let bytes = if use_min {
+                    v.min_bytes_opt()
+                } else {
+                    v.max_bytes_opt()
+                }
+                .unwrap_or_default();
+
+                match <[u8; 2]>::try_from(bytes) {
+                    Ok(bytes) => Ok(Self::Float16(f16::from_le_bytes(bytes))),
+                    Err(_) => Err(DeltaWriterError::StatsParsingFailed {
+                        debug_value: format!("{bytes:?}"),
+                        logical_type: Some(LogicalType::Float16),
+                    }),
+                }
+            }
             (Statistics::FixedLenByteArray(v), Some(LogicalType::Decimal(decimal_type))) => {
                 let val = if use_min {
                     v.min_bytes_opt()
@@ -439,6 +481,10 @@ pub fn sign_extend_be<const N: usize>(b: &[u8]) -> [u8; N] {
 
 impl StatsScalar {
     fn is_nan(&self) -> bool {
+        #[cfg(feature = "float16-in-dev")]
+        if let Self::Float16(v) = self {
+            return v.is_nan();
+        }
         matches!(self, Self::Float32(v) if v.is_nan())
             || matches!(self, Self::Float64(v) if v.is_nan())
     }
@@ -451,6 +497,10 @@ impl StatsScalar {
             StatsScalar::Boolean(v) => serde_json::Value::Bool(v),
             StatsScalar::Int32(v) => serde_json::Value::from(v),
             StatsScalar::Int64(v) => serde_json::Value::from(v),
+            #[cfg(feature = "float16-in-dev")]
+            StatsScalar::Float16(v) => {
+                return v.is_finite().then(|| serde_json::Value::from(v.to_f32()));
+            }
             StatsScalar::Float32(v) => return v.is_finite().then(|| serde_json::Value::from(v)),
             StatsScalar::Float64(v) => return v.is_finite().then(|| serde_json::Value::from(v)),
             StatsScalar::Date(v) => serde_json::Value::from(v.format("%Y-%m-%d").to_string()),
@@ -567,6 +617,7 @@ struct AggregatedStats {
     pub max: Option<StatsScalar>,
     pub null_count: u64,
     pub has_nan: bool,
+    pub bounds_unknown: bool,
 }
 
 impl From<(&Statistics, Option<&LogicalType>)> for AggregatedStats {
@@ -584,6 +635,7 @@ impl From<(&Statistics, Option<&LogicalType>)> for AggregatedStats {
                 max: None,
                 null_count,
                 has_nan: true,
+                bounds_unknown: false,
             };
         }
         if stats.min_bytes_opt().is_some() && stats.max_bytes_opt().is_some() {
@@ -597,13 +649,16 @@ impl From<(&Statistics, Option<&LogicalType>)> for AggregatedStats {
                     max: None,
                     null_count,
                     has_nan: true,
+                    bounds_unknown: false,
                 };
             }
+            let bounds_unknown = min.is_none() || max.is_none();
             Self {
                 min,
                 max,
                 null_count,
                 has_nan: false,
+                bounds_unknown,
             }
         } else {
             Self {
@@ -611,6 +666,7 @@ impl From<(&Statistics, Option<&LogicalType>)> for AggregatedStats {
                 max: None,
                 null_count,
                 has_nan: false,
+                bounds_unknown: false,
             }
         }
     }
@@ -619,7 +675,8 @@ impl From<(&Statistics, Option<&LogicalType>)> for AggregatedStats {
 impl AddAssign for AggregatedStats {
     fn add_assign(&mut self, rhs: Self) {
         self.has_nan |= rhs.has_nan;
-        if self.has_nan {
+        self.bounds_unknown |= rhs.bounds_unknown;
+        if self.has_nan || self.bounds_unknown {
             self.min = None;
             self.max = None;
         } else {
@@ -1353,6 +1410,43 @@ mod tests {
         let max_stat = parse_decimal_stat(stat_text("maxValues"), 38, 18);
         assert!(min_stat <= min, "minValues {min_stat} is above {min}");
         assert!(max_stat >= max, "maxValues {max_stat} is below {max}");
+    }
+
+    #[cfg(feature = "float16-in-dev")]
+    #[test]
+    fn test_stats_scalar_float16() {
+        let min_bytes = f16::from_f32(-2.25).to_le_bytes().to_vec();
+        let max_bytes = f16::from_f32(1.5).to_le_bytes().to_vec();
+        let stats = Statistics::FixedLenByteArray(ValueStatistics::new(
+            Some(min_bytes.into()),
+            Some(max_bytes.into()),
+            None,
+            Some(0),
+            false,
+        ));
+        let min = StatsScalar::try_from_stats(&stats, Some(&LogicalType::Float16), true).unwrap();
+        let max = StatsScalar::try_from_stats(&stats, Some(&LogicalType::Float16), false).unwrap();
+        assert_eq!(min.into_json(true), Some(json!(-2.25)));
+        assert_eq!(max.into_json(false), Some(json!(1.5)));
+
+        assert!(StatsScalar::Float16(f16::NAN).is_nan());
+        assert_eq!(StatsScalar::Float16(f16::NAN).into_json(true), None);
+        assert_eq!(StatsScalar::Float16(f16::INFINITY).into_json(false), None);
+        assert_eq!(
+            StatsScalar::Float16(f16::NEG_INFINITY).into_json(true),
+            None
+        );
+
+        let bad_stats = Statistics::FixedLenByteArray(ValueStatistics::new(
+            Some(vec![1u8, 2, 3].into()),
+            Some(vec![1u8, 2, 3].into()),
+            None,
+            Some(0),
+            false,
+        ));
+        assert!(
+            StatsScalar::try_from_stats(&bad_stats, Some(&LogicalType::Float16), true).is_err()
+        );
     }
 
     #[tokio::test]
@@ -2128,6 +2222,140 @@ mod tests {
         assert!(agg.has_nan && agg.min.is_none() && agg.max.is_none());
     }
 
+    #[test]
+    fn test_unknown_row_group_bounds_invalidate_file_min_max() {
+        let mut with_unknown =
+            AggregatedStats::from((&simple_parquet_stat!(Statistics::Double, 1.0_f64), None));
+        with_unknown += AggregatedStats {
+            min: None,
+            max: None,
+            null_count: 0,
+            has_nan: false,
+            bounds_unknown: true,
+        };
+        assert!(with_unknown.bounds_unknown);
+        assert!(with_unknown.min.is_none());
+        assert!(with_unknown.max.is_none());
+
+        // An all-null row group has unknown=false and must preserve the other group's bounds.
+        let mut with_all_null =
+            AggregatedStats::from((&simple_parquet_stat!(Statistics::Double, 1.0_f64), None));
+        with_all_null += AggregatedStats {
+            min: None,
+            max: None,
+            null_count: 5,
+            has_nan: false,
+            bounds_unknown: false,
+        };
+        assert!(!with_all_null.bounds_unknown);
+        assert!(with_all_null.min.is_some());
+        assert!(with_all_null.max.is_some());
+        assert_eq!(with_all_null.null_count, 5);
+    }
+
+    #[test]
+    fn test_stats_from_metadata_omits_bounds_when_row_group_missing_stats() {
+        use parquet::basic::{LogicalType, Type as PhysicalType};
+        use parquet::file::metadata::{ColumnChunkMetaData, RowGroupMetaData};
+        use parquet::file::statistics::ValueStatistics;
+        use parquet::schema::types::Type as SchemaType;
+
+        let col_type = Arc::new(
+            SchemaType::primitive_type_builder("s", PhysicalType::BYTE_ARRAY)
+                .with_logical_type(Some(LogicalType::String))
+                .build()
+                .unwrap(),
+        );
+        let schema_type = Arc::new(
+            SchemaType::group_type_builder("schema")
+                .with_fields(vec![col_type])
+                .build()
+                .unwrap(),
+        );
+        let schema_descr = Arc::new(SchemaDescriptor::new(schema_type));
+        let col_descr = schema_descr.column(0);
+
+        let make_rg = |num_rows: i64, stats: Option<Statistics>| {
+            let mut col_builder =
+                ColumnChunkMetaData::builder(col_descr.clone()).set_num_values(num_rows);
+            if let Some(s) = stats {
+                col_builder = col_builder.set_statistics(s);
+            }
+            RowGroupMetaData::builder(schema_descr.clone())
+                .set_num_rows(num_rows)
+                .add_column_metadata(col_builder.build().unwrap())
+                .build()
+                .unwrap()
+        };
+
+        let bounded = Statistics::ByteArray(ValueStatistics::new(
+            Some("a".into()),
+            Some("b".into()),
+            None,
+            Some(0),
+            false,
+        ));
+        let unbounded_non_null =
+            Statistics::ByteArray(ValueStatistics::new(None, None, None, Some(0), false));
+        let all_null =
+            Statistics::ByteArray(ValueStatistics::new(None, None, None, Some(2), false));
+
+        let no_partitions = IndexMap::new();
+        let no_cols: Option<Vec<&str>> = None;
+
+        // Missing statistics object on a non-empty row group omits bounds.
+        let rgs_none = vec![make_rg(2, Some(bounded.clone())), make_rg(2, None)];
+        let stats_none = stats_from_metadata(
+            &no_partitions,
+            schema_descr.clone(),
+            &rgs_none,
+            4,
+            DataSkippingNumIndexedCols::AllColumns,
+            &no_cols,
+        )
+        .unwrap();
+        assert!(!stats_none.min_values.contains_key("s"));
+        assert!(!stats_none.max_values.contains_key("s"));
+
+        // Present statistics with missing min/max and non-null values omits bounds.
+        let rgs_unbounded = vec![
+            make_rg(2, Some(bounded.clone())),
+            make_rg(2, Some(unbounded_non_null)),
+        ];
+        let stats_unbounded = stats_from_metadata(
+            &no_partitions,
+            schema_descr.clone(),
+            &rgs_unbounded,
+            4,
+            DataSkippingNumIndexedCols::AllColumns,
+            &no_cols,
+        )
+        .unwrap();
+        assert!(!stats_unbounded.min_values.contains_key("s"));
+        assert!(!stats_unbounded.max_values.contains_key("s"));
+
+        // All-null row group preserves the other row group's bounds.
+        let rgs_all_null = vec![make_rg(2, Some(bounded)), make_rg(2, Some(all_null))];
+        let stats_all_null = stats_from_metadata(
+            &no_partitions,
+            schema_descr,
+            &rgs_all_null,
+            4,
+            DataSkippingNumIndexedCols::AllColumns,
+            &no_cols,
+        )
+        .unwrap();
+        assert_eq!(
+            stats_all_null.min_values["s"].as_value().unwrap().as_str(),
+            Some("a")
+        );
+        assert_eq!(
+            stats_all_null.max_values["s"].as_value().unwrap().as_str(),
+            Some("b")
+        );
+        assert_eq!(stats_all_null.null_count["s"].as_value(), Some(2));
+    }
+
     #[tokio::test]
     async fn test_nested_struct_float_nan_omits_only_nan_leaf() {
         use crate::datafile::DeltaWriterProperties;
@@ -2244,12 +2472,13 @@ mod tests {
             writer.write(batch).await.unwrap();
             writer.flush_and_commit(&mut table).await.unwrap();
             if idx == 0 {
-                finite_uri = table.get_file_uris().unwrap().next().unwrap();
+                finite_uri = table.get_file_uris().await.unwrap().next().unwrap();
             }
         }
 
         let table = load_table(&table_uri, HashMap::new()).await.unwrap();
-        let log_data = table.snapshot().unwrap().snapshot.log_data();
+        let eager = table.eager_snapshot().await.unwrap();
+        let log_data = eager.log_data();
         let matched: Vec<_> = crate::delta_datafusion::files_matching_predicate(
             log_data,
             &[col("d").gt(lit(998.0_f64))],

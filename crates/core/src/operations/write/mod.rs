@@ -39,7 +39,6 @@ use datafusion::datasource::{MemTable, provider_as_source};
 use datafusion::logical_expr::{LogicalPlan, LogicalPlanBuilder, UNNAMED_TABLE};
 use delta_kernel::engine::arrow_conversion::TryIntoKernel as _;
 use delta_kernel::table_configuration::TableConfiguration;
-use delta_kernel::table_features::ColumnMappingMode;
 use futures::future::BoxFuture;
 use parquet::file::properties::WriterProperties;
 use serde::{Deserialize, Serialize};
@@ -63,7 +62,7 @@ use crate::delta_datafusion::{
 use crate::errors::{DeltaResult, DeltaTableError};
 use crate::kernel::schema::cast::normalize_for_delta;
 use crate::kernel::transaction::{CommitBuilder, CommitProperties, PROTOCOL, TableReference};
-use crate::kernel::{Action, DataType, EagerSnapshot, StructType};
+use crate::kernel::{Action, DataType, Snapshot, StructType};
 use crate::logstore::LogStoreRef;
 use crate::logstore::with_operation;
 use crate::protocol::{DeltaOperation, SaveMode};
@@ -74,6 +73,8 @@ pub(crate) mod generated_columns;
 pub(crate) mod metrics;
 mod plan;
 pub(crate) mod schema_evolution;
+
+pub(crate) use plan::SchemaDelta;
 
 /// Back-compat re-export: the writer types moved to [`crate::datafile::writer`].
 #[deprecated(note = "moved to deltalake_core::datafile::writer")]
@@ -140,7 +141,7 @@ impl FromStr for SchemaMode {
 /// Write data into a DeltaTable
 pub struct WriteBuilder {
     /// A snapshot of the to-be-loaded table's state
-    snapshot: Option<EagerSnapshot>,
+    snapshot: Option<Arc<Snapshot>>,
     /// Delta object store for handling data files
     log_store: LogStoreRef,
     /// The input plan
@@ -195,7 +196,7 @@ pub struct WriteMetrics {
 
 impl WriteBuilder {
     /// Create a new [`WriteBuilder`]
-    pub fn new(log_store: LogStoreRef, snapshot: Option<EagerSnapshot>) -> Self {
+    pub fn new(log_store: LogStoreRef, snapshot: Option<Arc<Snapshot>>) -> Self {
         Self {
             snapshot,
             log_store,
@@ -447,14 +448,6 @@ impl WriteBuilder {
 
         match &self.snapshot {
             Some(snapshot) => {
-                if snapshot.table_configuration().column_mapping_mode() != ColumnMappingMode::None
-                    && self.schema_mode.is_some()
-                {
-                    return Err(DeltaTableError::Generic(
-                        "Schema evolution on column-mapped tables is not yet supported".to_string(),
-                    ));
-                }
-
                 if self.mode == SaveMode::Overwrite {
                     PROTOCOL.check_append_only(snapshot)?;
                 }
@@ -468,10 +461,9 @@ impl WriteBuilder {
                             timestamp_ntz_into_timestamp_mismatch(&schema, &snapshot.schema())
                                 .unwrap_or_else(|| err.into())
                         })?;
-                    #[cfg(feature = "nanosecond-timestamps")]
-                    PROTOCOL.check_can_write_timestamp_nanos(snapshot, &schema)?;
                     PROTOCOL.check_can_write_variant(snapshot, &schema)?;
                 }
+                check_can_write_experimental_types(snapshot, &schema, self.schema_mode)?;
                 match self.mode {
                     SaveMode::ErrorIfExists => {
                         Err(WriteError::AlreadyExists(self.log_store.root_url().clone()).into())
@@ -514,6 +506,58 @@ impl WriteBuilder {
             }
         }
     }
+}
+
+#[allow(unused_variables)]
+fn check_can_write_experimental_types(
+    snapshot: &Snapshot,
+    schema: &StructType,
+    schema_mode: Option<SchemaMode>,
+) -> DeltaResult<()> {
+    // When `schema_mode` is set (Merge or Overwrite), schema evolution will
+    // upgrade the table protocol to add any required features; without it,
+    // the existing table protocol must already support them.
+    #[cfg(feature = "nanosecond-timestamps")]
+    if schema_mode.is_none() {
+        PROTOCOL.check_can_write_timestamp_nanos(snapshot, schema)?;
+    }
+    #[cfg(feature = "float16-in-dev")]
+    check_can_write_float16(snapshot, schema, schema_mode)?;
+    Ok(())
+}
+
+#[cfg(feature = "float16-in-dev")]
+fn check_can_write_float16(
+    snapshot: &Snapshot,
+    schema: &StructType,
+    schema_mode: Option<SchemaMode>,
+) -> DeltaResult<()> {
+    if !crate::kernel::transaction::is_float16_enabled()
+        && crate::kernel::contains_float16(schema.fields())
+    {
+        return Err(
+            crate::kernel::transaction::TransactionError::UnsupportedTableFeatures(vec![
+                delta_kernel::table_features::TableFeature::Float16Dev,
+            ])
+            .into(),
+        );
+    }
+
+    if schema_mode.is_none() {
+        // Data for existing columns is cast to the table's type, so
+        // float16 input into an existing float/double column is fine.
+        // Only new columns could add float16 to the table.
+        let table_schema = snapshot.schema();
+        let new_fields = StructType::try_new(
+            schema
+                .fields()
+                .filter(|f| table_schema.field(f.name()).is_none())
+                .cloned(),
+        )?;
+        PROTOCOL.check_can_write_float16(snapshot, &new_fields)?;
+    }
+
+    Ok(())
 }
 
 fn timestamp_ntz_into_timestamp_mismatch(
@@ -578,7 +622,7 @@ impl std::future::IntoFuture for WriteBuilder {
                     session.ensure_log_store_registered(this.log_store.as_ref())?;
 
                     let prepared_write = plan::prepare_write(plan::WritePreparationInput {
-                        snapshot: this.snapshot.as_ref(),
+                        snapshot: this.snapshot.as_deref(),
                         session: &session,
                         source,
                         mode: this.mode,
@@ -592,7 +636,7 @@ impl std::future::IntoFuture for WriteBuilder {
                     })?;
 
                     let overwrite_plan = plan::plan_overwrite_rewrite(
-                        this.snapshot.as_ref(),
+                        this.snapshot.as_deref(),
                         &log_store,
                         &session,
                         this.mode,
@@ -730,7 +774,10 @@ mod tests {
     use datafusion::{assert_batches_eq, assert_batches_sorted_eq};
     use delta_kernel::engine::arrow_conversion::TryIntoArrow;
     use delta_kernel::schema::MetadataValue;
+    use delta_kernel::table_features::ColumnMappingMode;
     use futures::TryStreamExt;
+    #[cfg(feature = "float16-in-dev")]
+    use half::f16;
     use itertools::Itertools;
     use serde_json::{Value, json};
 
@@ -875,7 +922,7 @@ mod tests {
             .await
             .unwrap();
 
-        let snapshot = table.snapshot().unwrap().snapshot();
+        let snapshot = table.state().unwrap().snapshot();
         assert_eq!(
             snapshot.table_configuration().column_mapping_mode(),
             ColumnMappingMode::Name
@@ -926,13 +973,16 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(table.version(), Some(1));
-        assert_eq!(table.snapshot().unwrap().log_data().num_files(), 1);
+        assert_eq!(
+            table.eager_snapshot().await.unwrap().log_data().num_files(),
+            1
+        );
 
         let write_metrics: WriteMetrics = get_write_metrics(&table).await;
         assert_eq!(write_metrics.num_added_rows, batch.num_rows());
         assert_eq!(
             write_metrics.num_added_files,
-            table.snapshot().unwrap().log_data().num_files()
+            table.eager_snapshot().await.unwrap().log_data().num_files()
         );
         assert_common_write_metrics(write_metrics);
 
@@ -959,7 +1009,10 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(table.version(), Some(2));
-        assert_eq!(table.snapshot().unwrap().log_data().num_files(), 2);
+        assert_eq!(
+            table.eager_snapshot().await.unwrap().log_data().num_files(),
+            2
+        );
         let write_metrics: WriteMetrics = get_write_metrics(&table).await;
         assert_eq!(write_metrics.num_added_rows, batch.num_rows());
         assert_eq!(write_metrics.num_added_files, 1);
@@ -988,7 +1041,10 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(table.version(), Some(3));
-        assert_eq!(table.snapshot().unwrap().log_data().num_files(), 1);
+        assert_eq!(
+            table.eager_snapshot().await.unwrap().log_data().num_files(),
+            1
+        );
         let write_metrics: WriteMetrics = get_write_metrics(&table).await;
         assert_eq!(write_metrics.num_added_rows, batch.num_rows());
         assert!(write_metrics.num_removed_files > 0);
@@ -1161,7 +1217,10 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(table.version(), Some(0));
-        assert_eq!(table.snapshot().unwrap().log_data().num_files(), 1);
+        assert_eq!(
+            table.eager_snapshot().await.unwrap().log_data().num_files(),
+            1
+        );
         let write_metrics: WriteMetrics = get_write_metrics(&table).await;
         assert_common_write_metrics(write_metrics);
     }
@@ -1176,7 +1235,10 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(table.version(), Some(0));
-        assert_eq!(table.snapshot().unwrap().log_data().num_files(), 2);
+        assert_eq!(
+            table.eager_snapshot().await.unwrap().log_data().num_files(),
+            2
+        );
         let write_metrics: WriteMetrics = get_write_metrics(&table).await;
         assert_eq!(write_metrics.num_added_files, 2);
         assert_common_write_metrics(write_metrics);
@@ -1188,7 +1250,10 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(table.version(), Some(0));
-        assert_eq!(table.snapshot().unwrap().log_data().num_files(), 4);
+        assert_eq!(
+            table.eager_snapshot().await.unwrap().log_data().num_files(),
+            4
+        );
 
         let write_metrics: WriteMetrics = get_write_metrics(&table).await;
         assert_eq!(write_metrics.num_added_files, 4);
@@ -1235,9 +1300,15 @@ mod tests {
         let single_writer_data = get_data_sorted(&single_writer_table, "modified, id, value").await;
         assert_eq!(parallel_data, single_writer_data);
 
-        let parallel_files = parallel_table.snapshot().unwrap().log_data().num_files();
+        let parallel_files = parallel_table
+            .eager_snapshot()
+            .await
+            .unwrap()
+            .log_data()
+            .num_files();
         let single_writer_files = single_writer_table
-            .snapshot()
+            .eager_snapshot()
+            .await
             .unwrap()
             .log_data()
             .num_files();
@@ -1361,14 +1432,14 @@ mod tests {
             .unwrap();
         table.load().await.unwrap();
         assert_eq!(table.version(), Some(1));
-        let new_schema = table.snapshot().unwrap().metadata().parse_schema().unwrap();
+        let new_schema = table.state().unwrap().metadata().parse_schema().unwrap();
         let fields = new_schema.fields();
         let names = fields.map(|f| f.name()).collect::<Vec<_>>();
         assert_eq!(names, vec!["id", "value", "modified", "inserted_by"]);
 
         // <https://github.com/delta-io/delta-rs/issues/2925>
         let metadata = table
-            .snapshot()
+            .state()
             .expect("Failed to retrieve updated snapshot")
             .metadata();
         assert_ne!(
@@ -1436,12 +1507,12 @@ mod tests {
             .unwrap();
 
         assert_eq!(table.version(), Some(1));
-        let new_schema = table.snapshot().unwrap().metadata().parse_schema().unwrap();
+        let new_schema = table.state().unwrap().metadata().parse_schema().unwrap();
         let fields = new_schema.fields();
         let mut names = fields.map(|f| f.name()).collect::<Vec<_>>();
         names.sort();
         assert_eq!(names, vec!["id", "inserted_by", "modified", "value"]);
-        let part_cols = table.snapshot().unwrap().metadata().partition_columns();
+        let part_cols = table.state().unwrap().metadata().partition_columns();
         assert_eq!(part_cols, ["id".to_string(), "value".to_string()]); // we want to preserve partitions
 
         let write_metrics: WriteMetrics = get_write_metrics(&table).await;
@@ -1487,14 +1558,14 @@ mod tests {
             .await?;
 
         assert_eq!(table.version(), Some(1));
-        let schema = table.snapshot().unwrap().metadata().parse_schema()?;
+        let schema = table.state().unwrap().metadata().parse_schema()?;
         let names = schema
             .fields()
             .map(|field| field.name())
             .collect::<Vec<_>>();
         assert_eq!(names, vec!["id", "value", "modified", "inserted_by"]);
         assert_eq!(
-            table.snapshot().unwrap().metadata().partition_columns(),
+            table.state().unwrap().metadata().partition_columns(),
             &vec!["modified".to_string()]
         );
 
@@ -1613,7 +1684,7 @@ mod tests {
             .await
             .unwrap();
 
-        let schema = table.snapshot().unwrap().metadata().parse_schema().unwrap();
+        let schema = table.state().unwrap().metadata().parse_schema().unwrap();
         let value = schema.field("value").unwrap();
         assert_eq!(
             value.metadata.get("delta.invariants"),
@@ -1688,10 +1759,10 @@ mod tests {
         let table = modified_partitioned_table(&batch).await?;
 
         assert_eq!(
-            table.snapshot().unwrap().metadata().partition_columns(),
+            table.state().unwrap().metadata().partition_columns(),
             &vec!["modified".to_string()]
         );
-        let initial_num_files = table.snapshot().unwrap().log_data().num_files();
+        let initial_num_files = table.eager_snapshot().await.unwrap().log_data().num_files();
 
         let table = table
             .write(vec![batch])
@@ -1702,12 +1773,13 @@ mod tests {
 
         assert_eq!(table.version(), Some(1));
         assert_eq!(
-            table.snapshot().unwrap().metadata().partition_columns(),
+            table.state().unwrap().metadata().partition_columns(),
             &vec!["id".to_string()]
         );
 
         let add_paths = table
-            .snapshot()
+            .eager_snapshot()
+            .await
             .unwrap()
             .log_data()
             .iter()
@@ -1773,19 +1845,20 @@ mod tests {
             .with_partition_columns(["inserted_by"])
             .await?;
 
-        let schema = table.snapshot().unwrap().metadata().parse_schema()?;
+        let schema = table.state().unwrap().metadata().parse_schema()?;
         let names = schema
             .fields()
             .map(|field| field.name())
             .collect::<Vec<_>>();
         assert_eq!(names, vec!["id", "value", "inserted_by"]);
         assert_eq!(
-            table.snapshot().unwrap().metadata().partition_columns(),
+            table.state().unwrap().metadata().partition_columns(),
             &vec!["inserted_by".to_string()]
         );
 
         let add_paths = table
-            .snapshot()
+            .eager_snapshot()
+            .await
             .unwrap()
             .log_data()
             .iter()
@@ -1807,7 +1880,7 @@ mod tests {
             .with_description("preserve_description")
             .await?;
 
-        let initial_metadata = table.snapshot().unwrap().metadata().clone();
+        let initial_metadata = table.state().unwrap().metadata().clone();
         let initial_created_time = initial_metadata.created_time();
 
         let table = table
@@ -1817,7 +1890,7 @@ mod tests {
             .with_partition_columns(["id"])
             .await?;
 
-        let metadata = table.snapshot().unwrap().metadata();
+        let metadata = table.state().unwrap().metadata();
         assert_eq!(metadata.id(), initial_metadata.id());
         assert_eq!(metadata.name(), Some("preserve_name"));
         assert_eq!(metadata.description(), Some("preserve_description"));
@@ -1842,7 +1915,7 @@ mod tests {
         assert_eq!(table.version(), Some(1));
         assert!(
             table
-                .snapshot()
+                .state()
                 .unwrap()
                 .metadata()
                 .partition_columns()
@@ -1850,7 +1923,8 @@ mod tests {
         );
 
         let add_paths = table
-            .snapshot()
+            .eager_snapshot()
+            .await
             .unwrap()
             .log_data()
             .iter()
@@ -1929,7 +2003,7 @@ mod tests {
             .await?;
 
         assert_eq!(
-            table.snapshot().unwrap().metadata().partition_columns(),
+            table.state().unwrap().metadata().partition_columns(),
             &vec!["modified".to_string()]
         );
 
@@ -2022,7 +2096,7 @@ mod tests {
             let table = DeltaTable::new_in_memory()
                 .write(vec![batch.clone()])
                 .await?;
-            let stale_snapshot = table.snapshot()?.snapshot().clone();
+            let stale_snapshot = table.state()?.snapshot().clone();
             let log_store = table.log_store();
             let mut table = table
                 .write(vec![batch.clone()])
@@ -2051,7 +2125,7 @@ mod tests {
             );
             table.update_state().await?;
             assert_eq!(table.version(), Some(1));
-            assert_eq!(table.snapshot()?.log_data().num_files(), 2);
+            assert_eq!(table.eager_snapshot().await?.log_data().num_files(), 2);
         }
         Ok(())
     }
@@ -2062,7 +2136,7 @@ mod tests {
         let table = DeltaTable::new_in_memory()
             .write(vec![batch.clone()])
             .await?;
-        let stale_snapshot = table.snapshot()?.snapshot().clone();
+        let stale_snapshot = table.state()?.snapshot().clone();
         let log_store = table.log_store();
         let mut table = table
             .write(vec![batch])
@@ -2085,7 +2159,7 @@ mod tests {
 
         assert_eq!(overwritten.version(), Some(2));
         table.update_state().await?;
-        assert_eq!(table.snapshot()?.log_data().num_files(), 3);
+        assert_eq!(table.eager_snapshot().await?.log_data().num_files(), 3);
         Ok(())
     }
 
@@ -3546,7 +3620,7 @@ mod tests {
             .await?;
 
         // Verify initial schema has correct nullability
-        let schema = table.snapshot().unwrap().schema();
+        let schema = table.state().unwrap().schema();
         let schema_fields: Vec<_> = schema.fields().collect();
         assert!(!schema_fields[0].is_nullable(), "id should be non-nullable");
         assert!(schema_fields[1].is_nullable(), "name should be nullable");
@@ -3593,7 +3667,7 @@ mod tests {
             .await?;
 
         // Verify that nullability constraints are preserved
-        let schema = table.snapshot().unwrap().schema();
+        let schema = table.state().unwrap().schema();
         let final_fields: Vec<_> = schema.fields().collect();
         assert!(
             !final_fields[0].is_nullable(),
@@ -3652,13 +3726,8 @@ mod tests {
             .await?;
 
         // Capture initial schema for comparison
-        let initial_schema_fields: Vec<_> = table
-            .snapshot()
-            .unwrap()
-            .schema()
-            .fields()
-            .cloned()
-            .collect();
+        let initial_schema_fields: Vec<_> =
+            table.state().unwrap().schema().fields().cloned().collect();
 
         // Test 1: Verify schema is NOT changed even when incoming data has different nullability
         let new_schema_all_nullable = Arc::new(ArrowSchema::new(vec![
@@ -3694,7 +3763,7 @@ mod tests {
             .await?;
 
         // Verify schema was NOT updated
-        let schema = table.snapshot().unwrap().schema();
+        let schema = table.state().unwrap().schema();
         let after_overwrite_fields: Vec<_> = schema.fields().collect();
 
         // Schema should be EXACTLY the same as before
@@ -3790,7 +3859,7 @@ mod tests {
         );
 
         // Verify the table data and schema remain unchanged after failed writes
-        let schema = table.snapshot().unwrap().schema();
+        let schema = table.state().unwrap().schema();
         let final_fields: Vec<_> = schema.fields().collect();
 
         // Schema should still be the original schema
@@ -3847,13 +3916,7 @@ mod tests {
             .await?;
 
         // Capture initial schema
-        let initial_fields: Vec<_> = table
-            .snapshot()
-            .unwrap()
-            .schema()
-            .fields()
-            .cloned()
-            .collect();
+        let initial_fields: Vec<_> = table.state().unwrap().schema().fields().cloned().collect();
 
         // Create new data with all nullable fields (typical from Pandas)
         let new_schema = Arc::new(ArrowSchema::new(vec![
@@ -3881,7 +3944,7 @@ mod tests {
             .await?;
 
         // Verify schema is preserved
-        let schema = table.snapshot().unwrap().schema();
+        let schema = table.state().unwrap().schema();
         let final_fields: Vec<_> = schema.fields().collect();
 
         for (i, field) in final_fields.iter().enumerate() {
@@ -3941,7 +4004,7 @@ mod tests {
             .await
             .unwrap();
 
-        let table_schema = table.snapshot().unwrap().schema();
+        let table_schema = table.state().unwrap().schema();
         let date_field = table_schema.field("sales_date").unwrap();
         assert_eq!(date_field.data_type(), &crate::kernel::DataType::DATE);
 
@@ -4022,6 +4085,265 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "float16-in-dev")]
+    #[tokio::test]
+    #[serial_test::parallel(float16_flag)]
+    async fn test_write_float16() {
+        use arrow_array::Float16Array;
+        use delta_kernel::table_features::TableFeature;
+
+        let schema = Arc::new(ArrowSchema::new(vec![
+            Field::new("id", DataType::Int32, false),
+            Field::new("x", DataType::Float16, true),
+        ]));
+        let batch = RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(Int32Array::from(vec![1, 2, 3, 4])),
+                Arc::new(Float16Array::from(vec![
+                    f16::from_f32(1.0),
+                    f16::from_f32(2.5),
+                    f16::INFINITY,
+                    f16::NAN,
+                ])),
+            ],
+        )
+        .unwrap();
+
+        let table = DeltaTable::new_in_memory()
+            .write(vec![batch])
+            .await
+            .unwrap();
+
+        let protocol = table.state().unwrap().protocol();
+        assert!(
+            protocol
+                .reader_features()
+                .unwrap_or_default()
+                .contains(&TableFeature::Float16Dev)
+        );
+        assert!(
+            protocol
+                .writer_features()
+                .unwrap_or_default()
+                .contains(&TableFeature::Float16Dev)
+        );
+
+        let batches = get_data(&table).await;
+        assert_eq!(batches.iter().map(|b| b.num_rows()).sum::<usize>(), 4);
+        let schema = batches[0].schema();
+        let result_field = schema.field_with_name("x").unwrap();
+        assert_eq!(result_field.data_type(), &DataType::Float16);
+    }
+
+    #[cfg(feature = "float16-in-dev")]
+    #[tokio::test]
+    #[serial_test::parallel(float16_flag)]
+    async fn test_write_float16_array() {
+        use arrow::datatypes::Float16Type;
+        use arrow_array::ListArray;
+        use delta_kernel::table_features::TableFeature;
+
+        let schema = Arc::new(ArrowSchema::new(vec![
+            Field::new("id", DataType::Int32, false),
+            Field::new("xs", DataType::new_list(DataType::Float16, true), true),
+        ]));
+
+        let data = vec![
+            Some(vec![
+                Some(f16::from_f32(0.0)),
+                Some(f16::from_f32(2.5)),
+                Some(f16::from_f32(0.25)),
+            ]),
+            None,
+            Some(vec![]),
+            Some(vec![Some(f16::from_f32(0.125))]),
+        ];
+        let list_array = Arc::new(ListArray::from_iter_primitive::<Float16Type, _, _>(data));
+        let batch = RecordBatch::try_new(
+            schema,
+            vec![Arc::new(Int32Array::from(vec![1, 2, 3, 4])), list_array],
+        )
+        .unwrap();
+
+        let table = DeltaTable::new_in_memory()
+            .write(vec![batch])
+            .await
+            .unwrap();
+
+        let protocol = table.state().unwrap().protocol();
+        assert!(
+            protocol
+                .reader_features()
+                .unwrap_or_default()
+                .contains(&TableFeature::Float16Dev)
+        );
+        assert!(
+            protocol
+                .writer_features()
+                .unwrap_or_default()
+                .contains(&TableFeature::Float16Dev)
+        );
+
+        let batches = get_data(&table).await;
+        assert_eq!(batches.iter().map(|b| b.num_rows()).sum::<usize>(), 4);
+        let schema = batches[0].schema();
+        let result_field = schema.field_with_name("xs").unwrap();
+        assert!(
+            matches!(result_field.data_type(), DataType::List(inner) if inner.data_type() == &DataType::Float16)
+        );
+    }
+
+    #[cfg(feature = "float16-in-dev")]
+    #[rstest::rstest]
+    #[case::no_schema_mode(None)]
+    #[case::merge_schema(Some(SchemaMode::Merge))]
+    #[tokio::test]
+    #[serial_test::parallel(float16_flag)]
+    async fn test_append_float16_to_float_column(#[case] schema_mode: Option<SchemaMode>) {
+        use arrow_array::{Float16Array, Float32Array};
+        use delta_kernel::table_features::TableFeature;
+
+        let float_schema = Arc::new(ArrowSchema::new(vec![Field::new(
+            "x",
+            DataType::Float32,
+            true,
+        )]));
+        let floats = RecordBatch::try_new(
+            float_schema,
+            vec![Arc::new(Float32Array::from(vec![Some(1.0), None]))],
+        )
+        .unwrap();
+        let table = DeltaTable::new_in_memory()
+            .write(vec![floats])
+            .await
+            .unwrap();
+
+        let half_schema = Arc::new(ArrowSchema::new(vec![Field::new(
+            "x",
+            DataType::Float16,
+            true,
+        )]));
+        let halves = RecordBatch::try_new(
+            half_schema,
+            vec![Arc::new(Float16Array::from(vec![
+                f16::from_f32(2.5),
+                f16::from_f32(-0.5),
+            ]))],
+        )
+        .unwrap();
+        let mut write = table.write(vec![halves]).with_save_mode(SaveMode::Append);
+        if let Some(schema_mode) = schema_mode {
+            write = write.with_schema_mode(schema_mode);
+        }
+        let table = write.await.unwrap();
+
+        let protocol = table.state().unwrap().protocol();
+        assert!(
+            !protocol
+                .writer_features()
+                .unwrap_or_default()
+                .contains(&TableFeature::Float16Dev)
+        );
+        let batches = get_data(&table).await;
+        assert_eq!(batches.iter().map(|b| b.num_rows()).sum::<usize>(), 4);
+        assert_eq!(
+            batches[0]
+                .schema()
+                .field_with_name("x")
+                .unwrap()
+                .data_type(),
+            &DataType::Float32
+        );
+    }
+
+    #[cfg(feature = "float16-in-dev")]
+    #[rstest::rstest]
+    #[case::merge_schema(SaveMode::Append, SchemaMode::Merge, 4)]
+    #[case::overwrite_schema(SaveMode::Overwrite, SchemaMode::Overwrite, 2)]
+    #[tokio::test]
+    #[serial_test::parallel(float16_flag)]
+    async fn test_write_float16_schema_evolution(
+        #[case] save_mode: SaveMode,
+        #[case] schema_mode: SchemaMode,
+        #[case] expected_rows: usize,
+    ) {
+        use arrow_array::Float16Array;
+        use delta_kernel::table_features::TableFeature;
+
+        let initial_schema = Arc::new(ArrowSchema::new(vec![Field::new(
+            "id",
+            DataType::Int32,
+            false,
+        )]));
+        let initial =
+            RecordBatch::try_new(initial_schema, vec![Arc::new(Int32Array::from(vec![1, 2]))])
+                .unwrap();
+        let table = DeltaTable::new_in_memory()
+            .write(vec![initial])
+            .await
+            .unwrap();
+        assert!(
+            !table
+                .state()
+                .unwrap()
+                .protocol()
+                .writer_features()
+                .unwrap_or_default()
+                .contains(&TableFeature::Float16Dev)
+        );
+
+        let evolved_schema = Arc::new(ArrowSchema::new(vec![
+            Field::new("id", DataType::Int32, false),
+            Field::new("x", DataType::Float16, true),
+        ]));
+        let evolved = RecordBatch::try_new(
+            evolved_schema,
+            vec![
+                Arc::new(Int32Array::from(vec![3, 4])),
+                Arc::new(Float16Array::from(vec![
+                    Some(f16::from_f32(1.5)),
+                    Some(f16::from_f32(-2.25)),
+                ])),
+            ],
+        )
+        .unwrap();
+
+        let table = table
+            .write(vec![evolved])
+            .with_save_mode(save_mode)
+            .with_schema_mode(schema_mode)
+            .await
+            .unwrap();
+
+        let protocol = table.state().unwrap().protocol();
+        assert!(
+            protocol
+                .reader_features()
+                .unwrap_or_default()
+                .contains(&TableFeature::Float16Dev)
+        );
+        assert!(
+            protocol
+                .writer_features()
+                .unwrap_or_default()
+                .contains(&TableFeature::Float16Dev)
+        );
+        let batches = get_data(&table).await;
+        assert_eq!(
+            batches.iter().map(|b| b.num_rows()).sum::<usize>(),
+            expected_rows
+        );
+        assert_eq!(
+            batches[0]
+                .schema()
+                .field_with_name("x")
+                .unwrap()
+                .data_type(),
+            &DataType::Float16
+        );
+    }
+
     #[tokio::test]
     async fn test_write_large_utf8_normalizes_to_utf8() {
         use arrow_array::LargeStringArray;
@@ -4044,7 +4366,7 @@ mod tests {
             .await
             .unwrap();
 
-        let table_schema = table.snapshot().unwrap().schema();
+        let table_schema = table.state().unwrap().schema();
         assert_eq!(
             table_schema.field("name").unwrap().data_type(),
             &crate::kernel::DataType::STRING,
@@ -4127,7 +4449,7 @@ mod tests {
         use parquet::file::reader::{FileReader, SerializedFileReader};
 
         let mut columns = Vec::new();
-        for file in table.snapshot().unwrap().log_data().iter() {
+        for file in table.eager_snapshot().await.unwrap().log_data().iter() {
             let path = object_store::path::Path::from(file.path().as_ref());
             let bytes = table
                 .object_store()
@@ -4237,7 +4559,7 @@ mod tests {
 
         assert!(
             table
-                .snapshot()
+                .state()
                 .unwrap()
                 .metadata()
                 .format_options()

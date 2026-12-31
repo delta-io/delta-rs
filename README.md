@@ -85,7 +85,7 @@ async fn main() -> Result<(), DeltaTableError> {
     let table = open_table(delta_path).await?;
 
     // show all active files in the table
-    let files: Vec<_> = table.get_file_uris()?.collect();
+    let files: Vec<_> = table.get_file_uris().await?.collect();
     println!("{files:?}");
 
     Ok(())

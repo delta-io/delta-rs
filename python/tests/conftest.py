@@ -19,7 +19,7 @@ from deltalake import (
     enable_nanosecond_timestamps,
     write_deltalake,
 )
-from deltalake._internal import _NANOSECOND_TIMESTAMPS
+from deltalake._internal import _FLOAT16_IN_DEV, _NANOSECOND_TIMESTAMPS
 
 if TYPE_CHECKING:
     import pyarrow as pa
@@ -443,3 +443,17 @@ def nanosecond_timestamps_enabled():
         yield
     finally:
         _disable_nanosecond_timestamps()
+
+
+@pytest.fixture()
+def float16_enabled():
+    from deltalake import _disable_float16, enable_float16
+
+    if not _FLOAT16_IN_DEV:
+        pytest.skip("Rust library built without float16-in-dev support")
+
+    enable_float16()
+    try:
+        yield
+    finally:
+        _disable_float16()

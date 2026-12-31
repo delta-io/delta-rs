@@ -312,7 +312,7 @@ has all 24 hours of data, so it's ready to be optimized.
 === "Rust"
     ```rust
     let table = open_table(observation_data_path_url).await?;
-    let batch = table.snapshot()?.add_actions_table(true)?;
+    let batch = table.eager_snapshot().await?.add_actions_table(true)?;
     let ctx = SessionContext::new();
     ctx.register_batch("observations", batch.clone())?;
     let df = ctx.sql("

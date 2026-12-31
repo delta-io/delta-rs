@@ -64,7 +64,7 @@ async fn drop_columns_removes_field_and_keeps_the_rest() -> TestResult {
     let table = column_mapped_table().await?;
     let table = table.drop_columns().with_columns(["legacy"]).await?;
 
-    let schema = table.snapshot()?.schema();
+    let schema = table.state()?.schema();
     assert!(schema.field("legacy").is_none(), "legacy should be dropped");
     assert!(schema.field("id").is_some());
     assert!(schema.field("value").is_some());
@@ -78,7 +78,7 @@ async fn drop_columns_removes_field_and_keeps_the_rest() -> TestResult {
 #[tokio::test]
 async fn drop_columns_preserves_physical_names_of_survivors() -> TestResult {
     let table = column_mapped_table().await?;
-    let before = table.snapshot()?.schema();
+    let before = table.state()?.schema();
     let id_physical = before
         .field("id")
         .unwrap()
@@ -90,7 +90,7 @@ async fn drop_columns_preserves_physical_names_of_survivors() -> TestResult {
         "column mapping should have assigned a physical name"
     );
     let max_column_id_before = table
-        .snapshot()?
+        .state()?
         .metadata()
         .configuration()
         .get("delta.columnMapping.maxColumnId")
@@ -98,7 +98,7 @@ async fn drop_columns_preserves_physical_names_of_survivors() -> TestResult {
 
     let table = table.drop_columns().with_columns(["legacy"]).await?;
 
-    let after = table.snapshot()?.schema();
+    let after = table.state()?.schema();
     assert_eq!(
         after
             .field("id")
@@ -113,7 +113,7 @@ async fn drop_columns_preserves_physical_names_of_survivors() -> TestResult {
     // cannot collide with the dropped column's physical id.
     assert_eq!(
         table
-            .snapshot()?
+            .state()?
             .metadata()
             .configuration()
             .get("delta.columnMapping.maxColumnId")
@@ -145,7 +145,7 @@ async fn drop_columns_does_not_conflict_with_a_concurrent_delete() -> TestResult
     // The drop reads no files, so the DELETE that removed a file must not conflict with it.
     let table = stale.drop_columns().with_columns(["legacy"]).await?;
 
-    assert!(table.snapshot()?.schema().field("legacy").is_none());
+    assert!(table.state()?.schema().field("legacy").is_none());
     Ok(())
 }
 
@@ -273,7 +273,7 @@ async fn drop_columns_can_remove_several_in_one_commit() -> TestResult {
         .with_columns(["value", "legacy"])
         .await?;
 
-    let schema = table.snapshot()?.schema();
+    let schema = table.state()?.schema();
     assert!(schema.field("value").is_none());
     assert!(schema.field("legacy").is_none());
     assert!(schema.field("id").is_some());
@@ -376,7 +376,7 @@ async fn drop_columns_drops_nested_field() -> TestResult {
 
     let table = table.drop_columns().with_columns(["s.a"]).await?;
 
-    let schema = table.snapshot()?.schema();
+    let schema = table.state()?.schema();
     assert!(!contains_field(&schema, &"s.a".parse::<ColumnName>()?));
     assert!(contains_field(&schema, &"s.b".parse::<ColumnName>()?));
     assert_eq!(last_dropped_columns(&table).await, ["s.a"]);
@@ -422,7 +422,7 @@ async fn drop_columns_drops_fields_nested_in_structs_arrays_and_maps() -> TestRe
         .with_columns(["s.inner.x", "points.element.x", "tags.value.y"])
         .await?;
 
-    let schema = table.snapshot()?.schema();
+    let schema = table.state()?.schema();
     let has = |path: &str| contains_field(&schema, &path.parse::<ColumnName>().unwrap());
     assert!(!has("s.inner.x") && has("s.inner.y") && has("s.b"));
     assert!(!has("points.element.x") && has("points.element.y"));
@@ -488,7 +488,7 @@ async fn drop_columns_drops_a_struct_and_its_field_once() -> TestResult {
 
     let table = table.drop_columns().with_columns(["s.a", "s"]).await?;
 
-    assert!(table.snapshot()?.schema().field("s").is_none());
+    assert!(table.state()?.schema().field("s").is_none());
     assert_eq!(last_dropped_columns(&table).await, ["s"]);
     Ok(())
 }
@@ -506,7 +506,7 @@ async fn drop_columns_accepts_a_quoted_nested_path() -> TestResult {
 
     let table = table.drop_columns().with_columns(["`a.b`.c"]).await?;
 
-    let schema = table.snapshot()?.schema();
+    let schema = table.state()?.schema();
     assert!(!contains_field(&schema, &ColumnName::new(["a.b", "c"])));
     assert!(contains_field(&schema, &ColumnName::new(["a.b", "d"])));
     assert_eq!(last_dropped_columns(&table).await, ["`a.b`.c"]);
@@ -524,7 +524,7 @@ async fn drop_columns_drops_constraint_on_dropped_nested_field() -> TestResult {
 
     let table = table.drop_columns().with_columns(["s.a"]).await?;
 
-    let snapshot = table.snapshot()?;
+    let snapshot = table.state()?;
     let configuration = snapshot.metadata().configuration();
     assert!(!configuration.contains_key("delta.constraints.a_positive"));
     assert!(configuration.contains_key("delta.constraints.b_positive"));
@@ -624,7 +624,7 @@ async fn drop_columns_unknown_column_is_noop_when_not_raising() -> TestResult {
         .await?;
 
     assert_eq!(table.version(), version_before, "should not have committed");
-    assert!(table.snapshot()?.schema().field("id").is_some());
+    assert!(table.state()?.schema().field("id").is_some());
     Ok(())
 }
 
@@ -702,7 +702,7 @@ async fn drop_columns_rejects_clustering_column_and_its_struct() -> TestResult {
     // Writes to clustered tables are not supported yet, so the clustering columns are given to
     // the planning directly.
     let table = struct_table().await?;
-    let snapshot = table.snapshot()?.snapshot().snapshot();
+    let snapshot = table.state()?.snapshot();
     let session = create_session().into_inner().state();
     let clustering_columns = [ColumnName::new(["s", "a"])];
     let plan = |name: &str| {
@@ -733,7 +733,7 @@ async fn drop_columns_rejects_clustering_column_and_its_struct() -> TestResult {
 async fn drop_columns_rejects_a_clustered_table() -> TestResult {
     let table = column_mapped_table().await?;
     let value = table
-        .snapshot()?
+        .state()?
         .schema()
         .field("value")
         .unwrap()
@@ -759,7 +759,7 @@ async fn drop_columns_rejects_a_clustered_table() -> TestResult {
             }),
         ])
         .build(
-            Some(table.snapshot()?.snapshot()),
+            Some(table.state()?.snapshot()),
             table.log_store(),
             DeltaOperation::Update { predicate: None },
         )
@@ -797,7 +797,7 @@ async fn drop_columns_drops_constraint_on_dropped_column() -> TestResult {
 
     let table = table.drop_columns().with_columns(["value"]).await?;
 
-    let snapshot = table.snapshot()?;
+    let snapshot = table.state()?;
     let configuration = snapshot.metadata().configuration();
     assert!(!configuration.contains_key("delta.constraints.value_not_empty"));
     assert!(configuration.contains_key("delta.constraints.id_positive"));
@@ -819,7 +819,7 @@ async fn drop_columns_drops_constraint_on_columns_dropped_together() -> TestResu
 
     assert!(
         !table
-            .snapshot()?
+            .state()?
             .metadata()
             .configuration()
             .contains_key("delta.constraints.value_differs")
@@ -906,7 +906,7 @@ async fn drop_columns_drops_generated_column() -> TestResult {
 
     let table = table.drop_columns().with_columns(["doubled"]).await?;
 
-    let schema = table.snapshot()?.schema();
+    let schema = table.state()?.schema();
     assert!(schema.field("doubled").is_none());
     assert!(schema.field("id").is_some());
     Ok(())
@@ -918,7 +918,7 @@ async fn drop_columns_drops_generated_column_with_its_source() -> TestResult {
 
     let table = table.drop_columns().with_columns(["id", "doubled"]).await?;
 
-    let schema = table.snapshot()?.schema();
+    let schema = table.state()?.schema();
     assert!(schema.field("doubled").is_none());
     assert!(schema.field("id").is_none());
     Ok(())
@@ -946,7 +946,7 @@ async fn drop_columns_removes_column_from_stats_columns() -> TestResult {
 
     let table = table.drop_columns().with_columns(["value"]).await?;
 
-    let snapshot = table.snapshot()?;
+    let snapshot = table.state()?;
     let stats_columns = snapshot
         .metadata()
         .configuration()
@@ -985,7 +985,7 @@ async fn drop_columns_removes_nested_fields_from_stats_columns() -> TestResult {
 
     assert_eq!(
         table
-            .snapshot()?
+            .state()?
             .metadata()
             .configuration()
             .get("delta.dataSkippingStatsColumns")
@@ -1011,7 +1011,7 @@ async fn drop_columns_removes_dropped_nested_field_from_stats_columns() -> TestR
 
     assert_eq!(
         table
-            .snapshot()?
+            .state()?
             .metadata()
             .configuration()
             .get("delta.dataSkippingStatsColumns")
@@ -1039,7 +1039,7 @@ async fn drop_columns_leaves_empty_stats_columns_when_none_is_left() -> TestResu
         .await?;
 
     // An empty list collects stats for no column, as the dropped columns were the only ones.
-    let snapshot = table.snapshot()?;
+    let snapshot = table.state()?;
     assert_eq!(
         snapshot
             .metadata()
@@ -1082,7 +1082,7 @@ async fn drop_columns_drops_struct_with_nested_invariant() -> TestResult {
 
     let table = table.drop_columns().with_columns(["nested"]).await?;
 
-    assert!(table.snapshot()?.schema().field("nested").is_none());
+    assert!(table.state()?.schema().field("nested").is_none());
     Ok(())
 }
 
@@ -1160,7 +1160,7 @@ async fn drop_columns_drops_top_level_column_with_a_dot() -> TestResult {
 
     let table = table.drop_columns().with_columns(["a.b"]).await?;
 
-    assert!(table.snapshot()?.schema().field("a.b").is_none());
+    assert!(table.state()?.schema().field("a.b").is_none());
     assert_eq!(last_dropped_columns(&table).await, ["`a.b`"]);
     Ok(())
 }
@@ -1179,7 +1179,7 @@ async fn drop_columns_accepts_the_quoted_name_from_the_history() -> TestResult {
     // The quoted and the plain name are the same column, so it is dropped once.
     let table = table.drop_columns().with_columns(["`a.b`", "a.b"]).await?;
 
-    assert!(table.snapshot()?.schema().field("a.b").is_none());
+    assert!(table.state()?.schema().field("a.b").is_none());
     assert_eq!(last_dropped_columns(&table).await, ["`a.b`"]);
     Ok(())
 }

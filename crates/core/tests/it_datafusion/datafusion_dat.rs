@@ -26,7 +26,6 @@ const KNOWN_FAILURES: KnownFailures = &[
             "checkpoints_checkpoint_only_table_read_all",
             "column_mapping_cm_err_003_invalid_mode_read_all",
             "corruption_err_duplicate_add_same_version_read_all",
-            "corruption_err_missing_version_0_read_all",
             "corruption_only_remove_file_read_all",
             "evolvability_fc_empty_json_line_read_all",
             "log_replay_log_err_missing_metadata_read_all",
@@ -45,8 +44,6 @@ const KNOWN_FAILURES: KnownFailures = &[
         cause: Cause::Kernel,
         reason: "kernel has no fallback to log replay when a checkpoint is missing or incomplete",
         workloads: &[
-            "checkpoints_incomplete_multipart_read_all",
-            "checkpoints_missing_checkpoint_file_read_all",
             "corruption_wrong_last_checkpoint_read_all",
             "corruption_wrong_last_checkpoint_read_id_lt_5",
         ],

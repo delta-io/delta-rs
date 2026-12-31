@@ -1,18 +1,18 @@
 //! Add a new column to a table
 
 use delta_kernel::schema::StructType;
-use delta_kernel::table_features::{
-    ColumnMappingMode, assign_column_mapping_metadata, find_max_column_id_in_schema,
-    validate_schema_column_mapping,
-};
+use delta_kernel::table_features::ColumnMappingMode;
 use futures::future::BoxFuture;
 use itertools::Itertools;
 use std::sync::Arc;
 
+use crate::kernel::schema::column_mapping::{
+    COLUMN_MAPPING_MAX_COLUMN_ID, assign_missing_column_mapping,
+};
 use crate::kernel::schema::merge_delta_struct;
 use crate::kernel::transaction::CommitProperties;
 use crate::kernel::{
-    Action, EagerSnapshot, MetadataExt as _, ProtocolExt as _, SnapshotMetadataRef, StructField,
+    Action, MetadataExt as _, ProtocolExt as _, Snapshot, SnapshotMetadataRef, StructField,
     StructTypeExt, resolve_snapshot,
 };
 use crate::logstore::LogStoreRef;
@@ -23,7 +23,7 @@ use crate::{DeltaResult, DeltaTable, DeltaTableError};
 /// Add new columns and/or nested fields to a table
 pub struct AddColumnBuilder {
     /// A snapshot of the table's state
-    snapshot: Option<EagerSnapshot>,
+    snapshot: Option<Arc<Snapshot>>,
     /// Fields to add/merge into schema
     fields: Option<Vec<StructField>>,
     /// Delta object store for handling data files
@@ -34,7 +34,7 @@ pub struct AddColumnBuilder {
 
 impl AddColumnBuilder {
     /// Create a new builder
-    pub(crate) fn new(log_store: LogStoreRef, snapshot: Option<EagerSnapshot>) -> Self {
+    pub(crate) fn new(log_store: LogStoreRef, snapshot: Option<Arc<Snapshot>>) -> Self {
         Self {
             snapshot,
             log_store,
@@ -78,20 +78,17 @@ fn plan_add_column_actions(
     // Existing fields keep their column id and physical name, only the added fields get new ones.
     let column_mapping_mode = snapshot.table_configuration.column_mapping_mode();
     if column_mapping_mode != ColumnMappingMode::None {
-        let mut max_id = find_max_column_id_in_schema(&new_table_schema)
-            .max(
-                snapshot
-                    .table_configuration
-                    .table_properties()
-                    .column_mapping_max_column_id,
-            )
-            .unwrap_or(0);
-        new_table_schema = assign_column_mapping_metadata(&new_table_schema, &mut max_id, false)?;
-        validate_schema_column_mapping(&new_table_schema, column_mapping_mode)?;
-        metadata = metadata.add_config_key(
-            "delta.columnMapping.maxColumnId".to_string(),
-            max_id.to_string(),
+        let (schema, max_id) = assign_missing_column_mapping(
+            &new_table_schema,
+            snapshot
+                .table_configuration
+                .table_properties()
+                .column_mapping_max_column_id,
+            column_mapping_mode,
         )?;
+        new_table_schema = schema;
+        metadata = metadata
+            .add_config_key(COLUMN_MAPPING_MAX_COLUMN_ID.to_string(), max_id.to_string())?;
     }
 
     let current_protocol = snapshot.protocol;
@@ -129,8 +126,7 @@ impl std::future::IntoFuture for AddColumnBuilder {
                 Some(v) => v,
                 None => return Err(DeltaTableError::Generic("No fields provided".to_string())),
             };
-            let (actions, operation) =
-                plan_add_column_actions(snapshot.snapshot().metadata_state(), fields)?;
+            let (actions, operation) = plan_add_column_actions(snapshot.metadata_state(), fields)?;
 
             commit_actions_in_scope(
                 &this.log_store,
@@ -146,6 +142,8 @@ impl std::future::IntoFuture for AddColumnBuilder {
 
 #[cfg(test)]
 mod tests {
+    use delta_kernel::table_features::validate_schema_column_mapping;
+
     use super::*;
     use crate::kernel::DataType;
 
@@ -162,7 +160,7 @@ mod tests {
             ])
             .with_configuration([("delta.columnMapping.mode", Some("name"))])
             .await?;
-        let before = table.snapshot()?.schema();
+        let before = table.state()?.schema();
 
         let zip = StructType::try_new([StructField::nullable("zip", DataType::STRING)])?;
         let table = table
@@ -173,7 +171,7 @@ mod tests {
             ])
             .await?;
 
-        let snapshot = table.snapshot()?;
+        let snapshot = table.state()?;
         let schema = snapshot.schema();
         validate_schema_column_mapping(&schema, ColumnMappingMode::Name)?;
         assert_eq!(schema.field("id"), before.field("id"));

@@ -113,6 +113,36 @@ impl LogicalFileView {
         Self { files, index }
     }
 
+    /// The log replay rows of `files` in one batch, to seed a scan that returns only them.
+    ///
+    /// The batch has the columns that a scan reads from its seed. A replay batch also has
+    /// the parsed stats and partition values, which a scan does not read. A replay with a
+    /// partition predicate even has the parsed partition values twice, under one name, and a
+    /// scan cannot take such a batch as its input.
+    #[cfg(feature = "datafusion")]
+    pub(crate) fn scan_rows(files: &[&LogicalFileView]) -> DeltaResult<RecordBatch> {
+        let batches = files
+            .iter()
+            .map(|file| {
+                let schema = file.files.schema_ref();
+                let columns: Vec<usize> = scan_row_schema()
+                    .fields()
+                    .filter_map(|field| schema.index_of(field.name()).ok())
+                    .collect();
+                Ok(file.files.project(&columns)?)
+            })
+            .collect::<DeltaResult<Vec<_>>>()?;
+        let rows: Vec<(usize, usize)> = files
+            .iter()
+            .enumerate()
+            .map(|(batch, file)| (batch, file.index))
+            .collect();
+        Ok(arrow::compute::interleave_record_batch(
+            &batches.iter().collect::<Vec<_>>(),
+            &rows,
+        )?)
+    }
+
     /// Returns the file path with URL decoding applied.
     pub fn path(&self) -> Cow<'_, str> {
         let raw = get_string_value(self.files.column(*PATH_INDEX), self.index).unwrap();

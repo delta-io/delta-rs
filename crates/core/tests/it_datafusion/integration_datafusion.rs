@@ -97,6 +97,8 @@ mod local {
     use deltalake_core::{
         delta_datafusion::DeltaLogicalCodec, logstore::default_logstore, writer::JsonWriter,
     };
+    #[cfg(feature = "float16-in-dev")]
+    use half::f16;
     use object_store::local::LocalFileSystem;
 
     #[tokio::test]
@@ -569,26 +571,21 @@ mod local {
         Ok(())
     }
 
-    #[ignore]
     #[tokio::test]
     async fn test_files_scanned_pushdown_limit() -> Result<()> {
         let ctx = create_session().into_inner();
         let state = ctx.state();
         let table = open_fs_path("../test/tests/data/delta-0.8.0");
 
-        // Simple Equality test, we only exercise the limit in this test
-        let e = col("value").eq(lit(2));
-        let metrics = get_scan_metrics(&table, &state, std::slice::from_ref(&e)).await?;
+        let metrics = get_scan_metrics(&table, &state, &[]).await?;
         assert_eq!(metrics.num_scanned_files(), 2);
         assert_eq!(metrics.num_scanned_files(), metrics.keep_count);
 
-        let metrics =
-            get_scan_metrics_with_limit(&table, &state, std::slice::from_ref(&e), Some(1)).await?;
+        let metrics = get_scan_metrics_with_limit(&table, &state, &[], Some(1)).await?;
         assert_eq!(metrics.num_scanned_files(), 1);
         assert_eq!(metrics.num_scanned_files(), metrics.keep_count);
 
-        let metrics =
-            get_scan_metrics_with_limit(&table, &state, std::slice::from_ref(&e), Some(3)).await?;
+        let metrics = get_scan_metrics_with_limit(&table, &state, &[], Some(3)).await?;
         assert_eq!(metrics.num_scanned_files(), 2);
         assert_eq!(metrics.num_scanned_files(), metrics.keep_count);
 
@@ -631,7 +628,7 @@ mod local {
         // Execute write to the target table with the proper state
         let target_table = WriteBuilder::new(
             target_table.log_store(),
-            target_table.snapshot().ok().map(|s| s.snapshot()).cloned(),
+            target_table.state().ok().map(|s| s.snapshot()).cloned(),
         )
         .with_input_plan(source_scan)
         .with_session_state(Arc::new(state.clone()))
@@ -773,7 +770,7 @@ mod local {
         //     .await
         //     .unwrap();
         // let schema = table.get_schema().unwrap();
-        // let statistics = table.snapshot()?.datafusion_table_statistics().unwrap();
+        // let statistics = table.state()?.datafusion_table_statistics().unwrap();
         // assert_eq!(statistics.num_rows, Precision::Exact(12));
 
         // // `new_column` statistics
@@ -909,6 +906,12 @@ mod local {
                     .map(|x| Some((x + offset) as f32))
                     .chain((0..null_rows).map(|_| None)),
             )),
+            #[cfg(feature = "float16-in-dev")]
+            Arc::new(Float16Array::from_iter(
+                (0..not_null_rows)
+                    .map(|x| Some(f16::from_f32((x + offset) as f32)))
+                    .chain((0..null_rows).map(|_| None)),
+            )),
             Arc::new(BooleanArray::from_iter(
                 (0..not_null_rows)
                     .map(|x| Some((x + offset).is_multiple_of(2)))
@@ -958,6 +961,8 @@ mod local {
             ArrowField::new("int8", ArrowDataType::Int8, true),
             ArrowField::new("float64", ArrowDataType::Float64, true),
             ArrowField::new("float32", ArrowDataType::Float32, true),
+            #[cfg(feature = "float16-in-dev")]
+            ArrowField::new("float16", ArrowDataType::Float16, true),
             ArrowField::new("boolean", ArrowDataType::Boolean, true),
             ArrowField::new("binary", ArrowDataType::Binary, true),
             ArrowField::new("decimal", ArrowDataType::Decimal128(10, 2), true),
@@ -1070,6 +1075,10 @@ mod local {
             TestCase::new("int8", |value| lit(value as i8)),
             TestCase::new("float64", |value| lit(value as f64)),
             TestCase::new("float32", |value| lit(value as f32)),
+            #[cfg(feature = "float16-in-dev")]
+            TestCase::new("float16", |value| {
+                lit(Float16(Some(f16::from_f32(value as f32))))
+            }),
             TestCase::new("timestamp_ntz", |value| {
                 lit(TimestampMicrosecond(Some(value * 1_000_000), None))
             }),
@@ -1169,6 +1178,10 @@ mod local {
             TestCase::new_wrapped("int8", |value| lit(value as i8)),
             TestCase::new_wrapped("float64", |value| lit(value as f64)),
             TestCase::new_wrapped("float32", |value| lit(value as f32)),
+            #[cfg(feature = "float16-in-dev")]
+            TestCase::new_wrapped("float16", |value| {
+                lit(Float16(Some(f16::from_f32(value as f32))))
+            }),
             TestCase::new_wrapped("timestamp", |value| {
                 lit(TimestampMicrosecond(
                     Some(value * 1_000_000),
@@ -1214,6 +1227,7 @@ mod local {
                 || column == "int8"
                 || column == "float32"
                 || column == "float64"
+                || (cfg!(feature = "float16-in-dev") && column == "float16")
                 || column == "decimal"
                 || column == "binary"
             {
@@ -1854,7 +1868,7 @@ async fn test_schema_merge_append_missing_nullable_column_with_generated_columns
         .unwrap();
 
     // Ensure schema merge didn't strip generated column metadata.
-    let schema = table.snapshot().unwrap().snapshot().arrow_schema();
+    let schema = table.state().unwrap().snapshot().arrow_schema();
     let computed = schema.field_with_name("computed").unwrap();
     assert_eq!(
         computed
@@ -1872,7 +1886,7 @@ async fn test_schema_merge_append_missing_nullable_column_with_generated_columns
         .unwrap();
 
     // Ensure subsequent schema merges also preserve generated column metadata.
-    let schema = table.snapshot().unwrap().snapshot().arrow_schema();
+    let schema = table.state().unwrap().snapshot().arrow_schema();
     let computed = schema.field_with_name("computed").unwrap();
     assert_eq!(
         computed
@@ -2468,7 +2482,7 @@ mod insert_into_tests {
         let final_table = deltalake_core::open_table(url::Url::parse(&table_uri)?).await?;
         assert_eq!(final_table.version(), Some(1)); // CREATE + SQL INSERT = version 1
 
-        let partition_columns = final_table.snapshot()?.metadata().partition_columns();
+        let partition_columns = final_table.state()?.metadata().partition_columns();
         assert_eq!(partition_columns.len(), 1);
         assert_eq!(partition_columns[0], "part");
 
@@ -2855,7 +2869,7 @@ mod insert_into_tests {
             );
         }
 
-        let file_count = final_table.get_file_uris()?.count();
+        let file_count = final_table.get_file_uris().await?.count();
         assert!(
             file_count > 0,
             "Table should have data files after SQL INSERT"

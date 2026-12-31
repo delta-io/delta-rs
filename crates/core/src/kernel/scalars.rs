@@ -87,6 +87,8 @@ impl ScalarExt for Scalar {
             Self::Short(s) => s.to_string(),
             Self::Integer(i) => i.to_string(),
             Self::Long(l) => l.to_string(),
+            #[cfg(feature = "float16-in-dev")]
+            Self::Float16(f) => f.to_string(),
             Self::Float(f) => f.to_string(),
             Self::Double(d) => d.to_string(),
             Self::Boolean(b) => if *b { "true" } else { "false" }.to_string(),
@@ -222,6 +224,13 @@ impl ScalarExt for Scalar {
                 .as_any()
                 .downcast_ref::<UInt64Array>()
                 .map(|v| checked(v, index, Self::Long(v.value(index) as i64))),
+            #[cfg(feature = "float16-in-dev")]
+            Float16 => arr
+                .as_any()
+                .downcast_ref::<Float16Array>()
+                .map(|v| checked(v, index, Self::Float16(v.value(index)))),
+            #[cfg(not(feature = "float16-in-dev"))]
+            Float16 => None,
             Float32 => arr
                 .as_any()
                 .downcast_ref::<Float32Array>()
@@ -310,8 +319,7 @@ impl ScalarExt for Scalar {
                     _ => None,
                 }
             }
-            Float16
-            | Decimal32(_, _)
+            Decimal32(_, _)
             | Decimal64(_, _)
             | Decimal256(_, _)
             | List(_)
@@ -341,8 +349,11 @@ impl ScalarExt for Scalar {
             Self::Short(s) => Value::Number(serde_json::Number::from(*s)),
             Self::Integer(i) => Value::Number(serde_json::Number::from(*i)),
             Self::Long(l) => Value::Number(serde_json::Number::from(*l)),
-            Self::Float(f) => Value::Number(serde_json::Number::from_f64(*f as f64).unwrap()),
-            Self::Double(d) => Value::Number(serde_json::Number::from_f64(*d).unwrap()),
+            #[cfg(feature = "float16-in-dev")]
+            Self::Float16(f) => Value::from(f.to_f64()),
+            // JSON has no representation of NaN or infinity, which become null
+            Self::Float(f) => Value::from(*f),
+            Self::Double(d) => Value::from(*d),
             Self::Boolean(b) => Value::Bool(*b),
             #[cfg(feature = "nanosecond-timestamps")]
             Self::TimestampNanos(ts) => {
@@ -434,6 +445,8 @@ mod tests {
     use super::*;
     use arrow_array::*;
     use delta_kernel::expressions::Scalar;
+    #[cfg(feature = "float16-in-dev")]
+    use half::f16;
 
     #[test]
     fn test_encode_partition_value() {
@@ -469,6 +482,8 @@ mod tests {
         assert_eq!(Scalar::Long(123456789).serialize(), "123456789");
         assert_eq!(Scalar::Float(3.14).serialize(), "3.14");
         assert_eq!(Scalar::Double(2.71828).serialize(), "2.71828");
+        #[cfg(feature = "float16-in-dev")]
+        assert_eq!(Scalar::Float16(f16::from_f32(1.5)).serialize(), "1.5");
     }
 
     #[test]
@@ -726,6 +741,31 @@ mod tests {
     }
 
     #[test]
+    fn test_scalar_to_json_floats() {
+        assert_eq!(Scalar::Float(1.5).to_json(), serde_json::json!(1.5));
+        assert_eq!(Scalar::Double(-2.25).to_json(), serde_json::json!(-2.25));
+        #[cfg(feature = "float16-in-dev")]
+        assert_eq!(
+            Scalar::Float16(f16::from_f32(1.5)).to_json(),
+            serde_json::json!(1.5)
+        );
+
+        // JSON can't represent non-finite values
+        for value in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert_eq!(
+                Scalar::Float(value as f32).to_json(),
+                serde_json::Value::Null
+            );
+            assert_eq!(Scalar::Double(value).to_json(), serde_json::Value::Null);
+            #[cfg(feature = "float16-in-dev")]
+            assert_eq!(
+                Scalar::Float16(f16::from_f64(value)).to_json(),
+                serde_json::Value::Null
+            );
+        }
+    }
+
+    #[test]
     fn test_scalar_to_json_timestamp() {
         let timestamp_micros = 1672574400000000; // 2023-01-01 12:00:00 UTC
         let scalar = Scalar::Timestamp(timestamp_micros);
@@ -866,6 +906,15 @@ mod tests {
         let double_array = Float64Array::from(vec![Some(2.71828_f64), None]);
         let scalar = Scalar::from_array(&double_array, 0).unwrap();
         assert_eq!(scalar, Scalar::Double(2.71828));
+    }
+
+    #[cfg(feature = "float16-in-dev")]
+    #[test]
+    fn test_scalar_from_array_float16() {
+        let float_array = Float16Array::from(vec![Some(f16::from_f32(3.25)), None]);
+        let scalar = Scalar::from_array(&float_array, 0).unwrap();
+        assert_eq!(scalar, Scalar::Float16(f16::from_f32(3.25)));
+        assert!(Scalar::from_array(&float_array, 1).is_none_or(|s| s.is_null()));
     }
 
     #[test]
@@ -1026,5 +1075,11 @@ mod tests {
         // Test negative numbers
         assert_eq!(Scalar::Integer(-42).serialize(), "-42");
         assert_eq!(Scalar::Float(-3.14).serialize(), "-3.14");
+
+        #[cfg(feature = "float16-in-dev")]
+        {
+            assert_eq!(Scalar::Float16(f16::from_f32(0.0)).serialize(), "0");
+            assert_eq!(Scalar::Float16(f16::from_f32(-2.5)).serialize(), "-2.5");
+        }
     }
 }
