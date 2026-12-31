@@ -65,12 +65,13 @@ class CommitProperties:
                 Reserved commit info keys have stricter requirements:
                 "operationParameters" must be a JSON object; "readVersion" must
                 be an integer greater than or equal to zero, not a float;
-                "userId", "userName", and "userMetadata" must be strings;
+                "userId", "userName", "userMetadata", and "txnId" must be strings;
                 "isolationLevel" must be one of "Serializable",
                 "WriteSerializable", or "SnapshotIsolation"; "isBlindAppend"
-                must be a boolean. The generated keys "timestamp", "operation",
-                and "engineInfo" cannot be set through custom metadata. Callers
-                may set "clientVersion", and it is preserved when provided.
+                must be a boolean. The generated keys "timestamp",
+                "inCommitTimestamp", "operation", and "engineInfo" cannot be set
+                through custom metadata. Callers may set "clientVersion", and it
+                is preserved when provided.
             max_commit_retries: maximum number of times to retry the transaction commit.
         """
         self.custom_metadata = custom_metadata

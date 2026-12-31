@@ -34,6 +34,14 @@ partition columns. This is only supported for full table overwrites. Overwrites
 that use a `predicate` (also known as `replaceWhere`) must keep the existing
 partition columns because they replace only a subset of the table.
 
+## Commit metadata
+
+Pass `commit_properties=CommitProperties(custom_metadata={"txnId": "job-42"})`
+to `write_deltalake` to record a string transaction ID in the table history.
+`write_deltalake` raises `ValueError` if `txnId` is not a string or if you set
+`inCommitTimestamp` in `custom_metadata`.
+For retrying a batch without writing it twice, see [idempotent writes](idempotent-writes.md).
+
 ## Generated column expressions
 
 delta-rs evaluates generated column expressions using

@@ -122,11 +122,16 @@ mod state;
 
 const DELTA_LOG_FOLDER: &str = "_delta_log";
 pub(crate) const DEFAULT_RETRIES: usize = 15;
-// These keys map to typed CommitInfo fields used by common Spark compatible writers. They are not
-// required by the protocol, but leaving them in flattened metadata can produce duplicate JSON keys.
-// Keep this list aligned with validate_reserved_commit_metadata in python/src/lib.rs.
-const RESERVED_COMMIT_INFO_KEYS: &[&str] = &[
+
+/// These keys map to typed [`CommitInfo`] fields used by common Spark-compatible writers.
+///
+/// Even when the protocol does not require a field, leaving its key in flattened
+/// metadata can produce duplicate JSON keys.
+// If a new key can be set through custom metadata, update
+// validate_reserved_commit_metadata in python/src/lib.rs.
+pub const RESERVED_COMMIT_INFO_KEYS: &[&str] = &[
     "timestamp",
+    "inCommitTimestamp",
     "userId",
     "userName",
     "operation",
