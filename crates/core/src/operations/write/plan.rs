@@ -18,6 +18,7 @@ use datafusion::logical_expr::{
 use datafusion::prelude::col;
 use delta_kernel::engine::arrow_conversion::TryIntoKernel as _;
 use delta_kernel::table_configuration::TableConfiguration;
+use delta_kernel::table_features::ColumnMappingMode;
 use futures::TryStreamExt as _;
 use itertools::Itertools as _;
 use uuid::Uuid;
@@ -33,9 +34,12 @@ use crate::delta_datafusion::{
 };
 use crate::errors::{DeltaResult, DeltaTableError};
 use crate::kernel::schema::cast::{merge_arrow_schema, normalize_for_delta};
+use crate::kernel::schema::column_mapping::{
+    COLUMN_MAPPING_MAX_COLUMN_ID, ColumnMappingReuse, assign_column_mapping,
+};
 use crate::kernel::{
     Action, ActiveAddOptions, Add, AddStatsPolicy, DataCheck as _, DeletionVectorDescriptor,
-    EagerSnapshot, Metadata, Protocol, ProtocolExt as _, Remove, Snapshot, StructType,
+    Metadata, MetadataExt as _, Protocol, ProtocolExt as _, Remove, Snapshot, StructType,
     StructTypeExt,
 };
 use crate::logstore::LogStoreRef;
@@ -45,19 +49,90 @@ use crate::protocol::SaveMode;
 
 /// Schema and protocol actions required before the sink executes the write.
 #[derive(Default)]
-pub(super) struct SchemaDelta {
+pub(crate) struct SchemaDelta {
     metadata: Option<Metadata>,
     protocol: Option<Protocol>,
 }
 
 impl SchemaDelta {
+    /// The change that gives the table `schema` and `partition_columns`. A column-mapped table
+    /// gets its column ids and physical names assigned to `schema` first.
+    pub(crate) fn try_new(
+        snapshot: &Snapshot,
+        schema: StructType,
+        partition_columns: &[String],
+        reuse: ColumnMappingReuse,
+    ) -> DeltaResult<Self> {
+        let table_configuration = snapshot.table_configuration();
+        let column_mapping_mode = table_configuration.column_mapping_mode();
+        let (schema, max_column_id) = if column_mapping_mode == ColumnMappingMode::None {
+            (schema, None)
+        } else {
+            let (schema, max_column_id) = assign_column_mapping(
+                &schema,
+                snapshot.schema().as_ref(),
+                table_configuration
+                    .table_properties()
+                    .column_mapping_max_column_id,
+                column_mapping_mode,
+                reuse,
+            )?;
+            (schema, Some(max_column_id))
+        };
+
+        let partition_columns_changed =
+            snapshot.metadata().partition_columns() != partition_columns;
+        if &schema == snapshot.schema().as_ref() && !partition_columns_changed {
+            return Ok(Self::default());
+        }
+
+        if partition_columns_changed {
+            tracing::info!(
+                previous_partition_columns = ?snapshot.metadata().partition_columns(),
+                new_partition_columns = ?partition_columns,
+                "replacing table partition columns during schema overwrite"
+            );
+        }
+
+        let current_protocol = snapshot.protocol();
+        let configuration = snapshot.metadata().configuration().clone();
+        let new_protocol = current_protocol
+            .clone()
+            .apply_column_metadata_to_protocol(&schema)?
+            .move_table_properties_into_features(&configuration);
+
+        let mut metadata = metadata_with_schema_and_partition_columns(
+            snapshot.metadata(),
+            &schema,
+            partition_columns,
+        )?;
+        if let Some(max_column_id) = max_column_id {
+            metadata = metadata.add_config_key(
+                COLUMN_MAPPING_MAX_COLUMN_ID.to_string(),
+                max_column_id.to_string(),
+            )?;
+        }
+
+        // The feature lists are sets: the rebuilt protocol lists them in an arbitrary order.
+        let protocol_changed = current_protocol.min_reader_version()
+            != new_protocol.min_reader_version()
+            || current_protocol.min_writer_version() != new_protocol.min_writer_version()
+            || current_protocol.reader_features_set() != new_protocol.reader_features_set()
+            || current_protocol.writer_features_set() != new_protocol.writer_features_set();
+
+        Ok(Self {
+            metadata: Some(metadata),
+            protocol: protocol_changed.then_some(new_protocol),
+        })
+    }
+
     #[cfg(test)]
     fn is_empty(&self) -> bool {
         self.metadata.is_none() && self.protocol.is_none()
     }
 
     /// `base` with this delta applied: the configuration the sink must write against.
-    pub(super) fn applied_to(&self, base: &TableConfiguration) -> DeltaResult<TableConfiguration> {
+    pub(crate) fn applied_to(&self, base: &TableConfiguration) -> DeltaResult<TableConfiguration> {
         if self.metadata.is_none() && self.protocol.is_none() {
             return Ok(base.clone());
         }
@@ -73,7 +148,7 @@ impl SchemaDelta {
         )?)
     }
 
-    pub(super) fn into_actions(self) -> Vec<Action> {
+    pub(crate) fn into_actions(self) -> Vec<Action> {
         let mut actions = Vec::with_capacity(2);
         if let Some(metadata) = self.metadata {
             actions.push(metadata.into());
@@ -96,7 +171,7 @@ pub(super) struct PreparedWrite {
 
 /// Inputs required to normalize source rows into table shaped insert data.
 pub(super) struct WritePreparationInput<'a> {
-    pub(super) snapshot: Option<&'a EagerSnapshot>,
+    pub(super) snapshot: Option<&'a Snapshot>,
     pub(super) session: &'a dyn Session,
     pub(super) source: LogicalPlan,
     pub(super) mode: SaveMode,
@@ -444,6 +519,7 @@ pub(super) fn prepare_write(input: WritePreparationInput<'_>) -> DeltaResult<Pre
         schema_mode,
         schema_drift,
         new_schema.as_deref(),
+        predicate.is_some(),
     )?;
 
     let exact_validation = resolve_exact_validation(session, &insert_plan, predicate)?;
@@ -463,19 +539,18 @@ pub(super) fn prepare_write(input: WritePreparationInput<'_>) -> DeltaResult<Pre
 }
 
 pub(super) async fn plan_overwrite_rewrite(
-    snapshot: Option<&EagerSnapshot>,
+    snapshot: Option<&Snapshot>,
     log_store: &LogStoreRef,
     session: &dyn Session,
     mode: SaveMode,
     prepared_write: &PreparedWrite,
     write_id: Uuid,
 ) -> DeltaResult<MatchedFilesRewritePlan> {
-    let Some(eager_snapshot) = snapshot else {
+    let Some(snapshot) = snapshot else {
         return Ok(MatchedFilesRewritePlan::passthrough(
             prepared_write.insert_plan.clone(),
         ));
     };
-    let snapshot = eager_snapshot.snapshot();
 
     debug_assert_eq!(
         mode, prepared_write.mode,
@@ -492,7 +567,7 @@ pub(super) async fn plan_overwrite_rewrite(
         Some(predicate) => {
             let analysis = analyze_predicate_for_find_files(
                 predicate.clone(),
-                eager_snapshot.metadata().partition_columns(),
+                snapshot.metadata().partition_columns(),
             )?;
             let mut diagnostics = RewriteDiagnostics {
                 matched_file_count: 0,
@@ -560,7 +635,7 @@ pub(super) async fn plan_overwrite_rewrite(
                 .union(rescued_data)?
                 .build()?;
 
-            let cdc_plan = if should_write_cdc(eager_snapshot)? {
+            let cdc_plan = if should_write_cdc(snapshot)? {
                 Some(
                     LogicalPlanBuilder::new(files_scan.scan().clone())
                         .filter(files_scan.predicate.clone())?
@@ -731,7 +806,7 @@ fn align_plan_to_schema(plan: LogicalPlan, target_plan: &LogicalPlan) -> DeltaRe
 /// The builder's target file size wins (explicit `None` never rolls), then the
 /// writer properties', then the table's.
 fn resolve_target_file_size(
-    snapshot: Option<&EagerSnapshot>,
+    snapshot: Option<&Snapshot>,
     target_file_size: Option<Option<NonZeroU64>>,
     writer_properties: DeltaWriterProperties,
     configuration: &HashMap<String, Option<String>>,
@@ -791,14 +866,16 @@ fn metadata_with_schema_and_partition_columns(
     Ok(serde_json::from_value(value)?)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn schema_delta_for_prepared_source(
-    snapshot: Option<&EagerSnapshot>,
+    snapshot: Option<&Snapshot>,
     insert_plan: &LogicalPlan,
     partition_columns: &[String],
     mode: SaveMode,
     schema_mode: Option<SchemaMode>,
     schema_drift: bool,
     new_schema: Option<&Schema>,
+    has_predicate: bool,
 ) -> DeltaResult<SchemaDelta> {
     let Some(snapshot) = snapshot else {
         return Ok(SchemaDelta::default());
@@ -823,35 +900,12 @@ fn schema_delta_for_prepared_source(
         _ => insert_plan.schema().as_arrow().try_into_kernel()?,
     };
 
-    if &schema_struct == snapshot.schema().as_ref() && !partition_columns_changed {
-        return Ok(SchemaDelta::default());
-    }
-
-    if partition_columns_changed {
-        tracing::info!(
-            previous_partition_columns = ?snapshot.metadata().partition_columns(),
-            new_partition_columns = ?partition_columns,
-            "replacing table partition columns during schema overwrite"
-        );
-    }
-
-    let current_protocol = snapshot.protocol();
-    let configuration = snapshot.metadata().configuration().clone();
-    let new_protocol = current_protocol
-        .clone()
-        .apply_column_metadata_to_protocol(&schema_struct)?
-        .move_table_properties_into_features(&configuration);
-
-    let metadata = metadata_with_schema_and_partition_columns(
-        snapshot.metadata(),
-        &schema_struct,
-        partition_columns,
-    )?;
-
-    Ok(SchemaDelta {
-        metadata: Some(metadata),
-        protocol: (current_protocol != &new_protocol).then_some(new_protocol),
-    })
+    // Only an overwrite without a predicate replaces every data file.
+    let reuse = match schema_mode {
+        Some(SchemaMode::Overwrite) if !has_predicate => ColumnMappingReuse::UnchangedType,
+        _ => ColumnMappingReuse::Always,
+    };
+    SchemaDelta::try_new(snapshot, schema_struct, partition_columns, reuse)
 }
 
 #[cfg(test)]
@@ -871,6 +925,7 @@ mod tests {
     use crate::DeltaTable;
     use crate::TableProperty;
     use crate::delta_datafusion::create_session;
+    use crate::kernel::{DataType as KernelDataType, StructField, StructType};
     use crate::operations::cdc::CDC_COLUMN_NAME;
     use crate::protocol::SaveMode;
     use crate::writer::test_utils::{
@@ -930,7 +985,7 @@ mod tests {
         let session = create_session().state();
         let configuration = HashMap::new();
         let prepared = prepare_write(WritePreparationInput {
-            snapshot: Some(table.snapshot().unwrap().snapshot()),
+            snapshot: Some(table.state().unwrap().snapshot()),
             session: &session,
             source: source_plan_for_batch(batch),
             mode: SaveMode::Append,
@@ -975,7 +1030,7 @@ mod tests {
         let session = create_session().state();
         let configuration = HashMap::new();
         let prepared = prepare_write(WritePreparationInput {
-            snapshot: Some(table.snapshot().unwrap().snapshot()),
+            snapshot: Some(table.state().unwrap().snapshot()),
             session: &session,
             source: source_plan_for_batch(batch),
             mode: SaveMode::Append,
@@ -1016,7 +1071,7 @@ mod tests {
         let session = create_session().state();
         let configuration = HashMap::new();
         let prepared = prepare_write(WritePreparationInput {
-            snapshot: Some(table.snapshot().unwrap().snapshot()),
+            snapshot: Some(table.state().unwrap().snapshot()),
             session: &session,
             source: source_plan_for_batch(batch),
             mode: SaveMode::Overwrite,
@@ -1032,6 +1087,56 @@ mod tests {
 
         assert!(prepared.schema_delta.is_empty());
         assert!(prepared.exact_validation.is_none());
+    }
+
+    /// A schema change that adds no table feature must leave the protocol alone. The table here
+    /// carries several writer features, and the rebuilt protocol lists them in a different order
+    /// from one call to the next, so the comparison in `SchemaDelta::try_new` reports a change
+    /// whenever the order differs from the stored one.
+    #[tokio::test]
+    async fn test_schema_delta_adds_no_protocol_action_for_plain_column() {
+        let table = DeltaTable::new_in_memory()
+            .create()
+            .with_columns([
+                StructField::nullable("id", KernelDataType::STRING),
+                StructField::nullable("value", KernelDataType::INTEGER),
+            ])
+            .with_configuration_property(TableProperty::ColumnMappingMode, Some("name"))
+            .with_configuration_property(TableProperty::EnableDeletionVectors, Some("true"))
+            .await
+            .unwrap();
+        let snapshot = table.state().unwrap().snapshot();
+        assert!(
+            snapshot
+                .protocol()
+                .writer_features_set()
+                .is_some_and(|features| features.len() >= 2),
+            "precondition: the table needs at least two writer features"
+        );
+
+        let schema = StructType::try_new([
+            StructField::nullable("id", KernelDataType::STRING),
+            StructField::nullable("value", KernelDataType::INTEGER),
+            StructField::nullable("extra", KernelDataType::STRING),
+        ])
+        .unwrap();
+        let mut protocol_actions = 0;
+        for _ in 0..50 {
+            let delta =
+                SchemaDelta::try_new(snapshot, schema.clone(), &[], ColumnMappingReuse::Always)
+                    .unwrap();
+            if delta
+                .into_actions()
+                .iter()
+                .any(|action| matches!(action, Action::Protocol(_)))
+            {
+                protocol_actions += 1;
+            }
+        }
+        assert_eq!(
+            protocol_actions, 0,
+            "a plain column produced a protocol action in {protocol_actions} of 50 calls"
+        );
     }
 
     #[tokio::test]
@@ -1075,7 +1180,7 @@ mod tests {
             .unwrap();
 
         let prepared_append = prepare_write(WritePreparationInput {
-            snapshot: Some(table_with_snapshot.snapshot().unwrap().snapshot()),
+            snapshot: Some(table_with_snapshot.state().unwrap().snapshot()),
             session: &session,
             source: source_plan_for_batch(get_record_batch(None, false)),
             mode: SaveMode::Append,
@@ -1090,7 +1195,7 @@ mod tests {
         .unwrap();
 
         let overwrite_plan_append = plan_overwrite_rewrite(
-            Some(table_with_snapshot.snapshot().unwrap().snapshot()),
+            Some(table_with_snapshot.state().unwrap().snapshot()),
             &table_with_snapshot.log_store(),
             &session,
             SaveMode::Append,
@@ -1113,7 +1218,7 @@ mod tests {
         let session = create_session().state();
         let configuration = HashMap::new();
         let prepared = prepare_write(WritePreparationInput {
-            snapshot: Some(table.snapshot().unwrap().snapshot()),
+            snapshot: Some(table.state().unwrap().snapshot()),
             session: &session,
             source: source_plan_for_batch(get_record_batch(None, false)),
             mode: SaveMode::Append,
@@ -1128,7 +1233,7 @@ mod tests {
         .unwrap();
 
         let _ = plan_overwrite_rewrite(
-            Some(table.snapshot().unwrap().snapshot()),
+            Some(table.state().unwrap().snapshot()),
             &table.log_store(),
             &session,
             SaveMode::Overwrite,
@@ -1158,7 +1263,7 @@ mod tests {
         let session = create_session().state();
         let configuration = HashMap::new();
         let prepared = prepare_write(WritePreparationInput {
-            snapshot: Some(table.snapshot().unwrap().snapshot()),
+            snapshot: Some(table.state().unwrap().snapshot()),
             session: &session,
             source: source_plan_for_batch(batch),
             mode: SaveMode::Overwrite,
@@ -1173,7 +1278,7 @@ mod tests {
         .unwrap();
 
         let overwrite_plan = plan_overwrite_rewrite(
-            Some(table.snapshot().unwrap().snapshot()),
+            Some(table.state().unwrap().snapshot()),
             &table.log_store(),
             &session,
             SaveMode::Overwrite,
@@ -1213,7 +1318,7 @@ mod tests {
         let session = create_session().state();
         let configuration = HashMap::new();
         let prepared = prepare_write(WritePreparationInput {
-            snapshot: Some(table.snapshot().unwrap().snapshot()),
+            snapshot: Some(table.state().unwrap().snapshot()),
             session: &session,
             source: source_plan_for_batch(batch),
             mode: SaveMode::Overwrite,
@@ -1228,7 +1333,7 @@ mod tests {
         .unwrap();
 
         let overwrite_plan = plan_overwrite_rewrite(
-            Some(table.snapshot().unwrap().snapshot()),
+            Some(table.state().unwrap().snapshot()),
             &table.log_store(),
             &session,
             SaveMode::Overwrite,
@@ -1278,7 +1383,7 @@ mod tests {
         let session = create_session().state();
         let configuration = HashMap::new();
         let prepared = prepare_write(WritePreparationInput {
-            snapshot: Some(table.snapshot().unwrap().snapshot()),
+            snapshot: Some(table.state().unwrap().snapshot()),
             session: &session,
             source: source_plan_for_batch(batch),
             mode: SaveMode::Overwrite,
@@ -1293,7 +1398,7 @@ mod tests {
         .unwrap();
 
         let overwrite_plan = plan_overwrite_rewrite(
-            Some(table.snapshot().unwrap().snapshot()),
+            Some(table.state().unwrap().snapshot()),
             &table.log_store(),
             &session,
             SaveMode::Overwrite,
@@ -1339,7 +1444,7 @@ mod tests {
         let session = create_session().state();
         let configuration = HashMap::new();
         let prepared = prepare_write(WritePreparationInput {
-            snapshot: Some(table.snapshot().unwrap().snapshot()),
+            snapshot: Some(table.state().unwrap().snapshot()),
             session: &session,
             source: source_plan_for_batch(batch),
             mode: SaveMode::Overwrite,
@@ -1354,7 +1459,7 @@ mod tests {
         .unwrap();
 
         let overwrite_plan = plan_overwrite_rewrite(
-            Some(table.snapshot().unwrap().snapshot()),
+            Some(table.state().unwrap().snapshot()),
             &table.log_store(),
             &session,
             SaveMode::Overwrite,

@@ -196,12 +196,12 @@ Can be imported directly with:
 from deltalake import WriterProperties, ColumnProperties, BloomFilterProperties
 ```
 
-#### `AddAction`, `CommitProperties` and `PostCommithookProperties` moved to `deltalake.transaction`
+#### `AddAction`, `CommitProperties` and `PostCommitHookProperties` moved to `deltalake.transaction`
 
 Can be imported directly with:
 
 ```python
-from deltalake import AddAction, CommitProperties, PostCommithookProperties
+from deltalake.transaction import AddAction, CommitProperties, PostCommitHookProperties
 ```
 
 ### New features

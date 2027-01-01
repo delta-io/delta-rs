@@ -74,6 +74,7 @@ pub(crate) use data_validation::{
     DataValidationExec, ValidationCheck, constraints_to_exprs, validation_predicates,
 };
 pub(crate) use find_files::*;
+pub(crate) use table_provider::next::DeltaScanMetaExec;
 pub(crate) use table_provider::next::RuntimeFileFilter;
 pub(crate) use table_provider::next::normalize_path_as_file_id;
 pub use table_provider::{
@@ -350,9 +351,14 @@ pub(crate) fn get_null_of_arrow_type(t: &ArrowDataType) -> DeltaResult<ScalarVal
             k.clone(),
             Box::new(get_null_of_arrow_type(v)?),
         )),
+        #[cfg(feature = "float16-in-dev")]
+        ArrowDataType::Float16 => Ok(ScalarValue::Float16(None)),
         //Unsupported types...
-        ArrowDataType::Float16
-        | ArrowDataType::Decimal32(_, _)
+        #[cfg(not(feature = "float16-in-dev"))]
+        ArrowDataType::Float16 => Err(DeltaTableError::Generic(
+            "Unsupported data type for Delta Lake Float16".into(),
+        )),
+        ArrowDataType::Decimal32(_, _)
         | ArrowDataType::Decimal64(_, _)
         | ArrowDataType::Decimal256(_, _)
         | ArrowDataType::Union(_, _)
@@ -648,6 +654,8 @@ mod tests {
     use datafusion::prelude::SessionConfig;
     use delta_kernel::schema::ArrayType;
     use futures::{StreamExt, TryStreamExt};
+    #[cfg(feature = "float16-in-dev")]
+    use half::f16;
     use object_store::ObjectStoreExt as _;
     use serde_json::json;
     use std::ops::Range;
@@ -702,6 +710,12 @@ mod tests {
                 json!("2015"),
                 ArrowDataType::Int64,
                 ScalarValue::Int64(Some(2015)),
+            ),
+            #[cfg(feature = "float16-in-dev")]
+            (
+                json!("2015"),
+                ArrowDataType::Float16,
+                ScalarValue::Float16(Some(f16::from_f32(2015.))),
             ),
             (
                 json!("2015"),
@@ -1433,11 +1447,11 @@ mod tests {
             .unwrap();
 
         let config = DeltaScanConfigBuilder::new()
-            .build(table.snapshot().unwrap().snapshot())
+            .build(table.state().unwrap().snapshot())
             .unwrap();
 
         let (log_store, mut operations) = recording_log_store(table.log_store());
-        let provider = DeltaScanNext::new(table.snapshot().unwrap().snapshot().clone(), config)
+        let provider = DeltaScanNext::new(table.state().unwrap().snapshot().clone(), config)
             .unwrap()
             .with_log_store(log_store.clone());
         let ctx = SessionContext::new();
@@ -1643,7 +1657,7 @@ mod tests {
             .await
             .unwrap();
 
-        let snapshot = table.snapshot().unwrap().snapshot().clone();
+        let snapshot = table.eager_snapshot().await.unwrap();
         let log_data = snapshot.log_data();
 
         // Without a predicate all files are returned.
@@ -1731,7 +1745,7 @@ mod tests {
             .await
             .unwrap();
 
-        let snapshot = table.snapshot().unwrap().snapshot().clone();
+        let snapshot = table.eager_snapshot().await.unwrap();
         let log_data = snapshot.log_data();
 
         // A `>` predicate on a binary column must keep all files — there are no

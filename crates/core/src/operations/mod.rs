@@ -28,16 +28,17 @@ use self::{
 };
 #[cfg(feature = "datafusion")]
 use self::{
-    constraints::ConstraintBuilder, delete::DeleteBuilder, drop_constraints::DropConstraintBuilder,
-    load::LoadBuilder, load_cdf::CdfLoadBuilder, merge::MergeBuilder, optimize::OptimizeBuilder,
-    update::UpdateBuilder, write::WriteBuilder,
+    constraints::ConstraintBuilder, delete::DeleteBuilder, drop_column::DropColumnsBuilder,
+    drop_constraints::DropConstraintBuilder, load::LoadBuilder, load_cdf::CdfLoadBuilder,
+    merge::MergeBuilder, optimize::OptimizeBuilder, update::UpdateBuilder, write::WriteBuilder,
 };
 use crate::DeltaTable;
 #[cfg(feature = "datafusion")]
 use crate::delta_datafusion::Expression;
 use crate::errors::{DeltaResult, DeltaTableError};
+use crate::kernel::Action;
+use crate::kernel::Snapshot;
 use crate::kernel::transaction::{CommitBuilder, CommitProperties};
-use crate::kernel::{Action, EagerSnapshot};
 use crate::logstore::{LogStoreRef, with_operation};
 use crate::operations::generate::GenerateBuilder;
 use crate::protocol::DeltaOperation;
@@ -66,6 +67,8 @@ pub mod constraints;
 #[cfg(feature = "datafusion")]
 pub mod delete;
 #[cfg(feature = "datafusion")]
+pub mod drop_column;
+#[cfg(feature = "datafusion")]
 mod load;
 #[cfg(feature = "datafusion")]
 pub mod load_cdf;
@@ -89,7 +92,7 @@ mod session_fallback_policy_tests;
 /// snapshot before the scope opens.
 pub(crate) async fn commit_actions_in_scope(
     parent: &LogStoreRef,
-    snapshot: &EagerSnapshot,
+    snapshot: &Snapshot,
     commit_properties: CommitProperties,
     actions: Vec<Action>,
     operation: DeltaOperation,
@@ -282,6 +285,14 @@ impl DeltaTable {
     #[must_use]
     pub fn drop_constraints(self) -> DropConstraintBuilder {
         DropConstraintBuilder::new(self.log_store(), self.state.clone().map(|s| s.snapshot))
+    }
+
+    /// Drops columns, or fields nested inside them, from a table
+    ///
+    /// Requires column mapping to be enabled on the table.
+    #[must_use]
+    pub fn drop_columns(self) -> DropColumnsBuilder {
+        DropColumnsBuilder::new(self.log_store(), self.state.clone().map(|s| s.snapshot))
     }
 }
 

@@ -6,12 +6,14 @@ use futures::future::BoxFuture;
 use itertools::Itertools;
 use std::sync::Arc;
 
-use crate::errors::ColumnMappingOperation;
+use crate::kernel::schema::column_mapping::{
+    COLUMN_MAPPING_MAX_COLUMN_ID, assign_missing_column_mapping,
+};
 use crate::kernel::schema::merge_delta_struct;
 use crate::kernel::transaction::CommitProperties;
 use crate::kernel::{
-    Action, EagerSnapshot, ProtocolExt as _, SnapshotMetadataRef, StructField, StructTypeExt,
-    resolve_snapshot,
+    Action, MetadataExt as _, ProtocolExt as _, Snapshot, SnapshotMetadataRef, StructField,
+    StructTypeExt, resolve_snapshot,
 };
 use crate::logstore::LogStoreRef;
 use crate::operations::commit_actions_in_scope;
@@ -21,7 +23,7 @@ use crate::{DeltaResult, DeltaTable, DeltaTableError};
 /// Add new columns and/or nested fields to a table
 pub struct AddColumnBuilder {
     /// A snapshot of the table's state
-    snapshot: Option<EagerSnapshot>,
+    snapshot: Option<Arc<Snapshot>>,
     /// Fields to add/merge into schema
     fields: Option<Vec<StructField>>,
     /// Delta object store for handling data files
@@ -32,7 +34,7 @@ pub struct AddColumnBuilder {
 
 impl AddColumnBuilder {
     /// Create a new builder
-    pub(crate) fn new(log_store: LogStoreRef, snapshot: Option<EagerSnapshot>) -> Self {
+    pub(crate) fn new(log_store: LogStoreRef, snapshot: Option<Arc<Snapshot>>) -> Self {
         Self {
             snapshot,
             log_store,
@@ -71,7 +73,23 @@ fn plan_add_column_actions(
     }
 
     let table_schema = snapshot.table_configuration.logical_schema();
-    let new_table_schema = merge_delta_struct(table_schema.as_ref(), fields_right)?;
+    let mut new_table_schema = merge_delta_struct(table_schema.as_ref(), fields_right)?;
+
+    // Existing fields keep their column id and physical name, only the added fields get new ones.
+    let column_mapping_mode = snapshot.table_configuration.column_mapping_mode();
+    if column_mapping_mode != ColumnMappingMode::None {
+        let (schema, max_id) = assign_missing_column_mapping(
+            &new_table_schema,
+            snapshot
+                .table_configuration
+                .table_properties()
+                .column_mapping_max_column_id,
+            column_mapping_mode,
+        )?;
+        new_table_schema = schema;
+        metadata = metadata
+            .add_config_key(COLUMN_MAPPING_MAX_COLUMN_ID.to_string(), max_id.to_string())?;
+    }
 
     let current_protocol = snapshot.protocol;
     let new_protocol = current_protocol
@@ -104,25 +122,11 @@ impl std::future::IntoFuture for AddColumnBuilder {
 
         Box::pin(async move {
             let snapshot = resolve_snapshot(&this.log_store, this.snapshot.clone(), None).await?;
-            if snapshot
-                .snapshot()
-                .metadata_state()
-                .table_configuration
-                .column_mapping_mode()
-                != ColumnMappingMode::None
-            {
-                return Err(DeltaTableError::unsupported_column_mapping(
-                    ColumnMappingOperation::Write,
-                    "ADD COLUMN",
-                ));
-            }
-
             let fields = match this.fields.clone() {
                 Some(v) => v,
                 None => return Err(DeltaTableError::Generic("No fields provided".to_string())),
             };
-            let (actions, operation) =
-                plan_add_column_actions(snapshot.snapshot().metadata_state(), fields)?;
+            let (actions, operation) = plan_add_column_actions(snapshot.metadata_state(), fields)?;
 
             commit_actions_in_scope(
                 &this.log_store,
@@ -133,5 +137,59 @@ impl std::future::IntoFuture for AddColumnBuilder {
             )
             .await
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use delta_kernel::table_features::validate_schema_column_mapping;
+
+    use super::*;
+    use crate::kernel::DataType;
+
+    /// Added fields, nested ones included, get the next column ids while existing fields keep
+    /// theirs.
+    #[tokio::test]
+    async fn test_add_columns_assigns_column_mapping_metadata() -> DeltaResult<()> {
+        let address = StructType::try_new([StructField::nullable("city", DataType::STRING)])?;
+        let table = DeltaTable::new_in_memory()
+            .create()
+            .with_columns([
+                StructField::nullable("id", DataType::INTEGER),
+                StructField::nullable("address", address),
+            ])
+            .with_configuration([("delta.columnMapping.mode", Some("name"))])
+            .await?;
+        let before = table.state()?.schema();
+
+        let zip = StructType::try_new([StructField::nullable("zip", DataType::STRING)])?;
+        let table = table
+            .add_columns()
+            .with_fields([
+                StructField::nullable("address", zip),
+                StructField::nullable("name", DataType::STRING),
+            ])
+            .await?;
+
+        let snapshot = table.state()?;
+        let schema = snapshot.schema();
+        validate_schema_column_mapping(&schema, ColumnMappingMode::Name)?;
+        assert_eq!(schema.field("id"), before.field("id"));
+        assert_eq!(
+            schema
+                .field("name")
+                .and_then(StructField::column_mapping_id),
+            Some(5)
+        );
+        assert_eq!(
+            snapshot
+                .metadata()
+                .configuration()
+                .get("delta.columnMapping.maxColumnId")
+                .map(String::as_str),
+            Some("5")
+        );
+
+        Ok(())
     }
 }

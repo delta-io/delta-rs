@@ -60,6 +60,7 @@ pub(crate) fn name(op: &Operator) -> &'static str {
         Operator::WriteJson(_) => "write_json",
         Operator::PrefixSum(_) => "prefix_sum",
         Operator::WriteParquet(_) => "write_parquet",
+        Operator::InnerJoin(_) => "inner_join",
     }
 }
 

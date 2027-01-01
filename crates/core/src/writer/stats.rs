@@ -10,6 +10,8 @@ use std::{
 use chrono::Timelike;
 use delta_kernel::expressions::{ColumnName, Scalar};
 use delta_kernel::table_properties::DataSkippingNumIndexedCols;
+#[cfg(feature = "float16-in-dev")]
+use half::f16;
 use indexmap::IndexMap;
 use parquet::basic::Type;
 use parquet::basic::{ConvertedType, DecimalType, LogicalType};
@@ -212,26 +214,47 @@ fn stats_from_metadata(
             continue;
         }
 
+        let is_binary = matches!(&column_descr.physical_type(), Type::BYTE_ARRAY)
+            && matches!(column_descr.logical_type_ref(), Some(LogicalType::String)).not();
+        if is_binary {
+            warn!(
+                "Skipping column {} because it's a binary field.",
+                &column_descr.name().to_string()
+            );
+            continue;
+        }
+        let logical_type = column_descr
+            .logical_type_ref()
+            .or(converted_to_logical_type(column_descr.converted_type()));
+
         let maybe_stats: Option<AggregatedStats> = row_group_metadata
             .iter()
-            .flat_map(|g| {
-                g.column(idx).statistics().into_iter().filter_map(|s| {
-                    let is_binary = matches!(&column_descr.physical_type(), Type::BYTE_ARRAY)
-                        && matches!(column_descr.logical_type_ref(), Some(LogicalType::String))
-                            .not();
-                    if is_binary {
-                        warn!(
-                            "Skipping column {} because it's a binary field.",
-                            &column_descr.name().to_string()
-                        );
-                        None
-                    } else {
-                        let logical_type = column_descr
-                            .logical_type_ref()
-                            .or(converted_to_logical_type(column_descr.converted_type()));
-                        Some(AggregatedStats::from((s, logical_type)))
+            .filter_map(|g| {
+                let col_meta = g.column(idx);
+                match col_meta.statistics() {
+                    Some(s) => {
+                        let mut agg = AggregatedStats::from((s, logical_type));
+                        // A row group with missing min/max invalidates the file bounds
+                        // unless it is provably empty or all-null.
+                        if !agg.has_nan && (agg.min.is_none() || agg.max.is_none()) {
+                            let num_values = col_meta.num_values();
+                            let is_all_null = num_values == 0
+                                || s.null_count_opt().is_some_and(|n| n as i64 >= num_values);
+                            if !is_all_null {
+                                agg.bounds_unknown = true;
+                            }
+                        }
+                        Some(agg)
                     }
-                })
+                    None if g.num_rows() > 0 => Some(AggregatedStats {
+                        min: None,
+                        max: None,
+                        null_count: 0,
+                        has_nan: false,
+                        bounds_unknown: true,
+                    }),
+                    None => None,
+                }
             })
             .reduce(|mut left, right| {
                 left += right;
@@ -241,12 +264,12 @@ fn stats_from_metadata(
         if let Some(stats) = maybe_stats {
             apply_min_max_for_column(
                 stats,
-                column_descr.clone(),
-                column_descr.path().parts(),
+                column_descr.as_ref(),
+                column_path_parts,
                 &mut min_values,
                 &mut max_values,
                 &mut null_count,
-            )?;
+            );
         }
     }
 
@@ -267,6 +290,8 @@ enum StatsScalar {
     Boolean(bool),
     Int32(i32),
     Int64(i64),
+    #[cfg(feature = "float16-in-dev")]
+    Float16(f16),
     Float32(f32),
     Float64(f64),
     Date(chrono::NaiveDate),
@@ -369,6 +394,23 @@ impl StatsScalar {
                     }),
                 }
             }
+            #[cfg(feature = "float16-in-dev")]
+            (Statistics::FixedLenByteArray(v), Some(LogicalType::Float16)) => {
+                let bytes = if use_min {
+                    v.min_bytes_opt()
+                } else {
+                    v.max_bytes_opt()
+                }
+                .unwrap_or_default();
+
+                match <[u8; 2]>::try_from(bytes) {
+                    Ok(bytes) => Ok(Self::Float16(f16::from_le_bytes(bytes))),
+                    Err(_) => Err(DeltaWriterError::StatsParsingFailed {
+                        debug_value: format!("{bytes:?}"),
+                        logical_type: Some(LogicalType::Float16),
+                    }),
+                }
+            }
             (Statistics::FixedLenByteArray(v), Some(LogicalType::Decimal(decimal_type))) => {
                 let val = if use_min {
                     v.min_bytes_opt()
@@ -438,14 +480,29 @@ pub fn sign_extend_be<const N: usize>(b: &[u8]) -> [u8; N] {
 }
 
 impl StatsScalar {
-    /// Returns `None` when a decimal bound can't be written, see [`decimal_bound`].
+    fn is_nan(&self) -> bool {
+        #[cfg(feature = "float16-in-dev")]
+        if let Self::Float16(v) = self {
+            return v.is_nan();
+        }
+        matches!(self, Self::Float32(v) if v.is_nan())
+            || matches!(self, Self::Float64(v) if v.is_nan())
+    }
+
+    /// Returns `None` when a bound cannot be safely represented as a JSON number
+    /// (non-finite floats such as `NaN`/`±Infinity`, or out-of-range decimals,
+    /// see [`decimal_bound`]).
     fn into_json(self, use_min: bool) -> Option<serde_json::Value> {
         let value = match self {
             StatsScalar::Boolean(v) => serde_json::Value::Bool(v),
             StatsScalar::Int32(v) => serde_json::Value::from(v),
             StatsScalar::Int64(v) => serde_json::Value::from(v),
-            StatsScalar::Float32(v) => serde_json::Value::from(v),
-            StatsScalar::Float64(v) => serde_json::Value::from(v),
+            #[cfg(feature = "float16-in-dev")]
+            StatsScalar::Float16(v) => {
+                return v.is_finite().then(|| serde_json::Value::from(v.to_f32()));
+            }
+            StatsScalar::Float32(v) => return v.is_finite().then(|| serde_json::Value::from(v)),
+            StatsScalar::Float64(v) => return v.is_finite().then(|| serde_json::Value::from(v)),
             StatsScalar::Date(v) => serde_json::Value::from(v.format("%Y-%m-%d").to_string()),
             StatsScalar::Timestamp(v) => {
                 // Timestamps must be truncated to millisecond precision when writing
@@ -559,25 +616,57 @@ struct AggregatedStats {
     pub min: Option<StatsScalar>,
     pub max: Option<StatsScalar>,
     pub null_count: u64,
+    pub has_nan: bool,
+    pub bounds_unknown: bool,
 }
 
 impl From<(&Statistics, Option<&LogicalType>)> for AggregatedStats {
     fn from(value: (&Statistics, Option<&LogicalType>)) -> Self {
         let (stats, logical_type) = value;
         let null_count = stats.null_count_opt().unwrap_or_default();
+        // Per the Parquet specification, float/double min/max statistics exclude
+        // NaN. Readers such as Spark order `NaN > +Inf`, so copying finite
+        // footer bounds into Delta `Add.stats` causes NaN rows to be skipped or
+        // constant-folded away. Omit min/max whenever Parquet reports `nan_count > 0`
+        // or a footer bound is itself NaN.
+        if stats.nan_count_opt().is_some_and(|n| n > 0) {
+            return Self {
+                min: None,
+                max: None,
+                null_count,
+                has_nan: true,
+                bounds_unknown: false,
+            };
+        }
         if stats.min_bytes_opt().is_some() && stats.max_bytes_opt().is_some() {
             let min = StatsScalar::try_from_stats(stats, logical_type, true).ok();
             let max = StatsScalar::try_from_stats(stats, logical_type, false).ok();
+            if min.as_ref().is_some_and(StatsScalar::is_nan)
+                || max.as_ref().is_some_and(StatsScalar::is_nan)
+            {
+                return Self {
+                    min: None,
+                    max: None,
+                    null_count,
+                    has_nan: true,
+                    bounds_unknown: false,
+                };
+            }
+            let bounds_unknown = min.is_none() || max.is_none();
             Self {
                 min,
                 max,
                 null_count,
+                has_nan: false,
+                bounds_unknown,
             }
         } else {
             Self {
                 min: None,
                 max: None,
                 null_count,
+                has_nan: false,
+                bounds_unknown: false,
             }
         }
     }
@@ -585,26 +674,33 @@ impl From<(&Statistics, Option<&LogicalType>)> for AggregatedStats {
 
 impl AddAssign for AggregatedStats {
     fn add_assign(&mut self, rhs: Self) {
-        self.min = match (self.min.take(), rhs.min) {
-            (Some(lhs), Some(rhs)) => {
-                if lhs < rhs {
-                    Some(lhs)
-                } else {
-                    Some(rhs)
+        self.has_nan |= rhs.has_nan;
+        self.bounds_unknown |= rhs.bounds_unknown;
+        if self.has_nan || self.bounds_unknown {
+            self.min = None;
+            self.max = None;
+        } else {
+            self.min = match (self.min.take(), rhs.min) {
+                (Some(lhs), Some(rhs)) => {
+                    if lhs < rhs {
+                        Some(lhs)
+                    } else {
+                        Some(rhs)
+                    }
                 }
-            }
-            (lhs, rhs) => lhs.or(rhs),
-        };
-        self.max = match (self.max.take(), rhs.max) {
-            (Some(lhs), Some(rhs)) => {
-                if lhs > rhs {
-                    Some(lhs)
-                } else {
-                    Some(rhs)
+                (lhs, rhs) => lhs.or(rhs),
+            };
+            self.max = match (self.max.take(), rhs.max) {
+                (Some(lhs), Some(rhs)) => {
+                    if lhs > rhs {
+                        Some(lhs)
+                    } else {
+                        Some(rhs)
+                    }
                 }
-            }
-            (lhs, rhs) => lhs.or(rhs),
-        };
+                (lhs, rhs) => lhs.or(rhs),
+            };
+        }
 
         self.null_count += rhs.null_count;
     }
@@ -612,72 +708,61 @@ impl AddAssign for AggregatedStats {
 
 fn apply_min_max_for_column(
     statistics: AggregatedStats,
-    column_descr: Arc<ColumnDescriptor>,
+    column_descr: &ColumnDescriptor,
     column_path_parts: &[String],
     min_values: &mut HashMap<String, ColumnValueStat>,
     max_values: &mut HashMap<String, ColumnValueStat>,
     null_counts: &mut HashMap<String, ColumnCountStat>,
-) -> Result<(), DeltaWriterError> {
+) {
     // Repeated leaf null counts describe nested values only.
     if column_descr.max_rep_level() > 0 {
-        return Ok(());
+        return;
     }
 
-    match (column_path_parts.len(), column_path_parts.first()) {
-        // Base case - we are at the leaf struct level in the path
-        (1, _) => {
-            let key = column_descr.name().to_string();
+    if let Some(min) = statistics.min.and_then(|min| min.into_json(true)) {
+        insert_value_stat(min_values, column_path_parts, min);
+    }
 
-            if let Some(min) = statistics.min.and_then(|min| min.into_json(true)) {
-                min_values.insert(key.clone(), ColumnValueStat::Value(min));
-            }
+    if let Some(max) = statistics.max.and_then(|max| max.into_json(false)) {
+        insert_value_stat(max_values, column_path_parts, max);
+    }
 
-            if let Some(max) = statistics.max.and_then(|max| max.into_json(false)) {
-                max_values.insert(key.clone(), ColumnValueStat::Value(max));
-            }
+    insert_count_stat(null_counts, column_path_parts, statistics.null_count as i64);
+}
 
-            null_counts.insert(key, ColumnCountStat::Value(statistics.null_count as i64));
+fn insert_value_stat(
+    map: &mut HashMap<String, ColumnValueStat>,
+    column_path_parts: &[String],
+    value: serde_json::Value,
+) {
+    let Some((key, rest)) = column_path_parts.split_first() else {
+        return;
+    };
+    if rest.is_empty() {
+        map.insert(key.to_owned(), ColumnValueStat::Value(value));
+    } else if let ColumnValueStat::Column(children) = map
+        .entry(key.to_owned())
+        .or_insert_with(|| ColumnValueStat::Column(HashMap::new()))
+    {
+        insert_value_stat(children, rest, value);
+    }
+}
 
-            Ok(())
-        }
-        // Recurse to load value at the appropriate level of HashMap
-        (_, Some(key)) => {
-            let child_min_values = min_values
-                .entry(key.to_owned())
-                .or_insert_with(|| ColumnValueStat::Column(HashMap::new()));
-            let child_max_values = max_values
-                .entry(key.to_owned())
-                .or_insert_with(|| ColumnValueStat::Column(HashMap::new()));
-            let child_null_counts = null_counts
-                .entry(key.to_owned())
-                .or_insert_with(|| ColumnCountStat::Column(HashMap::new()));
-
-            match (child_min_values, child_max_values, child_null_counts) {
-                (
-                    ColumnValueStat::Column(mins),
-                    ColumnValueStat::Column(maxes),
-                    ColumnCountStat::Column(null_counts),
-                ) => {
-                    apply_min_max_for_column(
-                        statistics,
-                        column_descr,
-                        &column_path_parts[1..],
-                        mins,
-                        maxes,
-                        null_counts,
-                    )?;
-
-                    Ok(())
-                }
-                _ => {
-                    unreachable!();
-                }
-            }
-        }
-        // column path parts will always have at least one element.
-        (_, None) => {
-            unreachable!();
-        }
+fn insert_count_stat(
+    map: &mut HashMap<String, ColumnCountStat>,
+    column_path_parts: &[String],
+    count: i64,
+) {
+    let Some((key, rest)) = column_path_parts.split_first() else {
+        return;
+    };
+    if rest.is_empty() {
+        map.insert(key.to_owned(), ColumnCountStat::Value(count));
+    } else if let ColumnCountStat::Column(children) = map
+        .entry(key.to_owned())
+        .or_insert_with(|| ColumnCountStat::Column(HashMap::new()))
+    {
+        insert_count_stat(children, rest, count);
     }
 }
 
@@ -1327,6 +1412,43 @@ mod tests {
         assert!(max_stat >= max, "maxValues {max_stat} is below {max}");
     }
 
+    #[cfg(feature = "float16-in-dev")]
+    #[test]
+    fn test_stats_scalar_float16() {
+        let min_bytes = f16::from_f32(-2.25).to_le_bytes().to_vec();
+        let max_bytes = f16::from_f32(1.5).to_le_bytes().to_vec();
+        let stats = Statistics::FixedLenByteArray(ValueStatistics::new(
+            Some(min_bytes.into()),
+            Some(max_bytes.into()),
+            None,
+            Some(0),
+            false,
+        ));
+        let min = StatsScalar::try_from_stats(&stats, Some(&LogicalType::Float16), true).unwrap();
+        let max = StatsScalar::try_from_stats(&stats, Some(&LogicalType::Float16), false).unwrap();
+        assert_eq!(min.into_json(true), Some(json!(-2.25)));
+        assert_eq!(max.into_json(false), Some(json!(1.5)));
+
+        assert!(StatsScalar::Float16(f16::NAN).is_nan());
+        assert_eq!(StatsScalar::Float16(f16::NAN).into_json(true), None);
+        assert_eq!(StatsScalar::Float16(f16::INFINITY).into_json(false), None);
+        assert_eq!(
+            StatsScalar::Float16(f16::NEG_INFINITY).into_json(true),
+            None
+        );
+
+        let bad_stats = Statistics::FixedLenByteArray(ValueStatistics::new(
+            Some(vec![1u8, 2, 3].into()),
+            Some(vec![1u8, 2, 3].into()),
+            None,
+            Some(0),
+            false,
+        ));
+        assert!(
+            StatsScalar::try_from_stats(&bad_stats, Some(&LogicalType::Float16), true).is_err()
+        );
+    }
+
     #[tokio::test]
     async fn test_delta_stats() {
         let temp_dir = tempfile::tempdir().unwrap();
@@ -1897,4 +2019,485 @@ mod tests {
         ))
         .collect()
     });
+
+    #[tokio::test]
+    async fn test_float_nan_stats_omitted_and_finite_preserved() {
+        use crate::datafile::DeltaWriterProperties;
+        use crate::datafile::writer::{PartitionWriter, PartitionWriterConfig};
+        use arrow_array::{
+            ArrayRef, DictionaryArray, Float32Array, Float64Array, Int32Array, RecordBatch,
+        };
+        use arrow_buffer::{NullBuffer, ScalarBuffer};
+        use arrow_schema::{DataType as ArrowDataType, Field, Schema as ArrowSchema};
+
+        let schema = Arc::new(ArrowSchema::new(vec![
+            Field::new("f32_nan", ArrowDataType::Float32, true),
+            Field::new("f64_nan", ArrowDataType::Float64, true),
+            Field::new("all_nan", ArrowDataType::Float64, true),
+            Field::new("masked_null", ArrowDataType::Float64, true),
+            Field::new("finite", ArrowDataType::Float64, true),
+            Field::new("pos_inf", ArrowDataType::Float64, true),
+            Field::new("neg_inf", ArrowDataType::Float64, true),
+            Field::new(
+                "dict_nan",
+                ArrowDataType::Dictionary(
+                    Box::new(ArrowDataType::Int32),
+                    Box::new(ArrowDataType::Float64),
+                ),
+                true,
+            ),
+        ]));
+        let masked_null = Float64Array::new(
+            ScalarBuffer::from(vec![998.0_f64, f64::NAN, 1000.0_f64]),
+            Some(NullBuffer::from(vec![true, false, true])),
+        );
+        let dict_nan = DictionaryArray::new(
+            Int32Array::from(vec![Some(0), Some(1), None]),
+            Arc::new(Float64Array::from(vec![998.0_f64, f64::NAN])),
+        );
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(Float32Array::from(vec![
+                    Some(998.0_f32),
+                    Some(f32::NAN),
+                    None,
+                ])) as ArrayRef,
+                Arc::new(Float64Array::from(vec![
+                    Some(998.0_f64),
+                    Some(f64::NAN),
+                    None,
+                ])),
+                Arc::new(Float64Array::from(vec![
+                    Some(f64::NAN),
+                    Some(f64::NAN),
+                    Some(f64::NAN),
+                ])),
+                Arc::new(masked_null),
+                Arc::new(Float64Array::from(vec![Some(-1.5_f64), None, Some(42.5)])),
+                Arc::new(Float64Array::from(vec![
+                    Some(1.0_f64),
+                    Some(f64::INFINITY),
+                    Some(2.0),
+                ])),
+                Arc::new(Float64Array::from(vec![
+                    Some(f64::NEG_INFINITY),
+                    Some(1.0_f64),
+                    Some(2.0),
+                ])),
+                Arc::new(dict_nan),
+            ],
+        )
+        .unwrap();
+
+        // Test both single row group and multi-row-group (1 row per group).
+        for max_rg in [None, Some(1)] {
+            let store = Arc::new(object_store::memory::InMemory::new());
+            let mut props = WriterProperties::builder();
+            if let Some(rg) = max_rg {
+                props = props.set_max_row_group_row_count(Some(rg));
+            }
+            let config = PartitionWriterConfig::try_new(
+                schema.clone(),
+                IndexMap::new(),
+                DeltaWriterProperties::default().with_parquet_properties(props.build()),
+                None,
+                None,
+            )
+            .unwrap();
+            let mut writer = PartitionWriter::try_with_config(store, config).unwrap();
+            writer.write(&batch).await.unwrap();
+            let adds = writer.close().await.unwrap();
+            let stats = adds[0].get_stats().unwrap().unwrap();
+
+            for col in ["f32_nan", "f64_nan", "all_nan", "dict_nan"] {
+                assert!(
+                    !stats.min_values.contains_key(col) && !stats.max_values.contains_key(col),
+                    "{col} must omit min/max (max_rg={max_rg:?}): {stats:?}"
+                );
+            }
+            assert_eq!(
+                stats.null_count.get("f32_nan"),
+                Some(&ColumnCountStat::Value(1))
+            );
+            assert_eq!(
+                stats.null_count.get("f64_nan"),
+                Some(&ColumnCountStat::Value(1))
+            );
+            assert_eq!(
+                stats.null_count.get("all_nan"),
+                Some(&ColumnCountStat::Value(0))
+            );
+            assert_eq!(
+                stats.null_count.get("dict_nan"),
+                Some(&ColumnCountStat::Value(1))
+            );
+
+            assert_eq!(
+                stats.min_values["masked_null"].as_value().unwrap().as_f64(),
+                Some(998.0)
+            );
+            assert_eq!(
+                stats.max_values["masked_null"].as_value().unwrap().as_f64(),
+                Some(1000.0)
+            );
+            assert_eq!(
+                stats.null_count.get("masked_null"),
+                Some(&ColumnCountStat::Value(1))
+            );
+
+            assert_eq!(
+                stats.min_values["finite"].as_value().unwrap().as_f64(),
+                Some(-1.5)
+            );
+            assert_eq!(
+                stats.max_values["finite"].as_value().unwrap().as_f64(),
+                Some(42.5)
+            );
+            assert_eq!(
+                stats.null_count.get("finite"),
+                Some(&ColumnCountStat::Value(1))
+            );
+
+            assert_eq!(
+                stats.min_values["pos_inf"].as_value().unwrap().as_f64(),
+                Some(1.0)
+            );
+            assert!(!stats.max_values.contains_key("pos_inf"));
+            assert!(!stats.min_values.contains_key("neg_inf"));
+            assert_eq!(
+                stats.max_values["neg_inf"].as_value().unwrap().as_f64(),
+                Some(2.0)
+            );
+        }
+    }
+
+    #[test]
+    fn test_float_nan_stats_from_parquet_metadata() {
+        use arrow_array::{Float64Array, RecordBatch};
+        use arrow_schema::{DataType as ArrowDataType, Field, Schema as ArrowSchema};
+        use parquet::arrow::ArrowWriter;
+
+        let schema = Arc::new(ArrowSchema::new(vec![
+            Field::new("d", ArrowDataType::Float64, true),
+            Field::new("finite", ArrowDataType::Float64, true),
+        ]));
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(Float64Array::from(vec![Some(998.0), Some(f64::NAN), None])),
+                Arc::new(Float64Array::from(vec![Some(1.0), Some(2.0), None])),
+            ],
+        )
+        .unwrap();
+
+        let mut buf = Vec::new();
+        let mut writer = ArrowWriter::try_new(&mut buf, schema, None).unwrap();
+        writer.write(&batch).unwrap();
+        let metadata = writer.close().unwrap();
+
+        let stats = stats_from_parquet_metadata(
+            &IndexMap::new(),
+            &metadata,
+            DataSkippingNumIndexedCols::AllColumns,
+            &None,
+        )
+        .unwrap();
+        assert!(!stats.min_values.contains_key("d"));
+        assert!(!stats.max_values.contains_key("d"));
+        assert_eq!(stats.null_count.get("d"), Some(&ColumnCountStat::Value(1)));
+        assert_eq!(
+            stats.min_values["finite"].as_value().unwrap().as_f64(),
+            Some(1.0)
+        );
+        assert_eq!(
+            stats.max_values["finite"].as_value().unwrap().as_f64(),
+            Some(2.0)
+        );
+
+        // Legacy footer reporting a NaN bound directly without nan_count must also omit bounds.
+        let mut agg =
+            AggregatedStats::from((&simple_parquet_stat!(Statistics::Double, 998.0_f64), None));
+        agg += AggregatedStats::from((&simple_parquet_stat!(Statistics::Double, f64::NAN), None));
+        assert!(agg.has_nan && agg.min.is_none() && agg.max.is_none());
+    }
+
+    #[test]
+    fn test_unknown_row_group_bounds_invalidate_file_min_max() {
+        let mut with_unknown =
+            AggregatedStats::from((&simple_parquet_stat!(Statistics::Double, 1.0_f64), None));
+        with_unknown += AggregatedStats {
+            min: None,
+            max: None,
+            null_count: 0,
+            has_nan: false,
+            bounds_unknown: true,
+        };
+        assert!(with_unknown.bounds_unknown);
+        assert!(with_unknown.min.is_none());
+        assert!(with_unknown.max.is_none());
+
+        // An all-null row group has unknown=false and must preserve the other group's bounds.
+        let mut with_all_null =
+            AggregatedStats::from((&simple_parquet_stat!(Statistics::Double, 1.0_f64), None));
+        with_all_null += AggregatedStats {
+            min: None,
+            max: None,
+            null_count: 5,
+            has_nan: false,
+            bounds_unknown: false,
+        };
+        assert!(!with_all_null.bounds_unknown);
+        assert!(with_all_null.min.is_some());
+        assert!(with_all_null.max.is_some());
+        assert_eq!(with_all_null.null_count, 5);
+    }
+
+    #[test]
+    fn test_stats_from_metadata_omits_bounds_when_row_group_missing_stats() {
+        use parquet::basic::{LogicalType, Type as PhysicalType};
+        use parquet::file::metadata::{ColumnChunkMetaData, RowGroupMetaData};
+        use parquet::file::statistics::ValueStatistics;
+        use parquet::schema::types::Type as SchemaType;
+
+        let col_type = Arc::new(
+            SchemaType::primitive_type_builder("s", PhysicalType::BYTE_ARRAY)
+                .with_logical_type(Some(LogicalType::String))
+                .build()
+                .unwrap(),
+        );
+        let schema_type = Arc::new(
+            SchemaType::group_type_builder("schema")
+                .with_fields(vec![col_type])
+                .build()
+                .unwrap(),
+        );
+        let schema_descr = Arc::new(SchemaDescriptor::new(schema_type));
+        let col_descr = schema_descr.column(0);
+
+        let make_rg = |num_rows: i64, stats: Option<Statistics>| {
+            let mut col_builder =
+                ColumnChunkMetaData::builder(col_descr.clone()).set_num_values(num_rows);
+            if let Some(s) = stats {
+                col_builder = col_builder.set_statistics(s);
+            }
+            RowGroupMetaData::builder(schema_descr.clone())
+                .set_num_rows(num_rows)
+                .add_column_metadata(col_builder.build().unwrap())
+                .build()
+                .unwrap()
+        };
+
+        let bounded = Statistics::ByteArray(ValueStatistics::new(
+            Some("a".into()),
+            Some("b".into()),
+            None,
+            Some(0),
+            false,
+        ));
+        let unbounded_non_null =
+            Statistics::ByteArray(ValueStatistics::new(None, None, None, Some(0), false));
+        let all_null =
+            Statistics::ByteArray(ValueStatistics::new(None, None, None, Some(2), false));
+
+        let no_partitions = IndexMap::new();
+        let no_cols: Option<Vec<&str>> = None;
+
+        // Missing statistics object on a non-empty row group omits bounds.
+        let rgs_none = vec![make_rg(2, Some(bounded.clone())), make_rg(2, None)];
+        let stats_none = stats_from_metadata(
+            &no_partitions,
+            schema_descr.clone(),
+            &rgs_none,
+            4,
+            DataSkippingNumIndexedCols::AllColumns,
+            &no_cols,
+        )
+        .unwrap();
+        assert!(!stats_none.min_values.contains_key("s"));
+        assert!(!stats_none.max_values.contains_key("s"));
+
+        // Present statistics with missing min/max and non-null values omits bounds.
+        let rgs_unbounded = vec![
+            make_rg(2, Some(bounded.clone())),
+            make_rg(2, Some(unbounded_non_null)),
+        ];
+        let stats_unbounded = stats_from_metadata(
+            &no_partitions,
+            schema_descr.clone(),
+            &rgs_unbounded,
+            4,
+            DataSkippingNumIndexedCols::AllColumns,
+            &no_cols,
+        )
+        .unwrap();
+        assert!(!stats_unbounded.min_values.contains_key("s"));
+        assert!(!stats_unbounded.max_values.contains_key("s"));
+
+        // All-null row group preserves the other row group's bounds.
+        let rgs_all_null = vec![make_rg(2, Some(bounded)), make_rg(2, Some(all_null))];
+        let stats_all_null = stats_from_metadata(
+            &no_partitions,
+            schema_descr,
+            &rgs_all_null,
+            4,
+            DataSkippingNumIndexedCols::AllColumns,
+            &no_cols,
+        )
+        .unwrap();
+        assert_eq!(
+            stats_all_null.min_values["s"].as_value().unwrap().as_str(),
+            Some("a")
+        );
+        assert_eq!(
+            stats_all_null.max_values["s"].as_value().unwrap().as_str(),
+            Some("b")
+        );
+        assert_eq!(stats_all_null.null_count["s"].as_value(), Some(2));
+    }
+
+    #[tokio::test]
+    async fn test_nested_struct_float_nan_omits_only_nan_leaf() {
+        use crate::datafile::DeltaWriterProperties;
+        use crate::datafile::writer::{PartitionWriter, PartitionWriterConfig};
+        use arrow_array::{ArrayRef, Float64Array, RecordBatch, StructArray};
+        use arrow_schema::{DataType as ArrowDataType, Field, Fields, Schema as ArrowSchema};
+
+        let s_fields = Fields::from(vec![
+            Field::new("nan_leaf", ArrowDataType::Float64, true),
+            Field::new("finite_leaf", ArrowDataType::Float64, true),
+        ]);
+        let only_nan_fields = Fields::from(vec![Field::new("d", ArrowDataType::Float64, true)]);
+        let schema = Arc::new(ArrowSchema::new(vec![
+            Field::new("s", ArrowDataType::Struct(s_fields.clone()), true),
+            Field::new(
+                "only_nan",
+                ArrowDataType::Struct(only_nan_fields.clone()),
+                true,
+            ),
+        ]));
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(
+                    StructArray::try_new(
+                        s_fields,
+                        vec![
+                            Arc::new(Float64Array::from(vec![Some(998.0), Some(f64::NAN)]))
+                                as ArrayRef,
+                            Arc::new(Float64Array::from(vec![Some(10.0), Some(20.0)])),
+                        ],
+                        None,
+                    )
+                    .unwrap(),
+                ),
+                Arc::new(
+                    StructArray::try_new(
+                        only_nan_fields,
+                        vec![
+                            Arc::new(Float64Array::from(vec![Some(998.0), Some(f64::NAN)]))
+                                as ArrayRef,
+                        ],
+                        None,
+                    )
+                    .unwrap(),
+                ),
+            ],
+        )
+        .unwrap();
+
+        let store = Arc::new(object_store::memory::InMemory::new());
+        let config = PartitionWriterConfig::try_new(
+            schema,
+            IndexMap::new(),
+            DeltaWriterProperties::default(),
+            None,
+            None,
+        )
+        .unwrap();
+        let mut writer = PartitionWriter::try_with_config(store, config).unwrap();
+        writer.write(&batch).await.unwrap();
+        let adds = writer.close().await.unwrap();
+        let stats = adds[0].get_stats().unwrap().unwrap();
+
+        let s_min = stats.min_values["s"].as_column().unwrap();
+        let s_max = stats.max_values["s"].as_column().unwrap();
+        let s_null = stats.null_count["s"].as_column().unwrap();
+        assert!(!s_min.contains_key("nan_leaf") && !s_max.contains_key("nan_leaf"));
+        assert_eq!(
+            s_min["finite_leaf"].as_value().unwrap().as_f64(),
+            Some(10.0)
+        );
+        assert_eq!(
+            s_max["finite_leaf"].as_value().unwrap().as_f64(),
+            Some(20.0)
+        );
+        assert_eq!(s_null.get("nan_leaf"), Some(&ColumnCountStat::Value(0)));
+        assert_eq!(s_null.get("finite_leaf"), Some(&ColumnCountStat::Value(0)));
+
+        assert!(!stats.min_values.contains_key("only_nan"));
+        assert!(!stats.max_values.contains_key("only_nan"));
+        assert_eq!(
+            stats.null_count["only_nan"].as_column().unwrap().get("d"),
+            Some(&ColumnCountStat::Value(0))
+        );
+    }
+
+    #[cfg(feature = "datafusion")]
+    #[tokio::test]
+    async fn test_float_nan_pruning_keeps_nan_file_and_prunes_finite_file() {
+        use arrow_array::{Float64Array, RecordBatch};
+        use datafusion::prelude::{col, lit};
+
+        let temp_dir = tempfile::tempdir().unwrap();
+        let schema = json!({
+            "type": "struct",
+            "fields": [{ "name": "d", "type": "double", "nullable": true, "metadata": {} }]
+        });
+        create_temp_table_with_schema(temp_dir.path(), &schema);
+        let table_uri = Url::from_directory_path(temp_dir.path()).unwrap();
+        let mut table = load_table(&table_uri, HashMap::new()).await.unwrap();
+
+        let mut finite_uri = String::new();
+        for (idx, values) in [vec![1.0_f64, 998.0], vec![998.0, f64::NAN]]
+            .into_iter()
+            .enumerate()
+        {
+            let mut writer = RecordBatchWriter::for_table(&table).unwrap();
+            let batch = RecordBatch::try_new(
+                writer.arrow_schema(),
+                vec![Arc::new(Float64Array::from(values))],
+            )
+            .unwrap();
+            writer.write(batch).await.unwrap();
+            writer.flush_and_commit(&mut table).await.unwrap();
+            if idx == 0 {
+                finite_uri = table.get_file_uris().await.unwrap().next().unwrap();
+            }
+        }
+
+        let table = load_table(&table_uri, HashMap::new()).await.unwrap();
+        let eager = table.eager_snapshot().await.unwrap();
+        let log_data = eager.log_data();
+        let matched: Vec<_> = crate::delta_datafusion::files_matching_predicate(
+            log_data,
+            &[col("d").gt(lit(998.0_f64))],
+        )
+        .unwrap()
+        .collect();
+        assert_eq!(matched.len(), 1);
+        assert!(
+            !finite_uri.ends_with(&matched[0].path),
+            "expected [1.0, 998.0] file to be pruned and [998.0, NaN] file to be retained; got {}",
+            matched[0].path
+        );
+        assert!(
+            !matched[0]
+                .get_stats()
+                .unwrap()
+                .unwrap()
+                .max_values
+                .contains_key("d")
+        );
+    }
 }

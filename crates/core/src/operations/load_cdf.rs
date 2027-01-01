@@ -3,7 +3,7 @@
 //! # Example
 //! ```rust ignore
 //! let table = open_table(Url::from_directory_path("/abs/path/to/table").unwrap())?;
-//! let builder = CdfLoadBuilder::new(table.log_store(), table.snapshot())
+//! let builder = CdfLoadBuilder::new(table.log_store(), table.state())
 //!     .with_starting_version(3);
 //!
 //! let ctx = SessionContext::new();
@@ -16,10 +16,9 @@ use crate::delta_datafusion::{
     DataFusionMixins, DeltaSessionExt, extract_partition_only_predicate,
 };
 use crate::errors::{ColumnMappingOperation, DeltaResult};
+use crate::kernel::Snapshot;
 use crate::kernel::transaction::PROTOCOL;
-use crate::kernel::{
-    Action, Add, AddCDCFile, CommitInfo, EagerSnapshot, Version, resolve_snapshot,
-};
+use crate::kernel::{Action, Add, AddCDCFile, CommitInfo, Version, resolve_snapshot};
 use crate::logstore::{LogStore, LogStoreExt, LogStoreRef, get_actions};
 use crate::{delta_datafusion::cdf::*, kernel::Remove};
 use arrow_schema::{ArrowError, Field, Schema, SchemaRef};
@@ -53,7 +52,7 @@ const METADATA_CACHE_SIZE: usize = 1024 * 1024;
 #[derive(Clone)]
 pub struct CdfLoadBuilder {
     /// A snapshot of the to-be-loaded table's state
-    pub(crate) snapshot: Option<EagerSnapshot>,
+    pub(crate) snapshot: Option<Arc<Snapshot>>,
     /// Delta object store for handling data files
     log_store: LogStoreRef,
     /// Version to read from
@@ -90,7 +89,7 @@ impl std::fmt::Debug for CdfLoadBuilder {
 
 impl CdfLoadBuilder {
     /// Create a new [`CdfLoadBuilder`]
-    pub(crate) fn new(log_store: LogStoreRef, snapshot: Option<EagerSnapshot>) -> Self {
+    pub(crate) fn new(log_store: LogStoreRef, snapshot: Option<Arc<Snapshot>>) -> Self {
         let parquet_metadata_cache = Arc::new(CachedParquetFileReaderFactory::new(
             log_store.object_store(),
             Arc::new(DefaultCache::new(METADATA_CACHE_SIZE)),
@@ -157,7 +156,7 @@ impl CdfLoadBuilder {
             || matches!(action, Action::CommitInfo(CommitInfo { timestamp: Some(t), .. }) if ts.timestamp_millis() <= *t)
     }
 
-    async fn calculate_earliest_version(&self, snapshot: &EagerSnapshot) -> DeltaResult<Version> {
+    async fn calculate_earliest_version(&self, snapshot: &Snapshot) -> DeltaResult<Version> {
         let ts = self.starting_timestamp.unwrap_or(DateTime::UNIX_EPOCH);
         for v in 0..snapshot.version() {
             if let Ok(actions) = self.read_commit_actions(v).await
@@ -191,12 +190,12 @@ impl CdfLoadBuilder {
     /// enabled.
     async fn check_cdf_enabled_at_version(
         &self,
-        snapshot: &EagerSnapshot,
+        snapshot: &crate::kernel::Snapshot,
         version: Version,
         end: Version,
     ) -> DeltaResult<()> {
         let start_snapshot = if version == snapshot.version() {
-            snapshot.snapshot()
+            snapshot
         } else {
             &crate::kernel::Snapshot::try_new(self.log_store.as_ref(), Some(version))
                 .await
@@ -223,7 +222,7 @@ impl CdfLoadBuilder {
     /// than I have right now. I plan to extend the checks once we have a stable state of the initial implementation.
     async fn determine_files_to_read(
         &self,
-        snapshot: &EagerSnapshot,
+        snapshot: &Snapshot,
         partition_pruning: Option<&PartitionPruningPredicate>,
     ) -> DeltaResult<(
         Vec<CdcDataSpec<AddCDCFile>>,
@@ -286,11 +285,10 @@ impl CdfLoadBuilder {
             .iter()
             .find(|a| matches!(a, Action::CommitInfo(_)));
 
-        if let Some(Action::CommitInfo(CommitInfo {
-            timestamp: Some(latest_timestamp),
-            ..
-        })) = latest_version_commit
-            && starting_timestamp.timestamp_millis() > *latest_timestamp
+        if let Some(Action::CommitInfo(commit_info)) = latest_version_commit
+            && let Some(latest_timestamp) =
+                commit_info.in_commit_timestamp.or(commit_info.timestamp)
+            && starting_timestamp.timestamp_millis() > latest_timestamp
         {
             return if self.allow_out_of_range {
                 Ok((change_files, add_files, remove_files, resolved_pairs))
@@ -306,13 +304,7 @@ impl CdfLoadBuilder {
         );
         log::debug!("starting version = {start}, ending version = {end:?}");
 
-        // Validate the effective `delta.enableChangeDataFeed` property as of the
-        // starting version. The per-commit metaData check below only fires when
-        // the starting commit itself carries a metaData action, which is not
-        // guaranteed (e.g. plain writes after the table was created).
-        self.check_cdf_enabled_at_version(snapshot, start, end)
-            .await?;
-
+        let mut cdf_checked = false;
         for version in start..=end {
             let version_actions = if version == latest_version {
                 std::mem::take(&mut latest_version_actions)
@@ -345,6 +337,16 @@ impl CdfLoadBuilder {
                     );
                     continue;
                 }
+            }
+
+            // Validate the effective `delta.enableChangeDataFeed` property as of the
+            // first version in the timestamp range. The per-commit metaData check
+            // below only fires when that commit itself carries a metaData action,
+            // which is not guaranteed (e.g. plain writes after the table was created).
+            if !cdf_checked {
+                self.check_cdf_enabled_at_version(snapshot, version, end)
+                    .await?;
+                cdf_checked = true;
             }
 
             for action in version_actions {
@@ -763,7 +765,9 @@ pub(crate) mod tests {
 
     use crate::delta_datafusion::cdf::scan::DeltaCdfTableProvider;
     use crate::test_utils::TestSchemas;
-    use crate::writer::test_utils::TestResult;
+    use crate::writer::test_utils::{
+        TestResult, get_delta_schema, get_record_batch, setup_table_with_configuration,
+    };
     use crate::{DeltaTable, TableProperty};
     use std::path::Path;
     use url::Url;
@@ -1349,6 +1353,34 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn test_start_at_latest_ict_is_not_rejected_by_stale_commit_timestamp() -> TestResult {
+        let ctx = SessionContext::new();
+        let table_path = Path::new("../test/tests/data/cdc_ict_table");
+        let latest_in_commit_timestamp = NaiveDateTime::from_str("2026-07-12T16:36:53.881")?;
+        let table_uri = Url::from_directory_path(std::fs::canonicalize(table_path)?).unwrap();
+        let table = DeltaTable::try_from_url(table_uri)
+            .await?
+            .scan_cdf()
+            .with_starting_timestamp(latest_in_commit_timestamp.and_utc())
+            .build(&ctx.state(), None)
+            .await?;
+
+        let batches = collect(table, ctx.task_ctx()).await?;
+        assert_batches_sorted_eq! {
+                            [
+            "+-------+-----+-----------+------------------+-----------------+-------------------------+",
+            "| name  | age | birthyear | _change_type     | _commit_version | _commit_timestamp       |",
+            "+-------+-----+-----------+------------------+-----------------+-------------------------+",
+            "| Kate  | 36  | 1995      | update_preimage  | 3               | 2026-07-12T16:36:53.881 |",
+            "| Kate  | 37  | 1995      | update_postimage | 3               | 2026-07-12T16:36:53.881 |",
+            "| Steve | 40  | 1986      | update_preimage  | 3               | 2026-07-12T16:36:53.881 |",
+            "| Steve | 41  | 1986      | update_postimage | 3               | 2026-07-12T16:36:53.881 |",
+            "+-------+-----+-----------+------------------+-----------------+-------------------------+",
+        ], &batches }
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn test_load_local() -> TestResult {
         let ctx: SessionContext = SessionContext::new();
         let table_path = Path::new("../test/tests/data/cdf-table");
@@ -1450,7 +1482,7 @@ pub(crate) mod tests {
         let (log_store, mut operations) = recording_log_store(fixture.log_store());
         let mut table = DeltaTable::new(log_store);
         table.load().await?;
-        let latest = table.snapshot()?.version();
+        let latest = table.state()?.version();
         drain_recorded_object_store_operations(&mut operations).await;
 
         let ctx = SessionContext::new();
@@ -1649,8 +1681,6 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn cdf_rejects_reads_starting_before_it_was_enabled() -> TestResult {
-        use crate::writer::test_utils::{get_delta_schema, get_record_batch};
-
         let table = DeltaTable::new_in_memory()
             .create()
             .with_columns(get_delta_schema().fields().cloned())
@@ -1675,6 +1705,53 @@ pub(crate) mod tests {
             Err(DeltaTableError::ChangeDataNotEnabled { version: 1 })
         ));
         Ok(())
+    }
+
+    /// Change `delta.enableChangeDataFeed`, then plan a read that starts at the next append.
+    async fn scan_cdf_after_change(
+        ctx: &SessionContext,
+        from: Option<&str>,
+        to: &str,
+    ) -> DeltaResult<Arc<dyn ExecutionPlan>> {
+        let table = setup_table_with_configuration(TableProperty::EnableChangeDataFeed, from)
+            .await
+            .set_tbl_properties()
+            .with_properties(HashMap::from([(
+                TableProperty::EnableChangeDataFeed.as_ref().to_string(),
+                to.to_string(),
+            )]))
+            .await?;
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        let after_change = Utc::now();
+        table
+            .write([get_record_batch(None, false)])
+            .await?
+            .scan_cdf()
+            .with_starting_version(0)
+            .with_starting_timestamp(after_change)
+            .build(&ctx.state(), None)
+            .await
+    }
+
+    #[tokio::test]
+    async fn cdf_reads_from_a_timestamp_after_it_was_enabled() -> TestResult {
+        let ctx = SessionContext::new();
+        let plan = scan_cdf_after_change(&ctx, None, "true").await?;
+        let batches = collect(plan, ctx.task_ctx()).await?;
+        assert_eq!(
+            batches.iter().map(RecordBatch::num_rows).sum::<usize>(),
+            get_record_batch(None, false).num_rows()
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn cdf_rejects_a_timestamp_after_it_was_disabled() {
+        let result = scan_cdf_after_change(&SessionContext::new(), Some("true"), "false").await;
+        assert!(matches!(
+            result,
+            Err(DeltaTableError::ChangeDataNotRecorded { version: 2, .. })
+        ));
     }
 
     #[tokio::test]

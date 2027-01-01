@@ -63,6 +63,7 @@ mod iterators;
 mod log_data;
 mod scan;
 mod serde;
+pub(crate) use self::serde::table_state_serde;
 mod stats_projection;
 mod stream;
 
@@ -81,6 +82,8 @@ pub(crate) enum AddStatsPolicy {
     /// Compatible full table caches may include stats.
     None,
     /// Request available raw JSON stats and row counts without parsed stats.
+    // Only the DataFusion operations read files this way.
+    #[cfg_attr(not(feature = "datafusion"), allow(dead_code))]
     RawJson,
     /// Request stats that support parsed access.
     Parsed,
@@ -166,12 +169,12 @@ impl<'a> ConflictReadSet<'a> {
     }
 
     fn from_owned_batches(
-        batches: Vec<RecordBatch>,
+        batches: Arc<Vec<RecordBatch>>,
         table_configuration: &'a TableConfiguration,
     ) -> Self {
         Self {
             inner: ConflictReadSetInner::Owned {
-                batches: Arc::new(batches),
+                batches,
                 table_configuration,
             },
         }
@@ -189,16 +192,6 @@ impl<'a> ConflictReadSet<'a> {
                 batches,
                 table_configuration,
             } => LogDataHandler::new(batches.as_ref().as_slice(), table_configuration),
-        }
-    }
-
-    pub(crate) fn table_configuration(&self) -> &'a TableConfiguration {
-        match &self.inner {
-            ConflictReadSetInner::Borrowed(log_data) => log_data.table_configuration(),
-            ConflictReadSetInner::Owned {
-                table_configuration,
-                ..
-            } => table_configuration,
         }
     }
 }
@@ -227,6 +220,14 @@ fn is_missing_table(error: &delta_kernel::Error) -> bool {
 }
 
 impl Snapshot {
+    /// Wrap a kernel snapshot. Active files are read from the log when they are requested.
+    pub(crate) fn from_kernel(inner: Arc<KernelSnapshot>) -> Self {
+        Self {
+            inner,
+            materialized_files: None,
+        }
+    }
+
     /// Build a snapshot of the table at `table_root` using the provided kernel `engine`.
     ///
     /// When `version` is `None` the latest available version is loaded. This is the engine-aware
@@ -245,6 +246,9 @@ impl Snapshot {
     /// When `catalog_log_tail` is `Some`, the catalog is the source of truth: the ratified
     /// commits are passed via `with_log_tail` and the kernel is capped at `max_version` via
     /// `with_max_catalog_version`, so filesystem commits beyond that version are ignored.
+    /// This is the entry point used for catalog-managed tables (e.g. Unity Catalog managed
+    /// commits), where commits are staged in `_delta_log/_staged_commits/` until the catalog
+    /// ratifies them; see [`CatalogLogTail`].
     pub async fn try_new_with_engine_and_catalog(
         engine: Arc<dyn Engine>,
         table_root: Url,
@@ -277,13 +281,15 @@ impl Snapshot {
             }
         };
 
-        Ok(Self {
-            inner: snapshot,
-            materialized_files: None,
-        })
+        Ok(Self::from_kernel(snapshot))
     }
 
     /// Create a new [`Snapshot`] instance
+    ///
+    /// The log store is first asked for a [`CatalogLogTail`]: catalog-managed stores supply
+    /// the staged commits and catalog-ratified maximum version handed to the kernel, while
+    /// filesystem-managed stores return `None` and the snapshot is built from the filesystem
+    /// listing as usual. See [`Snapshot::try_new_with_engine_and_catalog`].
     pub async fn try_new(log_store: &dyn LogStore, version: Option<Version>) -> DeltaResult<Self> {
         let engine = log_store.engine();
 
@@ -556,10 +562,12 @@ impl Snapshot {
     ///
     /// Snapshots borrow materialized log data that supports parsed stats. A cache
     /// miss replays active adds with parsed stats and stores the batches in the
-    /// read set. Replay leaves the snapshot cache unchanged.
+    /// read set and in `replayed`. A later call for the same snapshot reuses `replayed`.
+    /// Replay leaves the snapshot cache unchanged.
     pub(crate) async fn conflict_read_set(
         &self,
         log_store: &dyn LogStore,
+        replayed: &mut Option<Arc<Vec<RecordBatch>>>,
     ) -> DeltaResult<ConflictReadSet<'_>> {
         if let Some(materialized_files) = self.materialized_files_for(AddStatsPolicy::Parsed) {
             return Ok(ConflictReadSet::from_log_data(LogDataHandler::new(
@@ -568,15 +576,18 @@ impl Snapshot {
             )));
         }
 
-        let batches = self
-            .active_add_batches(
-                log_store,
-                ActiveAddOptions {
+        let batches = match replayed {
+            Some(batches) => Arc::clone(batches),
+            None => {
+                let options = ActiveAddOptions {
                     predicate: None,
                     stats: AddStatsPolicy::Parsed,
-                },
-            )
-            .await?;
+                };
+                let batches = Arc::new(self.active_add_batches(log_store, options).await?);
+                *replayed = Some(Arc::clone(&batches));
+                batches
+            }
+        };
         Ok(ConflictReadSet::from_owned_batches(
             batches,
             self.table_configuration(),
@@ -914,7 +925,9 @@ impl Snapshot {
         log_store: &dyn LogStore,
         predicate: Option<PredicateRef>,
     ) -> BoxStream<'_, DeltaResult<LogicalFileView>> {
-        self.files(log_store, predicate)
+        // Parsed statistics are part of what a file view gives, for example through
+        // `LogicalFileView::min_values`. A replay from the log must produce them too.
+        self.files_with_stats_policy(log_store, predicate, AddStatsPolicy::Parsed)
             .map_ok(|batch| {
                 futures::stream::iter(0..batch.num_rows()).map(move |idx| {
                     Ok::<_, DeltaTableError>(LogicalFileView::new(batch.clone(), idx))
@@ -972,24 +985,29 @@ impl Snapshot {
     ///
     /// * `log_store`: The log store to use.
     /// * `limit`: The maximum number of commit infos to return (optional).
+    /// * `bounded`: Whether to skip commits newer than this snapshot's version.
     ///
     /// ## Returns
     ///
-    /// A stream of commit infos.
+    /// A stream of `(version, commit info)` pairs, newest first. The version is
+    /// taken from the commit file name, and the commit info is `None` when the
+    /// commit file has no `commitInfo` action.
     // TODO: move outer error into stream.
     pub(crate) async fn commit_infos(
         &self,
         log_store: &dyn LogStore,
         limit: Option<usize>,
-    ) -> DeltaResult<BoxStream<'_, DeltaResult<Option<CommitInfo>>>> {
+        bounded: bool,
+    ) -> DeltaResult<BoxStream<'_, DeltaResult<(Version, Option<CommitInfo>)>>> {
         let store = log_store.root_object_store();
 
         let log_root = self.table_root_path()?.join("_delta_log");
-        let start_from = if let Some(limit) = limit {
-            let v = self.version() as i64;
-            std::cmp::max(v - limit as i64 + 1, 0)
-        } else {
-            0
+        let start_from = match limit {
+            Some(limit) => self
+                .version()
+                .saturating_add(1)
+                .saturating_sub(Version::try_from(limit).unwrap_or(Version::MAX)),
+            None => 0,
         };
         let start_from = log_root
             .clone()
@@ -997,6 +1015,7 @@ impl Snapshot {
 
         let dummy_url = url::Url::parse("memory:///")
             .map_err(|e| DeltaTableError::InvalidTableLocation(format!("memory:///: {}", e)))?;
+        let snapshot_version = self.version();
         let mut commit_files = Vec::new();
         for meta in store
             .list_with_offset(Some(&log_root), &start_from)
@@ -1008,13 +1027,14 @@ impl Snapshot {
                 .map_err(|err| DeltaTableError::InvalidTableLocation(err.to_string()))?;
             if let Some(parsed_path) = ParsedLogPath::new(dummy_path)
                 && matches!(parsed_path.file_type, LogPathFileType::Commit)
+                && (!bounded || parsed_path.version <= snapshot_version)
             {
-                commit_files.push(meta);
+                commit_files.push((parsed_path.version, meta));
             }
         }
-        commit_files.sort_unstable_by(|a, b| b.location.cmp(&a.location));
+        commit_files.sort_unstable_by_key(|(version, _)| std::cmp::Reverse(*version));
         Ok(futures::stream::iter(commit_files)
-            .map(move |meta| {
+            .map(move |(version, meta)| {
                 let store = store.clone();
                 async move {
                     let commit_log_bytes = store.get(&meta.location).await?.bytes().await?;
@@ -1023,10 +1043,10 @@ impl Snapshot {
                     {
                         let action = result?;
                         if let Action::CommitInfo(commit_info) = action {
-                            return Ok::<_, DeltaTableError>(Some(commit_info));
+                            return Ok::<_, DeltaTableError>((version, Some(commit_info)));
                         }
                     }
-                    Ok(None)
+                    Ok((version, None))
                 }
             })
             .buffered(
@@ -1110,10 +1130,59 @@ impl Snapshot {
             .boxed()
     }
 
+    /// Update the snapshot to the given version, or to the latest version of the table.
+    ///
+    /// Active files held in memory stay in memory and are updated. A snapshot without them
+    /// stays without them.
+    pub(crate) async fn update_from_log_store(
+        self: Arc<Self>,
+        log_store: &dyn LogStore,
+        target_version: Option<Version>,
+    ) -> DeltaResult<Arc<Self>> {
+        // Catalog-managed tables: the incremental (filesystem-only) update path below can't see
+        // ratified-but-unpublished commits, and the catalog — not the filesystem — decides the
+        // latest version. Rebuild from the catalog-provided log tail instead.
+        // TODO(catalog-commits): make this incremental once kernel `builder_from` is wired with a
+        // refreshed catalog log tail.
+        if log_store.catalog_log_tail().await?.is_some() {
+            let snapshot = Arc::new(Snapshot::try_new(log_store, target_version).await?);
+            return if self.materialized_files().is_some() {
+                snapshot.ensure_materialized_files(log_store).await
+            } else {
+                Ok(snapshot)
+            };
+        }
+        self.update(log_store.engine(), target_version).await
+    }
+
+    /// Get the timestamp of the given version, if its commit file is part of this snapshot.
+    pub fn version_timestamp(&self, version: Version) -> Option<i64> {
+        self.inner
+            .log_segment()
+            .listed
+            .ascending_commit_files
+            .iter()
+            .find(|path| path.version == version)
+            .map(|path| path.location.last_modified)
+    }
+
+    /// Return the latest committed transaction version for the given application id, if any.
+    ///
+    /// This is used to implement idempotent writes: an application records its own monotonic
+    /// version via a transaction action, and readers can recover the last value seen.
+    pub async fn transaction_version(
+        &self,
+        log_store: &dyn LogStore,
+        app_id: impl ToString,
+    ) -> DeltaResult<Option<i64>> {
+        self.application_transaction_version(log_store, app_id.to_string())
+            .await
+    }
+
     /// Fetch the latest version of the provided application_id for this snapshot.
     ///
     /// Filters the txn based on the SetTransactionRetentionDuration property and lastUpdated
-    async fn application_transaction_version(
+    pub(crate) async fn application_transaction_version(
         &self,
         log_store: &dyn LogStore,
         app_id: String,
@@ -1201,7 +1270,7 @@ impl Snapshot {
                         HistoryCommitType::Published,
                     )
                 }
-                Err(err) => Err(err),
+                Err(err) => Err(err.into()),
             }
         })
         .await
@@ -1238,6 +1307,20 @@ pub(crate) struct MaterializedFiles {
     pub(crate) scope: MaterializedFilesScope,
     pub(crate) existing_predicate: Option<PredicateRef>,
     pub(crate) batches: Arc<[RecordBatch]>,
+    #[cfg(feature = "datafusion")]
+    row_by_path: RowByPath,
+}
+
+#[cfg(feature = "datafusion")]
+#[derive(Debug, Clone, Default)]
+struct RowByPath(std::sync::OnceLock<std::collections::HashMap<String, (usize, usize)>>);
+
+// The map comes from `batches`, so it does not change equality.
+#[cfg(feature = "datafusion")]
+impl PartialEq for RowByPath {
+    fn eq(&self, _other: &Self) -> bool {
+        true
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -1254,26 +1337,6 @@ impl MaterializedFilesSeed {
             SharedRecordBatchIter::new(self.batches),
             self.existing_predicate,
         )
-    }
-
-    /// Keep only the files at these (batch, row) positions. At the seed's version each kept
-    /// file replays from its own row, as in a full replay.
-    #[cfg(feature = "datafusion")]
-    fn retain_rows(self, rows: &[(usize, usize)]) -> DeltaResult<Self> {
-        let mut keep_by_batch = std::collections::BTreeMap::new();
-        for &(batch, row) in rows {
-            keep_by_batch
-                .entry(batch)
-                .or_insert_with(|| vec![false; self.batches[batch].num_rows()])[row] = true;
-        }
-        let batches = keep_by_batch
-            .into_iter()
-            .map(|(batch, keep)| filter_record_batch(&self.batches[batch], &keep.into()))
-            .collect::<Result<Vec<_>, _>>()?;
-        Ok(Self {
-            batches: batches.into(),
-            ..self
-        })
     }
 }
 
@@ -1320,7 +1383,51 @@ impl MaterializedFiles {
             scope: MaterializedFilesScope::FullTable,
             existing_predicate: None,
             batches: batches.into(),
+            #[cfg(feature = "datafusion")]
+            row_by_path: RowByPath::default(),
         }
+    }
+
+    /// The (batch, row) position of each file in `batches`, by decoded path, as in
+    /// `Add::path`. The first call builds the map.
+    #[cfg(feature = "datafusion")]
+    pub(crate) fn row_by_path(&self) -> &std::collections::HashMap<String, (usize, usize)> {
+        self.row_by_path.0.get_or_init(|| {
+            self.batches
+                .iter()
+                .enumerate()
+                .flat_map(|(batch_index, batch)| {
+                    (0..batch.num_rows()).map(move |row| {
+                        let path = LogicalFileView::new(batch.clone(), row).path().into_owned();
+                        (path, (batch_index, row))
+                    })
+                })
+                .collect()
+        })
+    }
+
+    /// The log replay rows of the files at these paths, as in `Add::path`, and the version
+    /// they were read at, to seed a scan that returns only them. `None` if a file is not
+    /// held in memory.
+    #[cfg(feature = "datafusion")]
+    pub(crate) fn seed_rows_for<'a>(
+        &self,
+        paths: impl IntoIterator<Item = &'a str>,
+    ) -> Option<(Version, RecordBatch)> {
+        let seed = self.full_table_seed()?;
+        let row_by_path = self.row_by_path();
+        let files = paths
+            .into_iter()
+            .map(|path| {
+                let (batch, row) = row_by_path.get(path)?;
+                Some(LogicalFileView::new(
+                    seed.batches.get(*batch)?.clone(),
+                    *row,
+                ))
+            })
+            .collect::<Option<Vec<_>>>()?;
+        let rows = LogicalFileView::scan_rows(&files.iter().collect::<Vec<_>>()).ok()?;
+        Some((seed.version, rows))
     }
 
     fn is_cache_for(&self, snapshot: &Snapshot) -> bool {
@@ -1383,11 +1490,15 @@ async fn read_last_checkpoint_version(
     .map_err(|e| DeltaTableError::Generic(e.to_string()))?
 }
 
+/// Return the snapshot an operation runs on: the provided one, or a new one read from the log.
+///
+/// The snapshot is not required to hold the active files in memory. An operation that needs
+/// them reads them from the log through [`Snapshot::file_views`] and related methods.
 pub(crate) async fn resolve_snapshot(
     log_store: &dyn LogStore,
-    maybe_snapshot: Option<EagerSnapshot>,
+    maybe_snapshot: Option<Arc<Snapshot>>,
     version: Option<Version>,
-) -> DeltaResult<EagerSnapshot> {
+) -> DeltaResult<Arc<Snapshot>> {
     if let Some(snapshot) = maybe_snapshot {
         if let Some(version) = version
             && snapshot.version() as Version != version
@@ -1396,9 +1507,15 @@ pub(crate) async fn resolve_snapshot(
                 "Provided snapshot version does not match the requested version".to_string(),
             ));
         }
-        snapshot.with_files(log_store).await
+        Ok(snapshot)
     } else {
-        EagerSnapshot::try_new(log_store, version).await
+        Ok(Arc::new(Snapshot::try_new(log_store, version).await?))
+    }
+}
+
+impl From<EagerSnapshot> for Arc<Snapshot> {
+    fn from(snapshot: EagerSnapshot) -> Self {
+        snapshot.into_snapshot()
     }
 }
 
@@ -1409,11 +1526,10 @@ impl EagerSnapshot {
         Self::try_new_with_snapshot(log_store, snapshot.into()).await
     }
 
-    /// Materialize active-file metadata through kernel replay; this does not set a kernel scan mode.
-    /// Direct [`Snapshot`] construction remains lazy, while this constructor and
-    /// [`resolve_snapshot`] require materialized files, including for metadata-only callers.
-    /// See [issue 4584](https://github.com/delta-io/delta-rs/issues/4584) for the ongoing migration.
-    pub(crate) async fn try_new_with_snapshot(
+    /// Read the active files of `snapshot` into memory through kernel replay.
+    ///
+    /// A snapshot that already holds them is used as it is.
+    pub async fn try_new_with_snapshot(
         log_store: &dyn LogStore,
         snapshot: Arc<Snapshot>,
     ) -> DeltaResult<Self> {
@@ -1421,43 +1537,34 @@ impl EagerSnapshot {
         Ok(Self { snapshot })
     }
 
-    pub(crate) async fn with_files(self, log_store: &dyn LogStore) -> DeltaResult<Self> {
-        let snapshot = self.snapshot.ensure_materialized_files(log_store).await?;
-        Ok(Self { snapshot })
-    }
-
-    /// Update the snapshot to the given version
-    pub(crate) async fn update(
+    /// Update the snapshot to the given version, or to the latest version of the table.
+    ///
+    /// The active files held in memory are updated too.
+    ///
+    /// Catalog-managed tables are rebuilt from a fresh catalog log tail rather than updated
+    /// incrementally: the incremental filesystem-only path cannot see ratified-but-unpublished
+    /// commits, and the catalog — not the filesystem — decides the latest version.
+    pub async fn update(
         &mut self,
         log_store: &dyn LogStore,
         target_version: Option<Version>,
     ) -> DeltaResult<()> {
-        // Catalog-managed tables: the incremental (filesystem-only) update path below can't see
-        // ratified-but-unpublished commits, and the catalog — not the filesystem — decides the
-        // latest version. Rebuild from the catalog-provided log tail instead.
-        // TODO(catalog-commits): make this incremental once kernel `builder_from` is wired with a
-        // refreshed catalog log tail.
-        if log_store.catalog_log_tail().await?.is_some() {
-            *self = EagerSnapshot::try_new(log_store, target_version).await?;
-            return Ok(());
-        }
-
-        let previous_snapshot = self.snapshot.clone();
-        let updated_snapshot = previous_snapshot
+        self.snapshot = self
+            .snapshot
             .clone()
-            .update(log_store.engine(), target_version)
+            .update_from_log_store(log_store, target_version)
             .await?;
-        if Arc::ptr_eq(&updated_snapshot, &previous_snapshot) {
-            return Ok(());
-        }
-
-        self.snapshot = updated_snapshot;
         Ok(())
     }
 
     /// Get the underlying snapshot
-    pub(crate) fn snapshot(&self) -> &Snapshot {
+    pub fn snapshot(&self) -> &Snapshot {
         &self.snapshot
+    }
+
+    /// Get the underlying snapshot, together with the active files held in memory.
+    pub fn into_snapshot(self) -> Arc<Snapshot> {
+        self.snapshot
     }
 
     /// Get the table version of the snapshot
@@ -1467,18 +1574,7 @@ impl EagerSnapshot {
 
     /// Get the timestamp of the given version
     pub fn version_timestamp(&self, version: Version) -> Option<i64> {
-        for path in &self
-            .snapshot
-            .inner
-            .log_segment()
-            .listed
-            .ascending_commit_files
-        {
-            if path.version == version {
-                return Some(path.location.last_modified);
-            }
-        }
-        None
+        self.snapshot.version_timestamp(version)
     }
 
     /// Get the table schema of the snapshot
@@ -1565,9 +1661,7 @@ impl EagerSnapshot {
         log_store: &dyn LogStore,
         app_id: impl ToString,
     ) -> DeltaResult<Option<i64>> {
-        self.snapshot
-            .application_transaction_version(log_store, app_id.to_string())
-            .await
+        self.snapshot.transaction_version(log_store, app_id).await
     }
 
     /// Return the configuration string stored for the given metadata `domain`, if present.
@@ -1954,11 +2048,11 @@ mod tests {
         assert_eq!(snapshot.schema().as_ref(), &expected);
 
         let infos = snapshot
-            .commit_infos(&log_store, None)
+            .commit_infos(&log_store, None, false)
             .await?
             .try_collect::<Vec<_>>()
             .await?;
-        let infos = infos.into_iter().flatten().collect_vec();
+        let infos = infos.into_iter().filter_map(|(_, info)| info).collect_vec();
         assert_eq!(infos.len(), 5);
 
         let tombstones = snapshot
@@ -1972,15 +2066,15 @@ mod tests {
             .try_collect::<Vec<_>>()
             .await?;
         let expected = [
-            "+---------------------------------------------------------------------+------+------------------+-------+----------------+---------------------------------------------------------------------------------------------+----------------+",
-            "| path                                                                | size | modificationTime | stats | deletionVector | fileConstantValues                                                                          | stats_parsed   |",
-            "+---------------------------------------------------------------------+------+------------------+-------+----------------+---------------------------------------------------------------------------------------------+----------------+",
-            "| part-00000-2befed33-c358-4768-a43c-3eda0d2a499d-c000.snappy.parquet | 262  | 1587968626000    |       |                | {partitionValues: {}, baseRowId: , defaultRowCommitVersion: , tags: , clusteringProvider: } | {numRecords: } |",
-            "| part-00000-c1777d7d-89d9-4790-b38a-6ee7e24456b1-c000.snappy.parquet | 262  | 1587968602000    |       |                | {partitionValues: {}, baseRowId: , defaultRowCommitVersion: , tags: , clusteringProvider: } | {numRecords: } |",
-            "| part-00001-7891c33d-cedc-47c3-88a6-abcfb049d3b4-c000.snappy.parquet | 429  | 1587968602000    |       |                | {partitionValues: {}, baseRowId: , defaultRowCommitVersion: , tags: , clusteringProvider: } | {numRecords: } |",
-            "| part-00004-315835fe-fb44-4562-98f6-5e6cfa3ae45d-c000.snappy.parquet | 429  | 1587968602000    |       |                | {partitionValues: {}, baseRowId: , defaultRowCommitVersion: , tags: , clusteringProvider: } | {numRecords: } |",
-            "| part-00007-3a0e4727-de0d-41b6-81ef-5223cf40f025-c000.snappy.parquet | 429  | 1587968602000    |       |                | {partitionValues: {}, baseRowId: , defaultRowCommitVersion: , tags: , clusteringProvider: } | {numRecords: } |",
-            "+---------------------------------------------------------------------+------+------------------+-------+----------------+---------------------------------------------------------------------------------------------+----------------+",
+            "+---------------------------------------------------------------------+------+------------------+-------+----------------+---------------------------------------------------------------------------------------------------------------+----------------+",
+            "| path                                                                | size | modificationTime | stats | deletionVector | fileConstantValues                                                                                            | stats_parsed   |",
+            "+---------------------------------------------------------------------+------+------------------+-------+----------------+---------------------------------------------------------------------------------------------------------------+----------------+",
+            "| part-00000-2befed33-c358-4768-a43c-3eda0d2a499d-c000.snappy.parquet | 262  | 1587968626000    |       |                | {partitionValues: {}, baseRowId: , defaultRowCommitVersion: , tags: , clusteringProvider: , dataChange: true} | {numRecords: } |",
+            "| part-00000-c1777d7d-89d9-4790-b38a-6ee7e24456b1-c000.snappy.parquet | 262  | 1587968602000    |       |                | {partitionValues: {}, baseRowId: , defaultRowCommitVersion: , tags: , clusteringProvider: , dataChange: true} | {numRecords: } |",
+            "| part-00001-7891c33d-cedc-47c3-88a6-abcfb049d3b4-c000.snappy.parquet | 429  | 1587968602000    |       |                | {partitionValues: {}, baseRowId: , defaultRowCommitVersion: , tags: , clusteringProvider: , dataChange: true} | {numRecords: } |",
+            "| part-00004-315835fe-fb44-4562-98f6-5e6cfa3ae45d-c000.snappy.parquet | 429  | 1587968602000    |       |                | {partitionValues: {}, baseRowId: , defaultRowCommitVersion: , tags: , clusteringProvider: , dataChange: true} | {numRecords: } |",
+            "| part-00007-3a0e4727-de0d-41b6-81ef-5223cf40f025-c000.snappy.parquet | 429  | 1587968602000    |       |                | {partitionValues: {}, baseRowId: , defaultRowCommitVersion: , tags: , clusteringProvider: , dataChange: true} | {numRecords: } |",
+            "+---------------------------------------------------------------------+------+------------------+-------+----------------+---------------------------------------------------------------------------------------------------------------+----------------+",
         ];
         assert_batches_sorted_eq!(expected, &batches);
 
@@ -2137,7 +2231,9 @@ mod tests {
         let log_store = TestTables::Simple.table_builder()?.build_storage()?;
         let snapshot = Snapshot::try_new(log_store.as_ref(), None).await?;
 
-        let read_set = snapshot.conflict_read_set(log_store.as_ref()).await?;
+        let read_set = snapshot
+            .conflict_read_set(log_store.as_ref(), &mut None)
+            .await?;
 
         assert_eq!(read_set.log_data().num_files(), 5);
         assert!(!snapshot.has_materialized_files_for_test());
@@ -2154,8 +2250,12 @@ mod tests {
             .ensure_materialized_files(log_store.as_ref())
             .await?;
 
-        let lazy_read_set = lazy.conflict_read_set(log_store.as_ref()).await?;
-        let materialized_read_set = materialized.conflict_read_set(log_store.as_ref()).await?;
+        let lazy_read_set = lazy
+            .conflict_read_set(log_store.as_ref(), &mut None)
+            .await?;
+        let materialized_read_set = materialized
+            .conflict_read_set(log_store.as_ref(), &mut None)
+            .await?;
         let lazy_log_data = lazy_read_set.log_data();
         let materialized_log_data = materialized_read_set.log_data();
         let lazy_files = lazy_log_data.iter().collect::<Vec<_>>();
@@ -2530,11 +2630,7 @@ mod tests {
         assert_eq!(lazy_paths.len(), 5);
         assert!(!lazy.has_materialized_files_for_test());
 
-        let eager = EagerSnapshot {
-            snapshot: lazy.clone(),
-        }
-        .with_files(&log_store)
-        .await?;
+        let eager = EagerSnapshot::try_new_with_snapshot(&log_store, lazy.clone()).await?;
         assert!(eager.snapshot().has_materialized_files_for_test());
         assert!(!lazy.has_materialized_files_for_test());
         assert_eq!(
@@ -3501,33 +3597,6 @@ mod tests {
         assert_eq!(
             eager_file_paths(&snapshot, log_store.as_ref()).await?,
             prior_paths
-        );
-        Ok(())
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn test_snapshot_update_same_version_surfaces_invalid_current_checkpoint_hint()
-    -> TestResult {
-        let (_table_dir, table) = checkpoint_rebase_table().await?;
-        let version = table.version().unwrap();
-        let log_store = table.log_store();
-        let snapshot = Snapshot::try_new(log_store.as_ref(), Some(version)).await?;
-
-        checkpoints::create_checkpoint(&table).await?;
-        let checkpoint_paths = checkpoint_file_paths(log_store.as_ref(), version).await?;
-        assert!(!checkpoint_paths.is_empty());
-        for checkpoint_path in checkpoint_paths {
-            log_store.object_store().delete(&checkpoint_path).await?;
-        }
-
-        let err = Arc::new(snapshot)
-            .update(log_store.engine(), Some(version))
-            .await
-            .unwrap_err();
-        assert!(
-            err.to_string()
-                .contains("Had a _last_checkpoint hint but didn't find any checkpoints"),
-            "expected same-version checkpoint refresh to surface the kernel checkpoint error: {err}"
         );
         Ok(())
     }

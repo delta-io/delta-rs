@@ -60,27 +60,31 @@ properties.
     ```
 
 
-## Loading and materialized metadata
+## Loading and active-file metadata
 
-Normal `DeltaTable` loading collects active-file metadata and statistics in memory.
-It does not read the contents of the data files. Rust `Snapshot::try_new` remains
-lazy: file metadata is replayed when requested. `EagerSnapshot` explicitly
-materializes that metadata. Rust append-only callers can also use `BlindDeltaTable`.
+Loading a `DeltaTable` reads the protocol, the metadata, and the list of log files of
+the table version. It does not read the active files or their statistics. An operation
+that needs the active files reads them from the log at that time. Appends and schema
+changes do not need them, so their memory use does not grow with the number of files
+in the table.
+
+Methods that return the active files, such as `file_uris()` and `get_add_actions()`
+in Python or `DeltaTable::get_file_uris` in Rust, read the log on each call. In Rust,
+`DeltaTable::eager_snapshot` returns an `EagerSnapshot`, which holds the active files
+in memory and gives synchronous access to them through `log_data()`. Keep the
+`EagerSnapshot` if you need the file list more than once. Rust append-only callers can
+also use `BlindDeltaTable`.
 
 The Rust `DeltaTableConfig` loading configuration has been removed. In Python,
 `without_files`, `skip_stats`, and `log_buffer_size` are deprecated compatibility
 arguments and are ignored with a warning when supplied with non-default values.
-Consequently, `without_files=True` no longer reduces the memory used by normal
-table loading. The deprecated `table_config` property reports the effective
-loading defaults, not the ignored arguments. Table properties do not replace
-these loading options.
+`without_files=True` is not necessary: table loading does not read the active files.
+The deprecated `table_config` property reports the effective loading defaults, not the
+ignored arguments. Table properties do not replace these loading options.
 
-Serialized tables written with the old configuration slot can still be read when
-their eager file cache is valid. Historical eager-wrapper payloads with absent files or no-stats caches, or an
-eager payload whose cache is rejected, must be reopened from its table URI so the
-log can be replayed. Deserialization reports an error instead of presenting the
-missing file state as an empty table. Standalone lazy `Snapshot` payloads remain
-readable without a file cache.
+Serialized tables written by earlier releases can still be read. A serialized table
+that contains the active files keeps them in memory after it is read. A serialized
+table without them reads them from the log when an operation needs them.
 
 ## Verify Table Existence
 
@@ -192,8 +196,8 @@ version number or datetime string:
 
 === "Python"
     ```python
-    >>> dt.load_version(1)
-    >>> dt.load_with_datetime("2021-11-04 00:05:23.283+00:00")
+    >>> dt.load_as_version(1)
+    >>> dt.load_as_version("2021-11-04 00:05:23.283+00:00")
     ```
 === "Rust"
     ```rust
@@ -306,3 +310,48 @@ or
 | Environment Variable | Description |
 |---------------------|-------------|
 | `UNITY_ALLOW_HTTP_URL` | Allow HTTP URLs (e.g., http://localhost:8080) for testing |
+
+### Catalog-managed commits (read path)
+
+Unity Catalog supports [catalog-managed commits](https://docs.databricks.com/aws/en/tables/features/catalog-commits),
+where the catalog — not the filesystem — is the source of truth for the table's
+commit history. Writers stage commits with the catalog, which later *ratifies*
+them; the filesystem may therefore contain commits the catalog has not yet
+published. When a table is catalog-managed, readers must take the commit history
+from the catalog rather than listing `_delta_log/` on the filesystem, so reads
+reflect only catalog-ratified commits.
+
+delta-rs supports the **read path** of catalog-managed commits as an opt-in.
+Enable it by passing `catalog_managed=true` in `storage_options` while opening
+the table by its `uc://<catalog>.<schema>.<table>` URI:
+
+=== "Python"
+
+    ```python
+    import os
+    from deltalake import DeltaTable
+
+    os.environ["DATABRICKS_WORKSPACE_URL"] = "https://adb-1234567890.XX.azuredatabricks.net"
+    os.environ["DATABRICKS_ACCESS_TOKEN"] = "<unity-catalog-access-token-here>"
+
+    dt = DeltaTable(
+        "uc://main.sales.orders",
+        storage_options={"catalog_managed": "true"},
+    )
+    print(dt.version())  # the latest catalog-ratified version
+    ```
+
+When enabled, delta-rs asks Unity Catalog for the table's staged commits and
+highest ratified version, caps log replay at that ratified version (ignoring
+unpublished commits on the filesystem), and vends short-lived storage
+credentials for reading the underlying files. A Unity Catalog **access token**
+is required (`DATABRICKS_ACCESS_TOKEN` / `UNITY_ACCESS_TOKEN`); OAuth and
+service-principal credentials do not currently support the catalog-managed read
+path.
+
+!!! note
+    Catalog-managed mode is opt-in and **read-only** for now: catalog-managed
+    *writes* (routing new commits through the catalog) are not yet supported.
+    It may become automatic in a future release. See
+    [delta-io/delta-rs#4549](https://github.com/delta-io/delta-rs/issues/4549)
+    for the tracking issue.

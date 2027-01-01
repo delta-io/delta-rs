@@ -2,6 +2,7 @@
 
 use arrow::{datatypes::FieldRef, datatypes::SchemaRef, error::ArrowError};
 use async_trait::async_trait;
+use delta_kernel::table_properties::TableProperties;
 use object_store::Error as ObjectStoreError;
 use parquet::errors::ParquetError;
 
@@ -32,9 +33,14 @@ pub(crate) fn ensure_legacy_writer_supports_table(
     table: &DeltaTable,
     operation: &str,
 ) -> Result<(), DeltaTableError> {
-    if table
-        .snapshot()?
-        .table_config()
+    ensure_legacy_writer_supports_properties(table.state()?.table_config(), operation)
+}
+
+pub(crate) fn ensure_legacy_writer_supports_properties(
+    properties: &TableProperties,
+    operation: &str,
+) -> Result<(), DeltaTableError> {
+    if properties
         .column_mapping_mode
         .is_some_and(|mode| mode != delta_kernel::table_features::ColumnMappingMode::None)
     {
@@ -203,7 +209,7 @@ pub(crate) async fn flush_and_commit(
     table: &mut DeltaTable,
     commit_properties: Option<CommitProperties>,
 ) -> Result<Version, DeltaTableError> {
-    let snapshot = table.snapshot()?;
+    let snapshot = table.state()?;
     let partition_cols: Vec<String> = snapshot.metadata().partition_columns().into();
     let partition_by = if !partition_cols.is_empty() {
         Some(partition_cols)

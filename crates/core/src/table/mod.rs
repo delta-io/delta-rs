@@ -16,7 +16,10 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use url::Url;
 
 use self::state::DeltaTableState;
-use crate::kernel::{CommitInfo, DataCheck, LogicalFileView, Snapshot, Version};
+use crate::kernel::{
+    ActiveAddOptions, AddStatsPolicy, CommitInfo, DataCheck, EagerSnapshot, LogicalFileView,
+    Snapshot, Version,
+};
 use crate::logstore::{LogStoreConfig, LogStoreRef, ObjectStoreRef};
 use crate::partitions::FilterLiteral;
 use crate::{DeltaResult, DeltaTableBuilder, DeltaTableError};
@@ -28,7 +31,7 @@ pub mod state;
 
 mod columns;
 
-pub use blind::BlindDeltaTable;
+pub use blind::{BlindCommitOptions, BlindDeltaTable};
 
 // Re-exposing for backwards compatibility
 pub use columns::*;
@@ -248,12 +251,32 @@ impl DeltaTable {
             once(async move {
                 state
                     .snapshot()
-                    .snapshot()
-                    .commit_infos(&log_store, limit)
+                    .commit_infos(&log_store, limit, false)
                     .await
             })
             .try_flatten()
-            .try_filter_map(|info| ready(Ok(info))),
+            .try_filter_map(|(_, info)| ready(Ok(info))),
+        )
+    }
+
+    /// Streams the commit info of each write to the table together with the version of the
+    /// commit it was read from, newest commit first.
+    ///
+    /// Unlike [`DeltaTable::history`], the stream is bounded at the version of the loaded table,
+    /// so it never yields more than `limit` entries and never yields commits newer than the
+    /// loaded table. Commits without a `commitInfo` action are still yielded, with `None` for
+    /// the commit info.
+    pub fn history_with_versions(
+        &self,
+        limit: Option<usize>,
+    ) -> BoxStream<'_, DeltaResult<(Version, Option<CommitInfo>)>> {
+        let Some(state) = self.state.as_ref() else {
+            return Box::pin(once(ready(Err(DeltaTableError::NotInitialized))));
+        };
+        let log_store = self.log_store();
+        Box::pin(
+            once(async move { state.snapshot().commit_infos(&log_store, limit, true).await })
+                .try_flatten(),
         )
     }
 
@@ -320,13 +343,10 @@ impl DeltaTable {
         &self,
         filters: &[FilterLiteral<'_>],
     ) -> Result<Vec<Path>, DeltaTableError> {
-        Ok(self
-            .get_active_add_actions_by_partitions(filters)
-            .try_collect::<Vec<_>>()
-            .await?
-            .into_iter()
-            .map(|add| add.object_store_path())
-            .collect())
+        self.get_active_add_actions_by_partitions(filters)
+            .map_ok(|add| add.object_store_path())
+            .try_collect()
+            .await
     }
 
     /// Return the file uris as strings for the partition(s)
@@ -334,26 +354,45 @@ impl DeltaTable {
         &self,
         filters: &[FilterLiteral<'_>],
     ) -> Result<Vec<String>, DeltaTableError> {
-        let files = self.get_files_by_partitions(filters).await?;
-        Ok(files
-            .iter()
-            .map(|fname| self.log_store.to_uri(fname))
-            .collect())
+        self.get_active_add_actions_by_partitions(filters)
+            .map_ok(|add| self.log_store.to_uri(&add.object_store_path()))
+            .try_collect()
+            .await
     }
 
-    /// Returns a URIs for all active files present in the current table version.
-    pub fn get_file_uris(&self) -> DeltaResult<impl Iterator<Item = String> + '_> {
-        Ok(self
-            .state
-            .as_ref()
-            .ok_or(DeltaTableError::NotInitialized)?
-            .log_data()
-            .into_iter()
-            .map(|add| add.object_store_path())
-            .map(|path| self.log_store.to_uri(&path)))
+    /// Returns the URIs for all active files present in the current table version.
+    ///
+    /// The files are read from the log on each call.
+    pub async fn get_file_uris(&self) -> DeltaResult<impl Iterator<Item = String> + '_> {
+        let state = self.state.as_ref().ok_or(DeltaTableError::NotInitialized)?;
+        let paths: Vec<Path> = state
+            .snapshot()
+            .active_adds(
+                self.log_store.as_ref(),
+                ActiveAddOptions {
+                    predicate: None,
+                    stats: AddStatsPolicy::None,
+                },
+            )
+            .map_ok(|add| add.object_store_path())
+            .try_collect()
+            .await?;
+        Ok(paths.into_iter().map(|path| self.log_store.to_uri(&path)))
     }
 
-    /// Returns the currently loaded state snapshot.
+    /// Read the active files of the currently loaded table version into memory.
+    ///
+    /// The returned [`EagerSnapshot`] gives synchronous access to the files, for example
+    /// through [`EagerSnapshot::log_data`]. The table itself does not keep them.
+    ///
+    /// ## Errors
+    ///
+    /// Returns [`NotInitialized`](DeltaTableError::NotInitialized) if the table has not been initialized.
+    pub async fn eager_snapshot(&self) -> DeltaResult<EagerSnapshot> {
+        self.state()?.eager_snapshot(self.log_store.as_ref()).await
+    }
+
+    /// Returns the currently loaded table state.
     ///
     /// This method provides access to the currently loaded state of the Delta table.
     ///
@@ -364,7 +403,7 @@ impl DeltaTable {
     /// ## Errors
     ///
     /// Returns [`NotInitialized`](DeltaTableError::NotInitialized) if the table has not been initialized.
-    pub fn snapshot(&self) -> DeltaResult<&DeltaTableState> {
+    pub fn state(&self) -> DeltaResult<&DeltaTableState> {
         self.state.as_ref().ok_or(DeltaTableError::NotInitialized)
     }
 
@@ -507,13 +546,18 @@ mod tests {
         let state = table_fields[0].as_object_mut().unwrap();
         state.insert(
             "snapshot".to_string(),
-            legacy_eager_snapshot_payload(dt.state.as_ref().unwrap().snapshot()),
+            legacy_eager_snapshot_payload(&dt.eager_snapshot().await.unwrap()),
         );
 
         let actual: DeltaTable = serde_json::from_value(value).unwrap();
         assert_eq!(
-            actual.snapshot().unwrap().log_data().num_files(),
-            dt.snapshot().unwrap().log_data().num_files()
+            actual
+                .eager_snapshot()
+                .await
+                .unwrap()
+                .log_data()
+                .num_files(),
+            dt.eager_snapshot().await.unwrap().log_data().num_files()
         );
         drop(tmp_dir);
     }
@@ -540,26 +584,71 @@ mod tests {
         value.as_array_mut().unwrap().insert(1, config);
         let actual: DeltaTable = serde_json::from_value(value).unwrap();
         assert_eq!(actual.version(), Some(1));
-        assert_eq!(actual.snapshot().unwrap().log_data().num_files(), 1);
+        assert_eq!(
+            actual
+                .state()
+                .unwrap()
+                .snapshot()
+                .try_materialized_log_data()
+                .unwrap()
+                .num_files(),
+            1
+        );
         assert_eq!(actual.table_url(), table.table_url());
     }
 
+    /// Loading a table, adding a column, and appending data must not read the active files
+    /// into the table state. `eager_snapshot` reads them and leaves the table state as it is.
+    #[cfg(feature = "datafusion")]
     #[tokio::test]
-    async fn table_without_files_does_not_panic_on_log_data() {
-        let (dt, _tmp_dir) = create_test_table().await;
-        let url = dt.table_url().clone();
+    async fn load_schema_change_and_append_do_not_hold_active_files() {
+        use arrow_array::{Int32Array, RecordBatch, StringArray};
 
-        let table = DeltaTableBuilder::from_url(url)
+        fn holds_active_files(table: &DeltaTable) -> bool {
+            let state = table.state().unwrap();
+            state.snapshot().has_materialized_files_for_test()
+        }
+        fn batch(table: &DeltaTable) -> RecordBatch {
+            let schema = table.state().unwrap().snapshot().arrow_schema();
+            RecordBatch::try_new(
+                schema,
+                vec![
+                    Arc::new(Int32Array::from(vec![1])),
+                    Arc::new(StringArray::from(vec!["a"])),
+                    Arc::new(StringArray::from(vec![None::<&str>])),
+                ],
+            )
+            .unwrap()
+        }
+
+        let (dt, _tmp_dir) = create_test_table().await;
+        let table = DeltaTableBuilder::from_url(dt.table_url().clone())
             .unwrap()
             .load()
             .await
             .unwrap();
+        assert!(!holds_active_files(&table));
 
-        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            table.snapshot().unwrap().log_data().num_files()
-        }));
+        let table = table
+            .add_columns()
+            .with_fields([StructField::new(
+                "Extra".to_string(),
+                DataType::Primitive(PrimitiveType::String),
+                true,
+            )])
+            .await
+            .unwrap();
+        assert!(!holds_active_files(&table));
 
-        assert!(result.is_ok());
+        let table = table.clone().write(vec![batch(&table)]).await.unwrap();
+        let table = table.clone().write(vec![batch(&table)]).await.unwrap();
+        assert_eq!(table.version(), Some(3));
+        assert!(!holds_active_files(&table));
+
+        let eager = table.eager_snapshot().await.unwrap();
+        assert_eq!(eager.log_data().num_files(), 2);
+        assert_eq!(table.get_file_uris().await.unwrap().count(), 2);
+        assert!(!holds_active_files(&table));
     }
 
     /// Copying a table resets the modification times of its log files, so time travel by
@@ -607,6 +696,62 @@ mod tests {
                 .await?;
             assert_eq!(table.version(), Some(version.saturating_sub(1) as Version));
         }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn history_with_max_limit_returns_all_commits() -> DeltaResult<()> {
+        let table_dir = std::path::Path::new("../test/tests/data/simple_table_with_cdc");
+        let table_url = Url::from_directory_path(table_dir.canonicalize().unwrap()).unwrap();
+        let table = crate::open_table(table_url).await?;
+
+        let history: Vec<_> = table.history(Some(usize::MAX)).try_collect().await?;
+        assert_eq!(history.len(), 3);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn history_with_versions_uses_commit_file_versions() -> DeltaResult<()> {
+        let temp_dir = tempfile::tempdir().unwrap();
+        fs_extra::dir::copy(
+            "../test/tests/data/simple_table_with_cdc",
+            temp_dir.path(),
+            &Default::default(),
+        )
+        .unwrap();
+        let table_dir = temp_dir.path().join("simple_table_with_cdc");
+        let table_url = Url::from_directory_path(table_dir.canonicalize().unwrap()).unwrap();
+        let versions = |history: Vec<(Version, Option<CommitInfo>)>| -> Vec<Version> {
+            history.into_iter().map(|(version, _)| version).collect()
+        };
+
+        let table = crate::open_table_with_version(table_url.clone(), 1).await?;
+        let history = table.history_with_versions(None).try_collect().await?;
+        assert_eq!(versions(history), vec![1, 0]);
+        let history = table.history_with_versions(Some(1)).try_collect().await?;
+        assert_eq!(versions(history), vec![1]);
+        let history = table
+            .history_with_versions(Some(usize::MAX))
+            .try_collect()
+            .await?;
+        assert_eq!(versions(history), vec![1, 0]);
+
+        let commit_path = table_dir.join(format!("_delta_log/{:020}.json", 1));
+        let commit = std::fs::read_to_string(&commit_path).unwrap();
+        let without_commit_info: String = commit
+            .lines()
+            .filter(|line| !line.contains("\"commitInfo\""))
+            .map(|line| format!("{line}\n"))
+            .collect();
+        std::fs::write(&commit_path, without_commit_info).unwrap();
+
+        let table = crate::open_table(table_url).await?;
+        let history = table.history_with_versions(None).try_collect().await?;
+        assert_eq!(versions(history), vec![2, 1, 0]);
+        let history: Vec<(Version, Option<CommitInfo>)> =
+            table.history_with_versions(Some(2)).try_collect().await?;
+        assert!(history[1].1.is_none());
+        assert_eq!(versions(history), vec![2, 1]);
         Ok(())
     }
 
