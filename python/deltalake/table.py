@@ -1461,15 +1461,6 @@ class DeltaTable:
 
         from deltalake.fs import DeltaStorageHandler
 
-        if not filesystem:
-            filesystem = pa_fs.PyFileSystem(
-                DeltaStorageHandler.from_table(
-                    self._table,
-                    self._storage_options,
-                    self._table.get_add_file_sizes(),
-                )
-            )
-
         format = ParquetFileFormat(
             read_options=parquet_read_options,
             default_fragment_scan_options=ParquetFragmentScanOptions(pre_buffer=True),
@@ -1480,15 +1471,26 @@ class DeltaTable:
                 self.schema().to_arrow(as_large_types=as_large_types)
             )
 
+        files = self._table.dataset_partitions(
+            schema, self._encode_file_pruning_predicate(file_pruning_predicate)
+        )
+
+        if not filesystem:
+            filesystem = pa_fs.PyFileSystem(
+                DeltaStorageHandler.from_table(
+                    self._table,
+                    self._storage_options,
+                    {file: size for file, size, _ in files},
+                )
+            )
+
         fragments = [
             format.make_fragment(
                 file,
                 filesystem=filesystem,
                 partition_expression=part_expression,
             )
-            for file, part_expression in self._table.dataset_partitions(
-                schema, self._encode_file_pruning_predicate(file_pruning_predicate)
-            )
+            for file, _, part_expression in files
         ]
 
         dictionary_columns = format.read_options.dictionary_columns or set()
@@ -1520,9 +1522,8 @@ class DeltaTable:
 
         With `engine="pyarrow"` (the deprecated default), this method is a thin
         wrapper over `to_pyarrow_dataset`. The unrolled chain is equivalent, and
-        passing `file_pruning_predicate` there prunes during log replay, before
-        any per-file fragment setup, which can matter on tables with very large
-        file counts:
+        passing `file_pruning_predicate` there prunes before any per-file
+        fragment setup, which can matter on tables with very large file counts:
 
         ```python
         dt.to_pyarrow_table(columns=cols, filters=[("year", "=", "2021")])
@@ -1675,9 +1676,8 @@ class DeltaTable:
 
         With `engine="pyarrow"` (the deprecated default), this method is a thin
         wrapper over `to_pyarrow_dataset`. The unrolled chain is equivalent, and
-        passing `file_pruning_predicate` there prunes during log replay, before
-        any per-file fragment setup, which can matter on tables with very large
-        file counts:
+        passing `file_pruning_predicate` there prunes before any per-file
+        fragment setup, which can matter on tables with very large file counts:
 
         ```python
         dt.to_pandas(columns=cols, filters=[("year", "=", "2021")])

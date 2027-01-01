@@ -1564,14 +1564,9 @@ impl RawDeltaTable {
         py: Python<'py>,
         schema: PyArrowSchema,
         file_pruning_predicate: Option<PyFilePruningPredicate>,
-    ) -> PyResult<Vec<(String, Option<Bound<'py, PyAny>>)>> {
-        let path_set = if file_pruning_predicate.is_some() {
-            Some(HashSet::<_>::from_iter(
-                self.files(py, file_pruning_predicate)?.iter().cloned(),
-            ))
-        } else {
-            None
-        };
+    ) -> PyResult<Vec<(String, i64, Option<Bound<'py, PyAny>>)>> {
+        let filter = self.resolve_files_predicate(file_pruning_predicate)?;
+        let log_store = self.log_store()?;
         let stats_cols = self.get_stats_columns()?;
         let num_index_cols = self.get_num_index_cols()?;
 
@@ -1598,7 +1593,23 @@ impl RawDeltaTable {
         };
 
         // The files are read from the log, so release the GIL while reading.
-        py.detach(|| self.eager_state())?
+        let state = py.detach(|| self.eager_state())?;
+        let path_set: Option<HashSet<String>> = filter
+            .map(|filter| {
+                py.detach(|| {
+                    rt().block_on(async {
+                        state
+                            .file_views(&log_store, Some(filter))
+                            .map_ok(|f| f.path().to_string())
+                            .try_collect()
+                            .await
+                    })
+                })
+                .map_err(PythonError::from)
+            })
+            .transpose()?;
+
+        state
             .log_data()
             .iter()
             .filter_map(|f| {
@@ -1609,9 +1620,10 @@ impl RawDeltaTable {
                 }
             })
             .map(|(path, f)| {
+                let size = f.size();
                 let expression =
                     filestats_to_expression_next(py, &schema, &inclusion_stats_cols, f)?;
-                Ok((path, expression))
+                Ok((path, size, expression))
             })
             .collect()
     }
