@@ -1434,6 +1434,139 @@ mod tests {
         }
     }
 
+    /// Commits like another process does, writes a checkpoint and removes the log before it.
+    async fn append_and_clean_up_log(log_store: &LogStoreRef, commits: u64) {
+        use crate::protocol::cleanup_expired_logs_for;
+
+        let mut other = BlindDeltaTable::try_new_with_log_store(log_store.clone())
+            .await
+            .unwrap();
+        for n in 1..=commits {
+            let add = application_transaction_add(&format!("other-{n}.parquet"));
+            other.commit(vec![add]).await.unwrap();
+        }
+        checkpoint_latest_version(log_store).await;
+        let cutoff = chrono::Utc::now().timestamp_millis() + 1000;
+        let deleted = cleanup_expired_logs_for(other.version(), log_store.as_ref(), cutoff)
+            .await
+            .unwrap();
+        assert_eq!(
+            deleted as u64, commits,
+            "cleanup removes versions 0..{commits}"
+        );
+    }
+
+    async fn table_with_log_retention(retention: Option<&str>) -> BlindDeltaTable {
+        let table = CreateBuilder::new()
+            .with_location("memory:///")
+            .with_columns(vec![StructField::new("id", DataType::LONG, true)])
+            .with_configuration([("delta.logRetentionDuration", retention)])
+            .await
+            .unwrap();
+        BlindDeltaTable::try_new_with_log_store(table.log_store())
+            .await
+            .unwrap()
+    }
+
+    #[rstest::rstest]
+    #[case::default_retention(None, Duration::from_secs(60 * 60))]
+    #[case::short_retention(Some("interval 10 minutes"), Duration::from_secs(5 * 60))]
+    #[case::no_retention(Some("interval 0 seconds"), Duration::ZERO)]
+    #[tokio::test]
+    async fn test_idle_blind_commit_conflicts_after_log_cleanup(
+        #[case] retention: Option<&str>,
+        #[case] idle_time: Duration,
+    ) {
+        let mut table = table_with_log_retention(retention).await;
+        let log_store = table.log_store();
+        append_and_clean_up_log(&log_store, 3).await;
+
+        table.latest_at -= idle_time;
+        // A second attempt with the same handle must not get through either.
+        for _ in 0..2 {
+            let error = table
+                .commit_with(
+                    vec![application_transaction_add("idle.parquet")],
+                    application_version(1),
+                )
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(error, crate::DeltaTableError::VersionAlreadyExists(1)),
+                "{error:?}"
+            );
+            assert_eq!(table.version(), 0);
+            assert!(log_store.read_commit_entry(1).await.unwrap().is_none());
+        }
+
+        // The documented recovery: reopen the table, check the transaction and commit again.
+        let mut reopened = BlindDeltaTable::try_new_with_log_store(log_store.clone())
+            .await
+            .unwrap();
+        assert_eq!(
+            reopened.transaction_version("consumer").await.unwrap(),
+            None
+        );
+        let version = reopened
+            .commit_with(
+                vec![application_transaction_add("idle.parquet")],
+                application_version(1),
+            )
+            .await
+            .unwrap();
+        assert_eq!(version, 4);
+    }
+
+    #[tokio::test]
+    async fn test_idle_blind_commit_checks_the_log_once() {
+        use crate::test_utils::object_store::{
+            drain_recorded_object_store_operations, recording_log_store,
+        };
+
+        let base = table_for_application_transactions().await.log_store();
+        let (log_store, mut operations) = recording_log_store(base);
+        let mut table = BlindDeltaTable::try_new_with_log_store(log_store)
+            .await
+            .unwrap();
+
+        // The second time is in the future, as after a clock correction.
+        let hour = Duration::from_secs(60 * 60);
+        for (round, latest_at) in [SystemTime::now() - hour, SystemTime::now() + hour]
+            .into_iter()
+            .enumerate()
+        {
+            table.latest_at = latest_at;
+            for reads_log in [true, false] {
+                drain_recorded_object_store_operations(&mut operations).await;
+                let version = table.version() + 1;
+                let add = application_transaction_add(&format!("part-{version}.parquet"));
+                assert_eq!(table.commit(vec![add]).await.unwrap(), version);
+                let reads = drain_recorded_object_store_operations(&mut operations).await;
+                assert_eq!(!reads.is_empty(), reads_log, "round {round}: {reads:?}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn test_idle_blind_commit_writes_nothing_if_the_check_fails() {
+        use object_store::ObjectStoreExt as _;
+
+        let mut table = table_for_application_transactions().await;
+        let log_store = table.log_store();
+        // A checkpoint that cannot be read makes every load of the table fail.
+        let checkpoint = format!("_delta_log/{:020}.checkpoint.parquet", 0);
+        log_store
+            .object_store()
+            .put(&checkpoint.into(), "invalid".into())
+            .await
+            .unwrap();
+
+        table.latest_at = SystemTime::UNIX_EPOCH;
+        let add = application_transaction_add("part-1.parquet");
+        table.commit(vec![add]).await.unwrap_err();
+        assert!(log_store.read_commit_entry(1).await.unwrap().is_none());
+    }
+
     #[tokio::test]
     async fn test_cancelled_refresh_does_not_leave_the_handle_behind_its_own_commit() {
         use crate::test_utils::object_store::{
