@@ -79,8 +79,8 @@ use object_store::ObjectStoreExt as _;
 use object_store::path::{Path, PathPart};
 use tracing::log::*;
 
-use crate::kernel::Snapshot;
 use crate::kernel::resolve_snapshot;
+use crate::kernel::{ActiveAddOptions, AddStatsPolicy, Snapshot};
 use crate::logstore::LogStoreRef;
 use crate::logstore::object_store::PutPayload;
 use crate::logstore::with_operation;
@@ -118,7 +118,13 @@ impl std::future::IntoFuture for GenerateBuilder {
             let mut payloads = HashMap::new();
             let manifest_part = PathPart::parse("manifest").expect("This is not possible");
 
-            let mut file_stream = snapshot.file_views(&this.log_store, None);
+            let mut file_stream = snapshot.active_adds(
+                this.log_store.as_ref(),
+                ActiveAddOptions {
+                    predicate: None,
+                    stats: AddStatsPolicy::None,
+                },
+            );
             while let Some(add) = file_stream.next().await {
                 let add = add?;
                 // A manifest only lists data files, so its readers would see the deleted rows.
