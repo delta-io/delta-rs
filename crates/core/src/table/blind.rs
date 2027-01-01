@@ -20,6 +20,7 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::time::{Duration, SystemTime};
 
 use arrow::record_batch::RecordBatch;
 use arrow_schema::SchemaRef as ArrowSchemaRef;
@@ -43,6 +44,11 @@ use crate::logstore::{LogStoreRef, ObjectStoreRef, StorageConfig};
 
 /// Default number of retries after the initial blind commit attempt.
 const BLIND_COMMIT_MAX_RETRIES: usize = 14;
+
+/// Longest time a handle commits without checking that it is still at the latest version.
+///
+/// The log retention can be shorter than the one this handle loaded, so don't rely on it alone.
+const MAX_UNCHECKED_IDLE_TIME: Duration = Duration::from_secs(60 * 60);
 
 /// Options for committing files and application transaction IDs atomically.
 #[derive(Debug, Clone, Default)]
@@ -87,6 +93,8 @@ pub struct BlindDeltaTable {
     log_store: LogStoreRef,
     snapshot: Snapshot,
     max_commit_retries: usize,
+    /// The last time the version of this handle was known to be the latest one.
+    latest_at: SystemTime,
 }
 
 impl BlindDeltaTable {
@@ -130,12 +138,14 @@ impl BlindDeltaTable {
     ///
     /// * `log_store` - The log store to use
     pub async fn try_new_with_log_store(log_store: LogStoreRef) -> DeltaResult<Self> {
+        let latest_at = SystemTime::now();
         let snapshot = Snapshot::try_new(log_store.as_ref(), None).await?;
 
         Ok(Self {
             log_store,
             snapshot,
             max_commit_retries: BLIND_COMMIT_MAX_RETRIES,
+            latest_at,
         })
     }
 
@@ -232,6 +242,14 @@ impl BlindDeltaTable {
     /// [`crate::DeltaTableError::VersionAlreadyExists`], reopen the table and check
     /// [`Self::transaction_version`] before retrying.
     ///
+    /// If this handle was opened or last committed more than an hour ago, or half of the log
+    /// retention if that is shorter, this method reads the log first to detect versions that log
+    /// cleanup removed. It can miss them if the retention is close to zero, or if another writer
+    /// lowered it below an hour in the meantime.
+    ///
+    /// Don't delete or recreate the table while a handle is open: a commit on that handle can
+    /// still return `Ok`.
+    ///
     /// # Example
     ///
     /// ```no_run
@@ -251,6 +269,9 @@ impl BlindDeltaTable {
         use crate::DeltaTableError;
         use crate::kernel::spawn_blocking_with_span;
 
+        self.ensure_latest_after_idle().await?;
+
+        let started_at = SystemTime::now();
         let kernel_snapshot = self.snapshot.inner.clone();
         let engine = self.log_store.engine();
         let max_commit_retries = self.max_commit_retries;
@@ -300,8 +321,38 @@ impl BlindDeltaTable {
         .map_err(|e| DeltaTableError::Generic(e.to_string()))??;
 
         let version = committed.commit_version();
+        self.latest_at = started_at;
         self.advance_to(committed).await?;
         Ok(version)
+    }
+
+    /// Return a conflict if this handle was idle and another writer committed in the meantime.
+    ///
+    /// A commit detects other writers because the next version already exists. Log cleanup can
+    /// remove that version once it is older than the log retention. The commit would then succeed
+    /// at a version that readers skip, because they start from a newer checkpoint.
+    async fn ensure_latest_after_idle(&self) -> DeltaResult<()> {
+        // Half of the retention leaves time for the commit itself and for clock differences.
+        let max_idle_time =
+            (self.table_properties().log_retention_duration() / 2).min(MAX_UNCHECKED_IDLE_TIME);
+        // `elapsed` fails if the clock went back, so the idle time is unknown.
+        if self
+            .latest_at
+            .elapsed()
+            .is_ok_and(|idle_time| idle_time < max_idle_time)
+        {
+            return Ok(());
+        }
+
+        // Load the newest version from scratch, because the commits after the version of this
+        // handle can be gone.
+        let latest = Snapshot::try_new(self.log_store.as_ref(), None).await?;
+        if latest.version() != self.version() {
+            return Err(crate::DeltaTableError::VersionAlreadyExists(
+                self.version() + 1,
+            ));
+        }
+        Ok(())
     }
 
     /// Move this handle to the version that `committed` created.
