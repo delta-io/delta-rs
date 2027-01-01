@@ -312,43 +312,80 @@ class TableProperty(StrEnum):
     """Delta table property keys.
 
     Use these values as keys in the `configuration` argument to
-    [write_deltalake][deltalake.write_deltalake].
+    [write_deltalake][deltalake.write_deltalake] or
+    [DeltaTable.create][deltalake.DeltaTable.create], or in the `properties`
+    argument to
+    [TableAlterer.set_table_properties][deltalake.table.TableAlterer.set_table_properties].
+
+    See the [Delta Lake Table Properties Reference](https://docs.delta.io/table-properties/)
+    for full protocol semantics.
 
     Example:
         ```python
+        from deltalake import DeltaTable, TableProperty, write_deltalake
+
         write_deltalake(
             "path/to/table",
             data,
             configuration={TableProperty.APPEND_ONLY: "true"},
         )
+
+        dt = DeltaTable("path/to/table")
+        dt.alter.set_table_properties(
+            {TableProperty.DELETED_FILE_RETENTION_DURATION: "interval 30 days"}
+        )
         ```
     """
 
     APPEND_ONLY = "delta.appendOnly"
+    """Set to `"true"` to make the table append-only, disallowing updates and deletes. Defaults to `"false"`."""
     AUTO_OPTIMIZE_AUTO_COMPACT = "delta.autoOptimize.autoCompact"
+    """Set to `"true"` to mark the table for automatic compaction in engines that support auto-optimize."""
     AUTO_OPTIMIZE_OPTIMIZE_WRITE = "delta.autoOptimize.optimizeWrite"
+    """Set to `"true"` to mark the table for optimized writes in engines that support auto-optimize."""
     CHECKPOINT_INTERVAL = "delta.checkpointInterval"
+    """Number of commits between automatic checkpoints. Defaults to `"100"` in delta-rs."""
     CHECKPOINT_WRITE_STATS_AS_JSON = "delta.checkpoint.writeStatsAsJson"
+    """Set to `"true"` to write per-file statistics as JSON in the `stats` column of checkpoints. Defaults to `"true"`."""
     CHECKPOINT_WRITE_STATS_AS_STRUCT = "delta.checkpoint.writeStatsAsStruct"
+    """Set to `"true"` to write per-file statistics as a struct in `stats_parsed` and partition values in `partitionValues_parsed` of checkpoints."""
     # Deprecated: ignored since 1.0.0, checkpoint encoding is not configurable.
     CHECKPOINT_USE_RUN_LENGTH_ENCODING = "delta-rs.checkpoint.useRunLengthEncoding"
+    """Deprecated and ignored since 1.0.0; checkpoint encoding is managed by delta-kernel and is not configurable."""
     CHECKPOINT_POLICY = "delta.checkpointPolicy"
+    """Checkpoint format policy: `"classic"` (default) or `"v2"` for V2 checkpoints."""
     COLUMN_MAPPING_MODE = "delta.columnMapping.mode"
+    """Column mapping mode: `"none"` (default), `"name"`, or `"id"`. Automatically upgrades the table protocol; existing tables can only transition from `"none"` to `"name"`."""
     DATA_SKIPPING_NUM_INDEXED_COLS = "delta.dataSkippingNumIndexedCols"
+    """Number of leading columns for which data-skipping statistics are collected (`"-1"` for all columns). Defaults to `"32"`."""
     DATA_SKIPPING_STATS_COLUMNS = "delta.dataSkippingStatsColumns"
+    """Comma-separated list of column names for which data-skipping statistics are collected. Takes precedence over `delta.dataSkippingNumIndexedCols`."""
     DELETED_FILE_RETENTION_DURATION = "delta.deletedFileRetentionDuration"
+    """Minimum duration to keep logically removed data files before `vacuum` deletes them (calendar interval string, e.g. `"interval 30 days"`). Defaults to `"interval 1 week"`."""
     ENABLE_CHANGE_DATA_FEED = "delta.enableChangeDataFeed"
+    """Set to `"true"` to enable Change Data Feed (CDF). Automatically upgrades the table protocol. Defaults to `"false"`."""
     ENABLE_DELETION_VECTORS = "delta.enableDeletionVectors"
+    """Set to `"true"` to enable the deletion vectors table feature. Automatically upgrades the table protocol to reader version 3 and writer version 7. Defaults to `"false"`."""
     ISOLATION_LEVEL = "delta.isolationLevel"
+    """Transaction isolation level for concurrent commits: `"Serializable"` or `"WriteSerializable"`."""
     LOG_RETENTION_DURATION = "delta.logRetentionDuration"
+    """Duration to retain transaction log entries before metadata cleanup removes them (calendar interval string). Defaults to `"interval 30 days"`."""
     ENABLE_EXPIRED_LOG_CLEANUP = "delta.enableExpiredLogCleanup"
+    """Set to `"true"` to automatically clean up expired transaction log files when checkpoints are written. Defaults to `"true"`."""
     MIN_READER_VERSION = "delta.minReaderVersion"
+    """Minimum protocol reader version required to read the table (`"1"`, `"2"`, or `"3"`). Defaults to `"1"`."""
     MIN_WRITER_VERSION = "delta.minWriterVersion"
+    """Minimum protocol writer version required to write to the table (`"2"` through `"7"`). Defaults to `"2"`."""
     RANDOMIZE_FILE_PREFIXES = "delta.randomizeFilePrefixes"
+    """Set to `"true"` to prepend a random prefix to data file paths instead of partition paths in engines that support randomized file prefixes (not applied by `delta-rs` writes)."""
     RANDOM_PREFIX_LENGTH = "delta.randomPrefixLength"
+    """Number of characters in the random file prefix when `delta.randomizeFilePrefixes` is `"true"` in engines that support randomized file prefixes (not applied by `delta-rs` writes)."""
     SET_TRANSACTION_RETENTION_DURATION = "delta.setTransactionRetentionDuration"
+    """Duration to retain `SetTransaction` identifiers used for idempotent writes (calendar interval string)."""
     TARGET_FILE_SIZE = "delta.targetFileSize"
+    """Target size in bytes as a positive integer string (e.g. `"104857600"` for 100 MiB) for data files written by writes and compaction. Defaults to `"104857600"` (100 MiB) in delta-rs."""
     TUNE_FILE_SIZES_FOR_REWRITES = "delta.tuneFileSizesForRewrites"
+    """Set to `"true"` to mark the table for smaller target file sizes during rewrite operations (`MERGE`, `UPDATE`, `DELETE`) in engines that support auto-tuning."""
 
 
 class _DeltaTableConfigBase(NamedTuple):
@@ -511,13 +548,15 @@ class DeltaTable:
             partition_by:  List of columns to partition the table by.
             name: User-provided identifier for this table.
             description: User-provided description for this table.
-            configuration:  A map containing configuration options for the metadata action.
+            configuration: A map containing table properties for the metadata action.
+                Use [TableProperty][deltalake.TableProperty] for recognized Delta property keys.
             storage_options: Options passed to the object store crate.
             format_options: A map of Parquet format options stored on the metadata action,
                 e.g. `contentDefinedChunking.enabled` to write data files with content-defined chunking.
             commit_properties: properties of the transaction commit. If None, default values are used.
             post_commithook_properties: properties for the post commit hook. If None, default values are used.
-            raise_if_key_not_exists: Whether to raise an error if the configuration uses keys that are not Delta keys
+            raise_if_key_not_exists: Whether to raise an error if `configuration` contains keys that are not
+                recognized [TableProperty][deltalake.TableProperty] keys. Set to `False` to store custom metadata keys.
 
         Returns:
             DeltaTable: created delta table
@@ -2503,25 +2542,55 @@ class TableAlterer:
         post_commithook_properties: PostCommitHookProperties | None = None,
     ) -> None:
         """
-        Enable a table feature.
+        Add one or more table features to the table's protocol.
+
+        Enabling a feature adds it to the protocol's `writer_features` (and
+        `reader_features` for reader-writer features). Protocol version upgrades
+        and added table features cannot be reversed.
+
+        Note:
+            Adding a feature only marks it as *supported* in the table protocol.
+            Features controlled by table properties (such as `AppendOnly` or
+            `ChangeDataFeed`) also require setting the corresponding
+            [TableProperty][deltalake.TableProperty] to become active, or can be
+            enabled directly through
+            [set_table_properties][deltalake.table.TableAlterer.set_table_properties].
+
+        Warning:
+            Adding a feature that `delta-rs` does not support (such as
+            `IdentityColumns`, `RowTracking`, or `IcebergCompatV1`) succeeds on
+            this call because the feature is not yet active before the commit,
+            but subsequent writes (or reads for unsupported reader features) in
+            `delta-rs` will fail. See [TableFeatures][deltalake.TableFeatures]
+            for the support status of each feature.
 
         Args:
-            feature: Table Feature e.g. Deletion Vectors, Change Data Feed
-            allow_protocol_versions_increase: Allow the protocol to be implicitly bumped to reader 3 or writer 7
+            feature: One or more [TableFeatures][deltalake.TableFeatures] to add
+                to the table protocol.
+            allow_protocol_versions_increase: Allow the protocol to be implicitly
+                upgraded to reader version 3 (for reader-writer features) and/or
+                writer version 7 (for writer features). Defaults to `False`, so
+                calling `add_feature` on a table below those versions raises an
+                error unless this is set to `True` or the protocol was upgraded
+                first with `set_table_properties`.
             commit_properties: properties of the transaction commit. If None, default values are used.
             post_commithook_properties: properties for the post commit hook. If None, default values are used.
 
         Example:
             ```python
-            from deltalake import DeltaTable
+            from deltalake import DeltaTable, TableFeatures
+
             dt = DeltaTable("test_table")
-            dt.alter.add_feature(TableFeatures.AppendOnly)
+            dt.alter.add_feature(
+                TableFeatures.AppendOnly,
+                allow_protocol_versions_increase=True,
+            )
             ```
 
             **Check protocol**
-            ```
+            ```python
             dt.protocol()
-            ProtocolVersions(min_reader_version=1, min_writer_version=7, writer_features=['appendOnly'], reader_features=None)
+            # ProtocolVersions(min_reader_version=1, min_writer_version=7, writer_features=['appendOnly'], reader_features=None)
             ```
         """
         commit_properties, post_commithook_properties = (
@@ -2783,27 +2852,41 @@ class TableAlterer:
         post_commithook_properties: PostCommitHookProperties | None = None,
     ) -> None:
         """
-        Set properties from the table.
+        Set table properties on the Delta table.
+
+        Use [TableProperty][deltalake.TableProperty] for recognized Delta table
+        property keys. Setting properties that require protocol capabilities
+        (such as `delta.enableChangeDataFeed`, `delta.enableDeletionVectors`,
+        `delta.columnMapping.mode`, `delta.minReaderVersion`, or
+        `delta.minWriterVersion`) automatically upgrades the table protocol.
 
         Args:
-            properties: properties which set
-            raise_if_not_exists: set if should raise if not exists.
+            properties: Mapping of table property keys (see
+                [TableProperty][deltalake.TableProperty]) to string values.
+            raise_if_not_exists: Whether to raise an error if a key is not a
+                recognized [TableProperty][deltalake.TableProperty]. Set to
+                `False` to store custom metadata keys. Defaults to `True`.
             commit_properties: properties of the transaction commit. If None, default values are used.
             post_commithook_properties: properties for the post commit hook. If None, default values are used.
 
         Example:
             ```python
-            from deltalake import write_deltalake, DeltaTable
             import pandas as pd
+            from deltalake import DeltaTable, TableProperty, write_deltalake
+
             df = pd.DataFrame(
-                {"id": ["1", "2", "3"],
-                "deleted": [False, False, False],
-                "price": [10., 15., 20.]
-                })
+                {
+                    "id": ["1", "2", "3"],
+                    "deleted": [False, False, False],
+                    "price": [10.0, 15.0, 20.0],
+                }
+            )
             write_deltalake("tmp", df)
 
             dt = DeltaTable("tmp")
-            dt.alter.set_table_properties({"delta.enableChangeDataFeed": "true"})
+            dt.alter.set_table_properties(
+                {TableProperty.ENABLE_CHANGE_DATA_FEED: "true"}
+            )
             ```
         """
         commit_properties, post_commithook_properties = (

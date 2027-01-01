@@ -36,38 +36,116 @@ def _set_cast_nanos_timestamps_to_micros(cast: bool) -> None: ...
 def _set_float16_enabled(enabled: bool) -> None: ...
 
 class TableFeatures(Enum):
-    # Mapping of one column to another
+    """Delta Lake table protocol features.
+
+    Pass one or more members to
+    [TableAlterer.add_feature][deltalake.table.TableAlterer.add_feature] to
+    declare support for a feature in the table's protocol action.
+    """
+
     ColumnMapping = "ColumnMapping"
-    # Deletion vectors for merge, update, delete
+    """Column mapping (`columnMapping`, reader and writer).
+
+    Supported for reading and writing with the built-in DataFusion engine
+    (`DeltaTable.scan()`, `engine="datafusion"`, and write operations). Not
+    supported by the deprecated PyArrow read engine (`to_pyarrow_dataset`).
+    """
     DeletionVectors = "DeletionVectors"
-    # experimental float16 data type
+    """Deletion vectors (`deletionVectors`, reader and writer).
+
+    Supported for reading with the built-in DataFusion engine
+    (`DeltaTable.scan()`, `engine="datafusion"`, `DeltaTable.deletion_vectors()`,
+    and `load_cdf`) and for modifying tables that have deletion vectors enabled
+    (using copy-on-write; `delta-rs` does not emit new deletion vectors). Not
+    supported by the deprecated PyArrow read engine (`to_pyarrow_dataset`) or
+    `DeltaTable.generate()`.
+    """
+    TimestampNanos = "TimestampNanos"
+    """Nanosecond-resolution timestamps (`timestampNanos`, reader and writer).
+
+    Experimental feature. Call `deltalake.enable_nanosecond_timestamps()` before
+    writing nanosecond timestamps (without it, nanosecond timestamps are cast to
+    microseconds) or reading them with the deprecated PyArrow engine. Writing
+    nanosecond timestamps also requires `TimestampWithoutTimezone`.
+    """
     Float16Dev = "Float16Dev"
-    # timestamps without timezone support
+    """Experimental `float16` data type (`float16-dev`, reader and writer).
+
+    Experimental feature. Disabled at runtime until `deltalake.enable_float16()`
+    is called.
+    """
     TimestampWithoutTimezone = "TimestampWithoutTimezone"
-    # version 2 of checkpointing
+    """Timestamps without time zone (`timestampNtz`, reader and writer).
+
+    Supported for reading and writing.
+    """
     V2Checkpoint = "V2Checkpoint"
-    # Append Only Tables
+    """Version 2 checkpoints (`v2Checkpoint`, reader and writer).
+
+    Supported for reading and writing.
+    """
     AppendOnly = "AppendOnly"
-    # Table invariants
+    """Append-only tables (`appendOnly`, writer-only).
+
+    Supported for writing. Enforced when `delta.appendOnly` is also set to
+    `"true"`.
+    """
     Invariants = "Invariants"
-    # Check constraints on columns
+    """Column invariants (`invariants`, writer-only).
+
+    Supported for writing.
+    """
     CheckConstraints = "CheckConstraints"
-    # CDF on a table
+    """Column `CHECK` constraints (`checkConstraints`, writer-only).
+
+    Supported for writing via `TableAlterer.add_constraint()` and
+    `TableAlterer.drop_constraint()`.
+    """
     ChangeDataFeed = "ChangeDataFeed"
-    # Columns with generated values
+    """Change Data Feed (`changeDataFeed`, writer-only).
+
+    Supported for writing and reading via `DeltaTable.load_cdf()`. Activated
+    when `delta.enableChangeDataFeed` is set to `"true"`.
+    """
     GeneratedColumns = "GeneratedColumns"
-    # ID Columns
+    """Generated columns (`generatedColumns`, writer-only).
+
+    Supported for writing using DataFusion SQL expressions.
+    """
     IdentityColumns = "IdentityColumns"
-    # Row tracking on tables
+    """Identity columns (`identityColumns`, writer-only).
+
+    Not supported for writing in `delta-rs`. Adding this feature to a table's
+    protocol causes subsequent writes in `delta-rs` to fail.
+    """
     RowTracking = "RowTracking"
-    # domain specific metadata
+    """Row tracking (`rowTracking`, writer-only).
+
+    Not supported for writing in `delta-rs`. Adding this feature to a table's
+    protocol causes subsequent writes in `delta-rs` to fail.
+    """
     DomainMetadata = "DomainMetadata"
-    # Iceberg compatibility support
+    """Domain-specific metadata (`domainMetadata`, writer-only).
+
+    Supported on writes in `delta-rs` (writes respect existing domain metadata
+    conflicts without emitting or dropping domain metadata actions).
+    """
     IcebergCompatV1 = "IcebergCompatV1"
-    # Variant type support
+    """Iceberg compatibility v1 (`icebergCompatV1`, writer-only).
+
+    Not supported for writing in `delta-rs`. Adding this feature to a table's
+    protocol causes subsequent writes in `delta-rs` to fail.
+    """
     VariantType = "VariantType"
-    # Preview variant type support
+    """Unshredded `VARIANT` data type (`variantType`, reader and writer).
+
+    Supported for reading and writing.
+    """
     VariantTypePreview = "VariantTypePreview"
+    """Preview `VARIANT` data type (`variantType-preview`, reader and writer).
+
+    Supported for reading and writing.
+    """
 
 class RawDeltaTableMetaData:
     id: int

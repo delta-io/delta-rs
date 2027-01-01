@@ -58,6 +58,33 @@ of features outlined in the Delta [protocol][protocol] is also [tracked](#protoc
 | Reader Version | Requirement                         | Status |
 |----------------|-------------------------------------|--------|
 | Version 2      | Column Mapping                      | ✅     |
-| Version 3      | Table Features (requires reader V7) | ✅     |
+| Version 3      | Table Features (requires writer V7) | ✅     |
+
+#### Table Features
+
+The table below tracks support for individual Delta protocol table features in `delta-rs` (protocol reader version 3 and writer version 7). See [Enabling table features](usage/managing-tables.md#enabling-table-features) and the [`TableFeatures`][deltalake.TableFeatures] API reference for Python usage.
+
+| Feature                    | Protocol Name                          | Scope           | Read | Write | Notes                                                                                                                           |
+|----------------------------|----------------------------------------|-----------------|:----:|:-----:|---------------------------------------------------------------------------------------------------------------------------------|
+| Append-only Tables         | `appendOnly`                           | Writer          | N/A  |  ✅   | Enforced when `delta.appendOnly = "true"`                                                                                       |
+| Column Invariants          | `invariants`                           | Writer          | N/A  |  ✅   | Requires `datafusion` feature (enabled in Python)                                                                               |
+| CHECK Constraints          | `checkConstraints`                     | Writer          | N/A  |  ✅   | Requires `datafusion` feature (enabled in Python)                                                                               |
+| Change Data Feed           | `changeDataFeed`                       | Writer          | N/A  |  ✅   | Requires `datafusion` feature (enabled in Python); CDF readable via `load_cdf()`                                                |
+| Generated Columns          | `generatedColumns`                     | Writer          | N/A  |  ✅   | Requires `datafusion` feature (enabled in Python)                                                                               |
+| Column Mapping             | `columnMapping`                        | Reader & Writer |  ✅  |  ✅   | Requires `datafusion` feature; in Python use `scan()` or `engine="datafusion"` (not supported by deprecated PyArrow engine)     |
+| Deletion Vectors           | `deletionVectors`                      | Reader & Writer |  ✅  |  ✅   | Reads via DataFusion engine (`scan()` / `engine="datafusion"`, `deletion_vectors()`, `load_cdf()`); writes use copy-on-write (does not emit new deletion vectors); not supported by deprecated PyArrow engine or `generate()` |
+| Timestamp without Timezone | `timestampNtz`                         | Reader & Writer |  ✅  |  ✅   |                                                                                                                                 |
+| Timestamp Nanos            | `timestampNanos`                       | Reader & Writer |  ✅  |  ✅   | Experimental (`nanosecond-timestamps` Cargo feature); call `enable_nanosecond_timestamps()` in Python                           |
+| Float16                    | `float16-dev`                          | Reader & Writer |  ✅  |  ✅   | Experimental (`float16-in-dev` Cargo feature); call `enable_float16()` in Python                                                |
+| V2 Checkpoint              | `v2Checkpoint`                         | Reader & Writer |  ✅  |  ✅   |                                                                                                                                 |
+| Variant Type               | `variantType`, `variantType-preview`   | Reader & Writer |  ✅  |  ✅   | Unshredded `VARIANT`                                                                                                            |
+| Domain Metadata            | `domainMetadata`                       | Writer          | N/A  |  ✅   | Writes respect existing domain metadata conflicts without emitting or dropping domain metadata actions                          |
+| VACUUM Protocol Check      | `vacuumProtocolCheck`                  | Reader & Writer |  ✅  |  ✅   |                                                                                                                                 |
+| In-Commit Timestamps       | `inCommitTimestamp`                    | Writer          | N/A  |  ✅   | Populated on commit when already enabled on a table; enabling on an existing table is not supported                             |
+| Checkpoint Protection      | `checkpointProtection`                 | Writer          | N/A  |  ✅   | Write compatible                                                                                                                |
+| Catalog-Managed Tables     | `catalogManaged`                       | Reader & Writer |  ✅  |  ✅   | Unity Catalog reads in Python (`storage_options={"catalog_managed": "true"}`); catalog-managed commit writes in Rust            |
+| Identity Columns           | `identityColumns`                      | Writer          | N/A  |   -   | Not supported; adding blocks subsequent writes                                                                                  |
+| Row Tracking               | `rowTracking`                          | Writer          | N/A  |   -   | Not supported; adding blocks subsequent writes                                                                                  |
+| Iceberg Compatibility V1   | `icebergCompatV1`                      | Writer          | N/A  |   -   | Not supported; adding blocks subsequent writes                                                                                  |
 
 [protocol]: https://github.com/delta-io/delta/blob/master/PROTOCOL.md
