@@ -2505,9 +2505,8 @@ class TableAlterer:
         """
         Add one or more features to the table protocol without changing table properties.
 
-        Adding ``TableFeatures.ColumnMapping`` alone does not enable column mapping.
-        To enable it on an existing table, call
-        ``dt.alter.set_table_properties({"delta.columnMapping.mode": "name"})``.
+        Some features require a table property to be set before they become active.
+        Use ``set_table_properties`` to set the required property.
 
         Args:
             feature: Table Feature e.g. Deletion Vectors, Change Data Feed
