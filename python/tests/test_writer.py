@@ -3418,6 +3418,9 @@ def test_overwrite_with_partitions(tmp_path: pathlib.Path) -> None:
     )
     assert expected_data == loaded_data, "The table contents do not match expectations"
 
+    pruned = dt.to_pyarrow_dataset(file_pruning_predicate="ds = '2026-01-01'")
+    assert pruned.count_rows() == 1, "The predicate skipped a matching file"
+
 
 @pytest.mark.pyarrow
 def test_write_date64_normalizes_to_date32(tmp_path: pathlib.Path):

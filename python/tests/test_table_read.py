@@ -314,14 +314,14 @@ def test_read_simple_table_update_incremental():
 def test_read_simple_table_file_sizes_failure(mocker):
     table_path = "../crates/test/tests/data/simple_table"
     dt = DeltaTable(table_path)
-    add_actions = dt.get_add_actions()
+    files = dt._table.dataset_partitions(dt.schema().to_arrow())
+    assert dt._table.get_add_file_sizes() == {path: size for path, size, _ in files}
 
     # set all sizes to -1, the idea is to break the reading, to check
     # that input file sizes are actually used
-    add_actions_modified = {x.as_py(): -1 for x in add_actions["path"]}
     mocker.patch(
-        "deltalake._internal.RawDeltaTable.get_add_file_sizes",
-        return_value=add_actions_modified,
+        "deltalake._internal.RawDeltaTable.dataset_partitions",
+        return_value=[(path, -1, expression) for path, _, expression in files],
     )
 
     with pytest.raises(OSError, match="Cannot seek past end of file."):

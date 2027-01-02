@@ -117,9 +117,8 @@ As the name says, the predicate prunes files, not rows. On `to_pandas` and
 `to_pyarrow_table` there is no pruning parameter: `filters` prunes files just
 as effectively through the per-fragment statistics and then filters the
 surviving rows exactly. Both methods are thin wrappers over
-`to_pyarrow_dataset`, so to prune during log replay instead, before any
-per-file fragment setup (which can matter on tables with very large file
-counts), unroll the chain:
+`to_pyarrow_dataset`, so to prune before any per-file fragment setup (which can
+matter on tables with very large file counts), unroll the chain:
 
 ``` python
 >>> dt.to_pandas(filters=[("value", ">=", "5")])
