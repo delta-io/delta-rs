@@ -255,6 +255,61 @@ def test_update_new_values_preserves_strings(tmp_path, value):
 
 
 @pytest.mark.pyarrow
+@pytest.mark.parametrize(
+    "value",
+    [
+        ["a\\b", "line\nbreak"],
+        ["it's", 'say "hi"'],
+        ["a", None],
+        [],
+    ],
+)
+def test_update_new_values_preserves_lists_of_strings(tmp_path, value):
+    import pyarrow as pa
+
+    data = pa.table({"c": pa.array([["before"]], type=pa.list_(pa.string()))})
+    write_deltalake(tmp_path, data)
+    dt = DeltaTable(tmp_path)
+
+    dt.update(new_values={"c": value})
+
+    result = QueryBuilder().register("tbl", dt).execute("SELECT c FROM tbl").read_all()
+    assert result.column("c")[0].as_py() == value
+
+
+@pytest.mark.pyarrow
+def test_update_new_values_preserves_lists_of_structs(tmp_path):
+    import pyarrow as pa
+
+    value = [{"a": 1, "b": "it's"}, {"a": 2, "b": "a\\b"}, None]
+    struct_type = pa.struct([("a", pa.int64()), ("b", pa.string())])
+    data = pa.table({"c": pa.array([None], type=pa.list_(struct_type))})
+    write_deltalake(tmp_path, data)
+    dt = DeltaTable(tmp_path)
+
+    dt.update(new_values={"c": value})
+
+    result = QueryBuilder().register("tbl", dt).execute("SELECT c FROM tbl").read_all()
+    assert result.column("c")[0].as_py() == value
+
+
+@pytest.mark.pyarrow
+@pytest.mark.parametrize("value", ["inf", "-inf", "nan"])
+def test_update_new_values_non_finite_floats(tmp_path, value):
+    import pyarrow as pa
+
+    data = pa.table({"x": [1.0], "xs": [[1.0]]})
+    write_deltalake(tmp_path, data)
+    dt = DeltaTable(tmp_path)
+
+    dt.update(new_values={"x": float(value), "xs": [2.5, float(value)]})
+
+    result = QueryBuilder().register("tbl", dt).execute("SELECT * FROM tbl").read_all()
+    assert str(result.column("x")[0].as_py()) == value
+    assert [str(x) for x in result.column("xs")[0].as_py()] == ["2.5", value]
+
+
+@pytest.mark.pyarrow
 @pytest.mark.parametrize("tz", ["UTC", "Asia/Seoul", "America/Los_Angeles"])
 def test_update_new_values_naive_datetime_is_utc(
     tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, tz: str
