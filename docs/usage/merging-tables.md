@@ -8,7 +8,7 @@ Use [`dt.merge()`][deltalake.DeltaTable.merge] with a single or multiple conditi
 
 Let’s start by understanding the basic structure of a Delta Lake `MERGE` command in delta-rs.
 
-Use the [TableMerger API](https://delta-io.github.io/delta-rs/api/delta_table/delta_table_merger/) to construct a `MERGE` command with one or multiple conditional clauses:
+Use the [TableMerger API](https://delta-io.github.io/delta-rs/latest/api/delta_table/delta_table_merger/) to construct a `MERGE` command with one or multiple conditional clauses:
 
 ```python
     (
