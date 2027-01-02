@@ -3,91 +3,67 @@ on:
   merge_group:
 
 name: Required Checks
+
+# The rulesets require the required-checks-pr and required-checks-merge-group jobs.
+# Those jobs resolve which checks apply to the change and wait for them, so workflows
+# that produce checks can be limited to the paths they are needed for.
 jobs:
-  # Pull requests: checks are required based on the files changed.
   required-checks-pr:
     if: github.event_name == 'pull_request'
     runs-on: ubuntu-latest
+    permissions:
+      checks: read
+      contents: read
     steps:
+      # v6.0.2
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          persist-credentials: false
+
+      - name: Resolve required checks from changed files
+        id: required
+        uses: ./.github/actions/resolve-required-checks
+        with:
+          base_sha: ${{ github.event.pull_request.base.sha }}
+          head_sha: ${{ github.event.pull_request.head.sha }}
+
       # v1.3.2
       - name: Wait for required checks
         uses: RoryQ/required-checks@3ffb00310634d8b2c532446f0da034ea91ac3562
         with:
-          # No check is required unconditically; every requirement below is path-based.
-          required_workflow_patterns: '[]'
-
-          # Regex patterns, anchored so each matches exactly one check name.
-          conditional_path_workflow_patterns: |
-            "crates/core/**":
-              - '^build \(ubuntu-latest\)$'
-              - '^Unit Tests \(ubuntu-latest\)$'
-              - '^aws-native-tls$'
-              - '^Integration Tests \(LakeFS v1\.48\)$'
-              - '^cloud \(aws\)$'
-              - '^cloud \(azure\)$'
-              - '^cloud \(gcp\)$'
-              - '^SemVer Compliance$'
-              - '^test-minimal$'
-              - '^Python Build \('
-              - '^PySpark Integration Tests$'
-              - '^Running with Python '
-              - '^Python Windows tests \('
-            "crates/aws/**":
-              - '^cloud \(aws\)$'
-            "crates/azure/**":
-              - '^cloud \(azure\)$'
-            "crates/gcp/**":
-              - '^cloud \(gcp\)$'
-            "python/**":
-              - '^test-minimal$'
-              - '^Python Build \('
-              - '^PySpark Integration Tests$'
-              - '^Running with Python '
-              - '^Python Windows tests \('
-            "**/*.rs":
-              - '^check$'
-            "docs/**":
-              - '^markdown-link-check$'
-              - '^lint$'
-              - '^build-deploy$'
-
-          token: ${{ secrets.GITHUB_TOKEN }}
+          required_workflow_patterns: ${{ steps.required.outputs.patterns }}
+          token: ${{ github.token }}
           initial_delay_seconds: 15
           poll_frequency_seconds: 30
           missing_required_retry_count: 3
-          target_sha: ${{ github.event.pull_request.head.sha || github.sha }}
+          target_sha: ${{ github.event.pull_request.head.sha }}
 
-  # Merge groups: the action skips path-based requirements, so require the full
-  # union of every check the pull request job can require.
   required-checks-merge-group:
     if: github.event_name == 'merge_group'
     runs-on: ubuntu-latest
+    permissions:
+      checks: read
+      contents: read
     steps:
+      # v6.0.2
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          persist-credentials: false
+
+      - name: Resolve required checks from changed files
+        id: required
+        uses: ./.github/actions/resolve-required-checks
+        with:
+          base_sha: ${{ github.event.merge_group.base_sha }}
+          head_sha: ${{ github.event.merge_group.head_sha }}
+
       # v1.3.2
       - name: Wait for required checks
         uses: RoryQ/required-checks@3ffb00310634d8b2c532446f0da034ea91ac3562
         with:
-          required_workflow_patterns: |
-            - '^build \(ubuntu-latest\)$'
-            - '^Unit Tests \(ubuntu-latest\)$'
-            - '^aws-native-tls$'
-            - '^Integration Tests \(LakeFS v1\.48\)$'
-            - '^cloud \(aws\)$'
-            - '^cloud \(azure\)$'
-            - '^cloud \(gcp\)$'
-            - '^SemVer Compliance$'
-            - '^test-minimal$'
-            - '^Python Build \('
-            - '^PySpark Integration Tests$'
-            - '^Running with Python '
-            - '^Python Windows tests \('
-            - '^check$'
-            - '^markdown-link-check$'
-            - '^lint$'
-            - '^build-deploy$'
-
-          token: ${{ secrets.GITHUB_TOKEN }}
+          required_workflow_patterns: ${{ steps.required.outputs.patterns }}
+          token: ${{ github.token }}
           initial_delay_seconds: 15
           poll_frequency_seconds: 30
           missing_required_retry_count: 3
-          target_sha: ${{ github.event.pull_request.head.sha || github.sha }}
+          target_sha: ${{ github.sha }}
