@@ -36,12 +36,13 @@ use crate::delta_datafusion::create_session;
 use crate::delta_datafusion::expr::{
     parse_generated_column_expression, parse_predicate_expression,
 };
-use crate::kernel::transaction::{CommitBuilder, CommitProperties, PROTOCOL};
+use crate::kernel::transaction::{CommitProperties, PROTOCOL};
 use crate::kernel::{
-    Action, MetadataExt as _, ProtocolExt as _, Snapshot, SnapshotMetadataRef, StructTypeExt,
+    Action, Metadata, MetadataExt as _, Snapshot, SnapshotMetadataRef, StructTypeExt,
     resolve_snapshot,
 };
-use crate::logstore::{LogStoreRef, with_operation};
+use crate::logstore::LogStoreRef;
+use crate::operations::{commit_actions_in_scope, schema_change_actions};
 use crate::protocol::DeltaOperation;
 use crate::table::config::{TablePropertiesExt as _, TableProperty};
 use crate::table::state::DeltaTableState;
@@ -103,7 +104,7 @@ impl DropColumnsBuilder {
 
 /// Format a column path for error messages: the parts are joined by dots, and a part that
 /// contains a dot is backtick-quoted.
-fn display_name(column: &ColumnName) -> String {
+pub(super) fn display_name(column: &ColumnName) -> String {
     column
         .iter()
         .map(|part| {
@@ -376,46 +377,19 @@ fn check_dependents(
     Ok(dropped_constraints)
 }
 
-/// Plan the actions for dropping `column_names`.
+/// Check that the columns at the paths in `removed` can be dropped from the table.
 ///
-/// Returns `Ok(None)` when there is nothing to do, which happens when `raise_if_not_exists`
-/// is `false` and none of the requested columns exist.
-fn plan_drop_columns_actions(
-    snapshot: SnapshotMetadataRef<'_>,
-    column_names: &[String],
-    raise_if_not_exists: bool,
+/// Every path names a field of the table schema, and none names a field inside another.
+/// Returns the table schema without the dropped columns, and the table metadata without the
+/// check constraints and the stats columns that go with them.
+pub(super) fn plan_dropped_columns(
+    snapshot: &SnapshotMetadataRef<'_>,
+    removed: &[ColumnName],
     clustering_columns: &[ColumnName],
     session: &dyn Session,
-) -> DeltaResult<Option<(Vec<Action>, DeltaOperation)>> {
+) -> DeltaResult<(StructType, Metadata)> {
     let table_schema = snapshot.table_configuration.logical_schema();
-
-    let mut requested: Vec<ColumnName> = Vec::with_capacity(column_names.len());
-    for name in column_names {
-        match resolve_column(&table_schema, name) {
-            Some(column) if requested.contains(&column) => {}
-            Some(column) => requested.push(column),
-            None if raise_if_not_exists => {
-                return Err(DeltaTableError::Generic(format!(
-                    "No column with the name '{name}' in the schema"
-                )));
-            }
-            None => {}
-        }
-    }
-    // A field inside another dropped column goes with it, so it is not dropped on its own.
-    let removed = requested
-        .iter()
-        .filter(|column| {
-            !requested
-                .iter()
-                .any(|other| other.len() < column.len() && column.starts_with(other))
-        })
-        .cloned()
-        .collect_vec();
-    if removed.is_empty() {
-        return Ok(None);
-    }
-    let dropped_trie = ColumnTrie::from_columns(&removed);
+    let dropped_trie = ColumnTrie::from_columns(removed);
 
     // Keep the surviving fields exactly as they are so their column mapping metadata
     // (physical name and field id) carries over untouched. `delta.columnMapping.maxColumnId`
@@ -430,7 +404,7 @@ fn plan_drop_columns_actions(
     // drop must not be able to produce one either. In the same way, parquet cannot store a
     // struct without fields. Check the resulting schema rather than count the dropped names,
     // so the check holds however the fields are dropped.
-    let updated_table_schema = match (
+    let schema = match (
         drop_fields.transform_struct(&table_schema),
         drop_fields.emptied,
     ) {
@@ -450,8 +424,7 @@ fn plan_drop_columns_actions(
     };
 
     // Partition columns are encoded in the data file paths, so they cannot be dropped.
-    let metadata = snapshot.metadata.clone();
-    for column in metadata.partition_columns() {
+    for column in snapshot.metadata.partition_columns() {
         if removed.contains(&ColumnName::new([column])) {
             return Err(DeltaTableError::Generic(format!(
                 "Cannot drop column '{column}': it is a partition column"
@@ -494,26 +467,8 @@ fn plan_drop_columns_actions(
     let arrow_schema: datafusion::arrow::datatypes::Schema =
         table_schema.as_ref().try_into_arrow()?;
     let df_schema = arrow_schema.to_dfschema()?;
-    let dropped_constraints = check_dependents(
-        &snapshot,
-        &removed,
-        &updated_table_schema,
-        &df_schema,
-        session,
-    )?;
-
-    let current_protocol = snapshot.protocol;
-    let new_protocol = current_protocol
-        .clone()
-        .apply_column_metadata_to_protocol(&updated_table_schema)?
-        .move_table_properties_into_features(metadata.configuration());
-
-    let operation = DeltaOperation::DropColumns {
-        columns: removed.iter().map(display_name).collect(),
-    };
-
-    let mut metadata = metadata.with_schema(Arc::new(updated_table_schema))?;
-    for name in dropped_constraints {
+    let mut metadata = snapshot.metadata.clone();
+    for name in check_dependents(snapshot, removed, &schema, &df_schema, session)? {
         metadata = metadata.remove_config_key(&format!("delta.constraints.{name}"))?;
     }
     if let Some(stats_columns) = stats_columns {
@@ -522,20 +477,55 @@ fn plan_drop_columns_actions(
             stats_columns,
         )?;
     }
+    Ok((schema, metadata))
+}
 
-    // `apply_column_metadata_to_protocol` and `move_table_properties_into_features` keep the
-    // features in sets, so they can return them in a different order. Compare the versions and
-    // the feature sets, so an unchanged protocol is not committed again.
-    let protocol_changed = current_protocol.min_reader_version()
-        != new_protocol.min_reader_version()
-        || current_protocol.min_writer_version() != new_protocol.min_writer_version()
-        || current_protocol.reader_features_set() != new_protocol.reader_features_set()
-        || current_protocol.writer_features_set() != new_protocol.writer_features_set();
+/// Plan the actions for dropping `column_names`.
+///
+/// Returns `Ok(None)` when there is nothing to do, which happens when `raise_if_not_exists`
+/// is `false` and none of the requested columns exist.
+fn plan_drop_columns_actions(
+    snapshot: SnapshotMetadataRef<'_>,
+    column_names: &[String],
+    raise_if_not_exists: bool,
+    clustering_columns: &[ColumnName],
+    session: &dyn Session,
+) -> DeltaResult<Option<(Vec<Action>, DeltaOperation)>> {
+    let table_schema = snapshot.table_configuration.logical_schema();
 
-    let mut actions = vec![metadata.into()];
-    if protocol_changed {
-        actions.push(new_protocol.into())
+    let mut requested: Vec<ColumnName> = Vec::with_capacity(column_names.len());
+    for name in column_names {
+        match resolve_column(&table_schema, name) {
+            Some(column) if requested.contains(&column) => {}
+            Some(column) => requested.push(column),
+            None if raise_if_not_exists => {
+                return Err(DeltaTableError::Generic(format!(
+                    "No column with the name '{name}' in the schema"
+                )));
+            }
+            None => {}
+        }
     }
+    // A field inside another dropped column goes with it, so it is not dropped on its own.
+    let removed = requested
+        .iter()
+        .filter(|column| {
+            !requested
+                .iter()
+                .any(|other| other.len() < column.len() && column.starts_with(other))
+        })
+        .cloned()
+        .collect_vec();
+    if removed.is_empty() {
+        return Ok(None);
+    }
+
+    let (schema, metadata) =
+        plan_dropped_columns(&snapshot, &removed, clustering_columns, session)?;
+    let actions = schema_change_actions(&snapshot, metadata, schema)?;
+    let operation = DeltaOperation::DropColumns {
+        columns: removed.iter().map(display_name).collect(),
+    };
 
     Ok(Some((actions, operation)))
 }
@@ -591,22 +581,14 @@ impl std::future::IntoFuture for DropColumnsBuilder {
                 ));
             };
 
-            // The drop reads no files. Without a list of read files, the conflict checker treats
-            // the commit as if it read every file, so a concurrent DELETE would make it fail.
-            // TODO(ion): add `DeltaOperation::reads_data()`, return `false` for `DropColumns`, and let
-            // the commit path give the conflict checker an empty list for such operations. Then
-            // remove `with_read_files` here and use `commit_actions_in_scope` again.
-            let commit_properties = this.commit_properties;
-            let state = with_operation(&this.log_store, |log_store| async move {
-                let commit = CommitBuilder::from(commit_properties)
-                    .with_actions(actions)
-                    .with_read_files(Vec::new())
-                    .build(Some(&snapshot), log_store, operation)
-                    .await?;
-                Ok(commit.snapshot())
-            })
-            .await?;
-            Ok(DeltaTable::new_with_state(this.log_store, state))
+            commit_actions_in_scope(
+                &this.log_store,
+                &snapshot,
+                this.commit_properties,
+                actions,
+                operation,
+            )
+            .await
         })
     }
 }

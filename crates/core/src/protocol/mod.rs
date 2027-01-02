@@ -406,6 +406,12 @@ pub enum DeltaOperation {
         /// the schema
         columns: Vec<String>,
     },
+    /// Replace the columns of the table schema
+    #[serde(rename_all = "camelCase")]
+    ReplaceColumns {
+        /// The columns that replaced the ones of the table schema
+        columns: Vec<StructField>,
+    },
 }
 
 impl DeltaOperation {
@@ -438,6 +444,7 @@ impl DeltaOperation {
             DeltaOperation::UpdateTableMetadata { .. } => "UPDATE TABLE METADATA",
             DeltaOperation::DropColumnNotNull { .. } => "CHANGE COLUMN",
             DeltaOperation::DropColumns { .. } => "DROP COLUMNS",
+            DeltaOperation::ReplaceColumns { .. } => "REPLACE COLUMNS",
         }
     }
 
@@ -467,6 +474,7 @@ impl DeltaOperation {
             | Self::UpdateTableMetadata { .. }
             | Self::DropColumnNotNull { .. }
             | Self::DropColumns { .. }
+            | Self::ReplaceColumns { .. }
             | Self::SetTableProperties { .. }
             | Self::AddColumn { .. }
             | Self::AddFeature { .. }
