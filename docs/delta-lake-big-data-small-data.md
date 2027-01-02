@@ -10,7 +10,7 @@ Let’s start by discussing the features that are great for small data.
 
 Delta Lake has many features that are useful for small datasets:
 
-* [Reliable transactions](https://delta-io.github.io/delta-rs/how-delta-lake-works/delta-lake-acid-transactions/)
+* [Reliable transactions](https://delta-io.github.io/delta-rs/latest/how-delta-lake-works/delta-lake-acid-transactions/)
 * Better performance via file skipping
 * DML operations to make deletes, updates, and merges easy and performant
 * Features like schema enforcement and constraints to enforce data quality

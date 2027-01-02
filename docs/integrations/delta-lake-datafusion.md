@@ -92,4 +92,4 @@ Delta Lake also uses DataFusion to provide some end-user features.
 
 DataFusion and Delta Lake have a wonderful symbiotic relationship and play very nicely with each other.
 
-See [this guide for more information on Delta Lake and PyArrow](https://delta-io.github.io/delta-rs/integrations/delta-lake-arrow/) and why PyArrow Datasets are often a better option than PyArrow tables.
+See [this guide for more information on Delta Lake and PyArrow](https://delta-io.github.io/delta-rs/latest/integrations/delta-lake-arrow/) and why PyArrow Datasets are often a better option than PyArrow tables.

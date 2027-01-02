@@ -131,4 +131,4 @@ View the complete [feature table][feature-table].
 [done]: https://cdn.jsdelivr.net/gh/Readme-Workflows/Readme-Icons@main/icons/octicons/ApprovedChanges.svg
 [writer-rs]: https://github.com/delta-io/delta-rs/issues/851
 [onelake-rs]: https://github.com/delta-io/delta-rs/issues/1418
-[feature-table]: https://delta-io.github.io/delta-rs/feature-table/
+[feature-table]: https://delta-io.github.io/delta-rs/latest/feature-table/
