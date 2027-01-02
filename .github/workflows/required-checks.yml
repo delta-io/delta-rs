@@ -4,89 +4,111 @@ on:
 
 name: Required Checks
 jobs:
-  # Pull requests: checks are required based on the files changed.
-  required-checks-pr:
-    if: github.event_name == 'pull_request'
+  required-checks:
     runs-on: ubuntu-latest
+    permissions:
+      checks: read
+      contents: read
+    env:
+      # Path glob -> regexes of check names required when a changed file matches the glob.
+      # Regexes are anchored where possible so each matches exactly one check name.
+      # Every check listed here must be produced by a workflow that runs on the event,
+      # i.e. pull_request and merge_group, or the requirement will never be satisfied.
+      CONDITIONAL_PATH_WORKFLOW_PATTERNS: |
+        {
+          "crates/core/**": [
+            "^build \\(ubuntu-latest\\)$",
+            "^Unit Tests \\(ubuntu-latest\\)$",
+            "^aws-native-tls$",
+            "^Integration Tests \\(LakeFS v1\\.48\\)$",
+            "^cloud \\(aws\\)$",
+            "^cloud \\(azure\\)$",
+            "^cloud \\(gcp\\)$",
+            "^SemVer Compliance$",
+            "^test-minimal$",
+            "^Python Build \\(",
+            "^PySpark Integration Tests$",
+            "^Running with Python ",
+            "^Python Windows tests \\("
+          ],
+          "crates/aws/**": ["^cloud \\(aws\\)$"],
+          "crates/azure/**": ["^cloud \\(azure\\)$"],
+          "crates/gcp/**": ["^cloud \\(gcp\\)$"],
+          "python/**": [
+            "^test-minimal$",
+            "^Python Build \\(",
+            "^PySpark Integration Tests$",
+            "^Running with Python ",
+            "^Python Windows tests \\("
+          ],
+          "docs/**": ["^markdown-link-check$", "^lint$", "^build-deploy$"],
+          "**/*.rs": ["^check$"]
+        }
     steps:
+      # The action cannot evaluate path globs for merge_group events, so the
+      # requirements are resolved here for both events from the changed files.
+      - name: Resolve required checks from changed files
+        id: required
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPOSITORY: ${{ github.repository }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha || github.event.merge_group.head_sha }}
+        run: |
+          python3 - <<'PY' >> "$GITHUB_OUTPUT"
+          import json, os, re, subprocess, sys
+
+          def glob_to_regex(glob):
+              out, i = [], 0
+              while i < len(glob):
+                  if glob.startswith("**/", i):
+                      out.append("(?:.*/)?")
+                      i += 3
+                  elif glob.startswith("**", i):
+                      out.append(".*")
+                      i += 2
+                  elif glob[i] == "*":
+                      out.append("[^/]*")
+                      i += 1
+                  elif glob[i] == "?":
+                      out.append("[^/]")
+                      i += 1
+                  else:
+                      out.append(re.escape(glob[i]))
+                      i += 1
+              return re.compile("^" + "".join(out) + "$")
+
+          compare = subprocess.run(
+              [
+                  "gh", "api",
+                  f"repos/{os.environ['REPOSITORY']}/compare/{os.environ['BASE_SHA']}...{os.environ['HEAD_SHA']}",
+                  "--jq", "{count: (.files | length), files: [.files[].filename]}",
+              ],
+              check=True, capture_output=True, text=True,
+          ).stdout
+          changed = json.loads(compare)
+          # The compare API returns at most 300 files. Fail closed rather than
+          # silently dropping requirements for files that were not returned.
+          if changed["count"] >= 300:
+              sys.exit("compare returned 300 or more files; cannot resolve required checks safely")
+
+          mapping = json.loads(os.environ["CONDITIONAL_PATH_WORKFLOW_PATTERNS"])
+          required = []
+          for glob, patterns in mapping.items():
+              rx = glob_to_regex(glob)
+              if any(rx.match(name) for name in changed["files"]):
+                  for pattern in patterns:
+                      if pattern not in required:
+                          required.append(pattern)
+          print("patterns=" + json.dumps(required))
+          PY
+
       # v1.3.2
       - name: Wait for required checks
         uses: RoryQ/required-checks@3ffb00310634d8b2c532446f0da034ea91ac3562
         with:
-          # No check is required unconditically; every requirement below is path-based.
-          required_workflow_patterns: '[]'
-
-          # Regex patterns, anchored so each matches exactly one check name.
-          conditional_path_workflow_patterns: |
-            "crates/core/**":
-              - '^build \(ubuntu-latest\)$'
-              - '^Unit Tests \(ubuntu-latest\)$'
-              - '^aws-native-tls$'
-              - '^Integration Tests \(LakeFS v1\.48\)$'
-              - '^cloud \(aws\)$'
-              - '^cloud \(azure\)$'
-              - '^cloud \(gcp\)$'
-              - '^SemVer Compliance$'
-              - '^test-minimal$'
-              - '^Python Build \('
-              - '^PySpark Integration Tests$'
-              - '^Running with Python '
-              - '^Python Windows tests \('
-            "crates/aws/**":
-              - '^cloud \(aws\)$'
-            "crates/azure/**":
-              - '^cloud \(azure\)$'
-            "crates/gcp/**":
-              - '^cloud \(gcp\)$'
-            "python/**":
-              - '^test-minimal$'
-              - '^Python Build \('
-              - '^PySpark Integration Tests$'
-              - '^Running with Python '
-              - '^Python Windows tests \('
-            "**/*.rs":
-              - '^check$'
-            "docs/**":
-              - '^markdown-link-check$'
-              - '^lint$'
-              - '^build-deploy$'
-
-          token: ${{ secrets.GITHUB_TOKEN }}
-          initial_delay_seconds: 15
-          poll_frequency_seconds: 30
-          missing_required_retry_count: 3
-          target_sha: ${{ github.event.pull_request.head.sha || github.sha }}
-
-  # Merge groups: the action skips path-based requirements, so require the full
-  # union of every check the pull request job can require.
-  required-checks-merge-group:
-    if: github.event_name == 'merge_group'
-    runs-on: ubuntu-latest
-    steps:
-      # v1.3.2
-      - name: Wait for required checks
-        uses: RoryQ/required-checks@3ffb00310634d8b2c532446f0da034ea91ac3562
-        with:
-          required_workflow_patterns: |
-            - '^build \(ubuntu-latest\)$'
-            - '^Unit Tests \(ubuntu-latest\)$'
-            - '^aws-native-tls$'
-            - '^Integration Tests \(LakeFS v1\.48\)$'
-            - '^cloud \(aws\)$'
-            - '^cloud \(azure\)$'
-            - '^cloud \(gcp\)$'
-            - '^SemVer Compliance$'
-            - '^test-minimal$'
-            - '^Python Build \('
-            - '^PySpark Integration Tests$'
-            - '^Running with Python '
-            - '^Python Windows tests \('
-            - '^check$'
-            - '^markdown-link-check$'
-            - '^lint$'
-            - '^build-deploy$'
-
-          token: ${{ secrets.GITHUB_TOKEN }}
+          required_workflow_patterns: ${{ steps.required.outputs.patterns }}
+          token: ${{ github.token }}
           initial_delay_seconds: 15
           poll_frequency_seconds: 30
           missing_required_retry_count: 3
