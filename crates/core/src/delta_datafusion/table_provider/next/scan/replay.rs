@@ -280,6 +280,8 @@ fn extract_file_statistics(
                             extract_precision(&min_values, f.name()),
                             scan_config,
                         );
+                        let null_count =
+                            adjust_float_null_count(&min_value, &max_value, null_count);
 
                         ColumnStatistics {
                             null_count,
@@ -302,6 +304,28 @@ fn extract_file_statistics(
                 view.partition_values(),
             )
         })
+}
+
+/// Downgrade an exact zero null count of a float column whose min and max are equal.
+///
+/// Parquet leaves NaN out of float min/max, so equal bounds with `nullCount == 0` do not prove
+/// a constant column. An inexact zero null count stops DataFusion's `constant_value_from_stats`
+/// from constant-folding it (#5007) while preserving exact positive null counts and `Exact`
+/// min/max bounds for pruning.
+// TODO: remove when apache/datafusion#26490 is fixed.
+fn adjust_float_null_count(
+    min_value: &Precision<ScalarValue>,
+    max_value: &Precision<ScalarValue>,
+    null_count: Precision<usize>,
+) -> Precision<usize> {
+    match (min_value, max_value, null_count) {
+        (
+            Precision::Exact(min @ (ScalarValue::Float32(Some(_)) | ScalarValue::Float64(Some(_)))),
+            Precision::Exact(max),
+            Precision::Exact(0),
+        ) if min == max => Precision::Inexact(0),
+        (_, _, null_count) => null_count,
+    }
 }
 
 #[inline]
@@ -495,7 +519,7 @@ mod tests {
     use std::collections::HashMap;
     use std::sync::Arc;
 
-    use datafusion::common::stats::Precision;
+    use datafusion::{common::stats::Precision, scalar::ScalarValue};
     use delta_kernel::Engine;
     use delta_kernel::scan::ScanMetadata;
     use delta_kernel::scan::state::{DvInfo, ScanFile};
@@ -503,7 +527,9 @@ mod tests {
     use url::Url;
 
     use super::super::plan::KernelScanPlan;
-    use super::{ScanContext, ScanFileContext, ScanFileStream, visit_scan_file};
+    use super::{
+        ScanContext, ScanFileContext, ScanFileStream, adjust_float_null_count, visit_scan_file,
+    };
     use crate::DeltaResult;
     use crate::delta_datafusion::{
         DeltaScanConfig, engine::DataFusionEngine, session::create_session,
@@ -640,6 +666,71 @@ mod tests {
         assert!(
             err.contains("Invariant violation: scan metadata has"),
             "{err}"
+        );
+    }
+
+    #[test]
+    fn test_adjust_float_null_count_downgrades_equal_float_bounds() {
+        let f64_nine = Precision::Exact(ScalarValue::Float64(Some(9.0)));
+        assert_eq!(
+            adjust_float_null_count(&f64_nine, &f64_nine, Precision::Exact(0)),
+            Precision::Inexact(0)
+        );
+
+        let f32_nine = Precision::Exact(ScalarValue::Float32(Some(9.0)));
+        assert_eq!(
+            adjust_float_null_count(&f32_nine, &f32_nine, Precision::Exact(0)),
+            Precision::Inexact(0)
+        );
+    }
+
+    #[test]
+    fn test_adjust_float_null_count_keeps_other_cases_exact() {
+        let f64_one = Precision::Exact(ScalarValue::Float64(Some(1.0)));
+        let f64_nine = Precision::Exact(ScalarValue::Float64(Some(9.0)));
+        assert_eq!(
+            adjust_float_null_count(&f64_nine, &f64_nine, Precision::Exact(2)),
+            Precision::Exact(2)
+        );
+        assert_eq!(
+            adjust_float_null_count(&f64_nine, &f64_nine, Precision::Absent),
+            Precision::Absent
+        );
+        assert_eq!(
+            adjust_float_null_count(&f64_one, &f64_nine, Precision::Exact(0)),
+            Precision::Exact(0)
+        );
+
+        let f32_one = Precision::Exact(ScalarValue::Float32(Some(1.0)));
+        let f32_nine = Precision::Exact(ScalarValue::Float32(Some(9.0)));
+        assert_eq!(
+            adjust_float_null_count(&f32_one, &f32_nine, Precision::Exact(0)),
+            Precision::Exact(0)
+        );
+
+        let i64_nine = Precision::Exact(ScalarValue::Int64(Some(9)));
+        assert_eq!(
+            adjust_float_null_count(&i64_nine, &i64_nine, Precision::Exact(0)),
+            Precision::Exact(0)
+        );
+
+        let f64_none = Precision::Exact(ScalarValue::Float64(None));
+        assert_eq!(
+            adjust_float_null_count(&f64_none, &f64_none, Precision::Exact(0)),
+            Precision::Exact(0)
+        );
+
+        assert_eq!(
+            adjust_float_null_count(&Precision::Absent, &f64_nine, Precision::Exact(0)),
+            Precision::Exact(0)
+        );
+        assert_eq!(
+            adjust_float_null_count(
+                &Precision::Inexact(ScalarValue::Float64(Some(9.0))),
+                &Precision::Inexact(ScalarValue::Float64(Some(9.0))),
+                Precision::Exact(0),
+            ),
+            Precision::Exact(0)
         );
     }
 }
