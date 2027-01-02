@@ -5,7 +5,7 @@ use datafusion::assert_batches_sorted_eq;
 use datafusion::prelude::SessionContext;
 use futures::TryStreamExt as _;
 
-use crate::kernel::transaction::{CommitConflictError, TransactionError};
+use crate::kernel::transaction::{CommitBuilder, CommitConflictError, TransactionError};
 use crate::kernel::{ArrayType, DataType, DomainMetadata, MapType, PrimitiveType, StructField};
 use crate::test_utils::ActionFactory;
 use crate::writer::test_utils::TestResult;

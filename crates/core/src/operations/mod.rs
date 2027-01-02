@@ -11,6 +11,7 @@
 use std::collections::HashMap;
 #[cfg(feature = "datafusion")]
 use std::num::NonZeroU64;
+use std::sync::Arc;
 
 #[cfg(feature = "datafusion")]
 use arrow::array::RecordBatch;
@@ -30,15 +31,17 @@ use self::{
 use self::{
     constraints::ConstraintBuilder, delete::DeleteBuilder, drop_column::DropColumnsBuilder,
     drop_constraints::DropConstraintBuilder, load::LoadBuilder, load_cdf::CdfLoadBuilder,
-    merge::MergeBuilder, optimize::OptimizeBuilder, update::UpdateBuilder, write::WriteBuilder,
+    merge::MergeBuilder, optimize::OptimizeBuilder, replace_columns::ReplaceColumnsBuilder,
+    update::UpdateBuilder, write::WriteBuilder,
 };
 use crate::DeltaTable;
 #[cfg(feature = "datafusion")]
 use crate::delta_datafusion::Expression;
 use crate::errors::{DeltaResult, DeltaTableError};
-use crate::kernel::Action;
-use crate::kernel::Snapshot;
 use crate::kernel::transaction::{CommitBuilder, CommitProperties};
+use crate::kernel::{
+    Action, Metadata, ProtocolExt as _, Snapshot, SnapshotMetadataRef, StructType,
+};
 use crate::logstore::{LogStoreRef, with_operation};
 use crate::operations::generate::GenerateBuilder;
 use crate::protocol::DeltaOperation;
@@ -76,6 +79,8 @@ pub mod load_cdf;
 pub mod merge;
 #[cfg(feature = "datafusion")]
 pub mod optimize;
+#[cfg(feature = "datafusion")]
+pub mod replace_columns;
 pub mod set_tbl_properties;
 #[cfg(feature = "datafusion")]
 pub mod update;
@@ -98,14 +103,52 @@ pub(crate) async fn commit_actions_in_scope(
     operation: DeltaOperation,
 ) -> DeltaResult<DeltaTable> {
     let state = with_operation(parent, |log_store| async move {
-        let commit = CommitBuilder::from(commit_properties)
-            .with_actions(actions)
-            .build(Some(snapshot), log_store, operation)
-            .await?;
+        let mut commit = CommitBuilder::from(commit_properties).with_actions(actions);
+        // These operations read no data files. Without a list of read files, the conflict
+        // checker treats the commit as if it read every file, so a concurrent DELETE would
+        // make it fail.
+        // TODO(ion): add `DeltaOperation::reads_data()` and let the commit path give the
+        // conflict checker an empty list for the operations that read no data.
+        if matches!(
+            operation,
+            DeltaOperation::DropColumns { .. } | DeltaOperation::ReplaceColumns { .. }
+        ) {
+            commit = commit.with_read_files(Vec::new());
+        }
+        let commit = commit.build(Some(snapshot), log_store, operation).await?;
         Ok(commit.snapshot())
     })
     .await?;
     Ok(DeltaTable::new_with_state(parent.clone(), state))
+}
+
+/// The actions that give the table `schema`: `metadata` with that schema, and the protocol
+/// when `schema` or the configuration of `metadata` needs a feature the table does not list.
+pub(crate) fn schema_change_actions(
+    snapshot: &SnapshotMetadataRef<'_>,
+    metadata: Metadata,
+    schema: StructType,
+) -> DeltaResult<Vec<Action>> {
+    let current_protocol = snapshot.protocol;
+    let new_protocol = current_protocol
+        .clone()
+        .apply_column_metadata_to_protocol(&schema)?
+        .move_table_properties_into_features(metadata.configuration());
+
+    // `apply_column_metadata_to_protocol` and `move_table_properties_into_features` keep the
+    // features in sets, so they can return them in a different order. Compare the versions and
+    // the feature sets, so an unchanged protocol is not committed again.
+    let protocol_changed = current_protocol.min_reader_version()
+        != new_protocol.min_reader_version()
+        || current_protocol.min_writer_version() != new_protocol.min_writer_version()
+        || current_protocol.reader_features_set() != new_protocol.reader_features_set()
+        || current_protocol.writer_features_set() != new_protocol.writer_features_set();
+
+    let mut actions = vec![metadata.with_schema(Arc::new(schema))?.into()];
+    if protocol_changed {
+        actions.push(new_protocol.into())
+    }
+    Ok(actions)
 }
 
 impl DeltaTable {
@@ -293,6 +336,14 @@ impl DeltaTable {
     #[must_use]
     pub fn drop_columns(self) -> DropColumnsBuilder {
         DropColumnsBuilder::new(self.log_store(), self.state.clone().map(|s| s.snapshot))
+    }
+
+    /// Replaces the columns of a table with a new list of columns
+    ///
+    /// Leaving out a column drops it, which requires column mapping to be enabled on the table.
+    #[must_use]
+    pub fn replace_columns(self) -> ReplaceColumnsBuilder {
+        ReplaceColumnsBuilder::new(self.log_store(), self.state.clone().map(|s| s.snapshot))
     }
 }
 

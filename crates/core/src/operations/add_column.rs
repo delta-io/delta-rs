@@ -12,11 +12,11 @@ use crate::kernel::schema::column_mapping::{
 use crate::kernel::schema::merge_delta_struct;
 use crate::kernel::transaction::CommitProperties;
 use crate::kernel::{
-    Action, MetadataExt as _, ProtocolExt as _, Snapshot, SnapshotMetadataRef, StructField,
-    StructTypeExt, resolve_snapshot,
+    Action, ColumnMetadataKey, Metadata, MetadataExt as _, MetadataValue, Snapshot,
+    SnapshotMetadataRef, StructField, resolve_snapshot,
 };
 use crate::logstore::LogStoreRef;
-use crate::operations::commit_actions_in_scope;
+use crate::operations::{commit_actions_in_scope, schema_change_actions};
 use crate::protocol::DeltaOperation;
 use crate::{DeltaResult, DeltaTable, DeltaTableError};
 
@@ -55,59 +55,70 @@ impl AddColumnBuilder {
     }
 }
 
-fn plan_add_column_actions(
-    snapshot: SnapshotMetadataRef<'_>,
-    fields: Vec<StructField>,
-) -> DeltaResult<(Vec<Action>, DeltaOperation)> {
-    let mut metadata = snapshot.metadata.clone();
-    let fields_right = &StructType::try_new(fields.clone())?;
-
-    if !fields_right
-        .get_generated_columns()
-        .unwrap_or_default()
-        .is_empty()
-    {
+/// Reject `fields` when one of them is a generated column: the rows that are already in the
+/// table have no value for it.
+pub(super) fn ensure_no_generated_columns<'a>(
+    fields: impl IntoIterator<Item = &'a StructField>,
+) -> DeltaResult<()> {
+    let generation_expression = ColumnMetadataKey::GenerationExpression.as_ref();
+    if fields.into_iter().any(|field| {
+        matches!(
+            field.metadata.get(generation_expression),
+            Some(MetadataValue::String(_))
+        )
+    }) {
         return Err(DeltaTableError::Generic(
             "New columns cannot be a generated column".to_string(),
         ));
     }
+    Ok(())
+}
+
+/// On a column-mapped table, give the fields of `schema` that have no column id and physical
+/// name new ones, and record the largest column id in `metadata`.
+///
+/// Existing fields keep their column id and physical name, only the added fields get new ones.
+pub(super) fn assign_column_mapping_to_added_fields(
+    snapshot: &SnapshotMetadataRef<'_>,
+    schema: StructType,
+    metadata: Metadata,
+) -> DeltaResult<(StructType, Metadata)> {
+    let column_mapping_mode = snapshot.table_configuration.column_mapping_mode();
+    if column_mapping_mode == ColumnMappingMode::None {
+        return Ok((schema, metadata));
+    }
+    let (schema, max_id) = assign_missing_column_mapping(
+        &schema,
+        snapshot
+            .table_configuration
+            .table_properties()
+            .column_mapping_max_column_id,
+        column_mapping_mode,
+    )?;
+    let metadata =
+        metadata.add_config_key(COLUMN_MAPPING_MAX_COLUMN_ID.to_string(), max_id.to_string())?;
+    Ok((schema, metadata))
+}
+
+fn plan_add_column_actions(
+    snapshot: SnapshotMetadataRef<'_>,
+    fields: Vec<StructField>,
+) -> DeltaResult<(Vec<Action>, DeltaOperation)> {
+    let fields_right = &StructType::try_new(fields.clone())?;
+    ensure_no_generated_columns(fields_right.fields())?;
 
     let table_schema = snapshot.table_configuration.logical_schema();
-    let mut new_table_schema = merge_delta_struct(table_schema.as_ref(), fields_right)?;
-
-    // Existing fields keep their column id and physical name, only the added fields get new ones.
-    let column_mapping_mode = snapshot.table_configuration.column_mapping_mode();
-    if column_mapping_mode != ColumnMappingMode::None {
-        let (schema, max_id) = assign_missing_column_mapping(
-            &new_table_schema,
-            snapshot
-                .table_configuration
-                .table_properties()
-                .column_mapping_max_column_id,
-            column_mapping_mode,
-        )?;
-        new_table_schema = schema;
-        metadata = metadata
-            .add_config_key(COLUMN_MAPPING_MAX_COLUMN_ID.to_string(), max_id.to_string())?;
-    }
-
-    let current_protocol = snapshot.protocol;
-    let new_protocol = current_protocol
-        .clone()
-        .apply_column_metadata_to_protocol(&new_table_schema)?
-        .move_table_properties_into_features(metadata.configuration());
+    let new_table_schema = merge_delta_struct(table_schema.as_ref(), fields_right)?;
+    let (new_table_schema, metadata) = assign_column_mapping_to_added_fields(
+        &snapshot,
+        new_table_schema,
+        snapshot.metadata.clone(),
+    )?;
 
     let operation = DeltaOperation::AddColumn {
         fields: fields.into_iter().collect_vec(),
     };
-
-    metadata = metadata.with_schema(Arc::new(new_table_schema))?;
-
-    let mut actions = vec![metadata.into()];
-
-    if current_protocol != &new_protocol {
-        actions.push(new_protocol.into())
-    }
+    let actions = schema_change_actions(&snapshot, metadata, new_table_schema)?;
 
     Ok((actions, operation))
 }

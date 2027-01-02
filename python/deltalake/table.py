@@ -2774,6 +2774,67 @@ class TableAlterer:
             post_commithook_properties,
         )
 
+    def replace_columns(
+        self,
+        fields: DeltaField | list[DeltaField],
+        *,
+        commit_properties: CommitProperties | None = None,
+        post_commithook_properties: PostCommitHookProperties | None = None,
+    ) -> None:
+        """
+        Replace the columns of the table with a new list of columns.
+
+        This is the equivalent of ``ALTER TABLE <table> REPLACE COLUMNS (<columns>)``. It is a
+        metadata-only operation: the existing data files are left untouched.
+
+        The new columns are matched with the columns of the table by name, and the fields of
+        structs in the same way, also inside arrays and maps:
+
+        - A column in both keeps its type and its metadata. It can become nullable and get a
+          new comment, from the ``comment`` key of the field metadata. Changing its type, or
+          making a nullable column non-nullable, is rejected.
+        - A column that the table does not have is added, as
+          [add_columns][deltalake.table.TableAlterer.add_columns] adds it. It must be nullable
+          and cannot be a generated column.
+        - A column that is left out is dropped, as
+          [drop_columns][deltalake.table.TableAlterer.drop_columns] drops it. That requires
+          [column mapping](https://docs.delta.io/delta-column-mapping/), and the same columns
+          are rejected: a partition column, or one that an invariant, a generated column or a
+          check constraint on a remaining column still references.
+
+        The columns take the order of the new list. A table, or a struct, cannot both lose and
+        gain a field in one call, since that cannot be told apart from a rename: drop and add
+        the fields in separate calls instead. Nothing is committed when the new columns are the
+        columns of the table already.
+
+        Args:
+            fields: the columns of the table, in their new order.
+            commit_properties: properties of the transaction commit. If None, default values are used.
+            post_commithook_properties: properties for the post commit hook. If None, default values are used.
+
+        Example:
+            ```python
+            from deltalake import DeltaTable
+            from deltalake.schema import Field, PrimitiveType
+            dt = DeltaTable("test_table")
+            # Move `value` in front of `id`, and allow nulls in `id`
+            dt.alter.replace_columns(
+                [
+                    Field("value", PrimitiveType("string")),
+                    Field("id", PrimitiveType("integer"), nullable=True),
+                ]
+            )
+            ```
+        """
+        if isinstance(fields, DeltaField):
+            fields = [fields]
+
+        self.table._table.replace_columns(
+            fields,
+            commit_properties,
+            post_commithook_properties,
+        )
+
     def set_table_properties(
         self,
         properties: dict[str, str],

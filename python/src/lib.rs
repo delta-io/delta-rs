@@ -1209,6 +1209,34 @@ impl RawDeltaTable {
         Ok(())
     }
 
+    #[pyo3(signature = (fields, commit_properties=None, post_commithook_properties=None))]
+    pub fn replace_columns(
+        &self,
+        py: Python,
+        fields: Vec<Field>,
+        commit_properties: Option<PyCommitProperties>,
+        post_commithook_properties: Option<PyPostCommitHookProperties>,
+    ) -> PyResult<()> {
+        let table = py.detach(|| {
+            let table = self._table.lock().map_err(to_rt_err)?.clone();
+            let mut cmd = table
+                .replace_columns()
+                .with_columns(fields.iter().map(|field| field.inner.clone()));
+
+            if let Some(commit_properties) =
+                maybe_create_commit_properties(commit_properties, post_commithook_properties)
+            {
+                cmd = cmd.with_commit_properties(commit_properties);
+            }
+
+            rt().block_on(cmd.into_future())
+                .map_err(PythonError::from)
+                .map_err(PyErr::from)
+        })?;
+        self.set_state(table.state)?;
+        Ok(())
+    }
+
     #[pyo3()]
     pub fn generate(&self, py: Python) -> PyResult<()> {
         py.detach(|| {
