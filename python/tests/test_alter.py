@@ -681,6 +681,35 @@ def test_drop_columns_nested_field(tmp_path: pathlib.Path):
         dt.alter.drop_columns("some_struct.kept")
 
 
+def test_replace_columns(tmp_path: pathlib.Path):
+    dt = DeltaTable.create(
+        tmp_path,
+        schema=DeltaSchema(
+            [
+                DeltaField("id", PrimitiveType("integer"), nullable=False),
+                DeltaField("value", PrimitiveType("string")),
+            ]
+        ),
+    )
+
+    dt.alter.replace_columns(
+        [
+            DeltaField("value", PrimitiveType("string"), metadata={"comment": "new"}),
+            DeltaField("id", PrimitiveType("integer"), nullable=True),
+        ]
+    )
+
+    assert dt.schema().fields == [
+        DeltaField("value", PrimitiveType("string"), metadata={"comment": "new"}),
+        DeltaField("id", PrimitiveType("integer"), nullable=True),
+    ]
+    assert next(dt.history(1))["operation"] == "REPLACE COLUMNS"
+
+    # A single field is a list of one column, and leaving out `id` drops it.
+    with pytest.raises(DeltaError, match="requires column mapping"):
+        dt.alter.replace_columns(DeltaField("value", PrimitiveType("string")))
+
+
 def test_set_column_metadata(tmp_path: pathlib.Path, sample_table: Table):
     write_deltalake(tmp_path, sample_table)
 

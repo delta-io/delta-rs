@@ -198,6 +198,12 @@ class RawDeltaTable:
         commit_properties: CommitProperties | None,
         post_commithook_properties: PostCommitHookProperties | None,
     ) -> None: ...
+    def replace_columns(
+        self,
+        fields: list[Field],
+        commit_properties: CommitProperties | None,
+        post_commithook_properties: PostCommitHookProperties | None,
+    ) -> None: ...
     def set_table_properties(
         self,
         properties: dict[str, str],
