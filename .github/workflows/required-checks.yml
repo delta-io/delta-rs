@@ -1,0 +1,34 @@
+on:
+  pull_request:
+
+name: Required Checks
+jobs:
+  required-checks:
+    runs-on: ubuntu-latest
+    steps:
+      # v1.3.2
+      - name: Wait for required checks
+        uses: RoryQ/required-checks@3ffb00310634d8b2c532446f0da034ea91ac3562
+        with:
+          # Regex patterns, anchored so each matches exactly one check name.
+          required_workflow_patterns: |
+            - '^build \(ubuntu-latest\)$'
+            - '^Integration Tests \(LakeFS v1\.48\)$'
+            - '^Unit Tests \(ubuntu-latest\)$'
+            - '^Running with Python 3\.11$'
+            - '^Running with Python 3\.12$'
+            - '^cloud \(aws\)$'
+            - '^cloud \(azure\)$'
+            - '^cloud \(gcp\)$'
+            - '^aws-native-tls$'
+            - '^check$'
+            - '^Python Build \(Python 3\.11 PyArrow latest\)$'
+            - '^Python Build \(Python 3\.11 DataFusion integration\)$'
+            - '^Python Build \(Python 3\.11 Unity Catalog Integration tests\)$'
+            - '^SemVer Compliance$'
+
+          token: ${{ secrets.GITHUB_TOKEN }}
+          initial_delay_seconds: 15
+          poll_frequency_seconds: 30
+          missing_required_retry_count: 3
+          target_sha: ${{ github.event.pull_request.head.sha || github.sha }}
