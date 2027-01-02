@@ -26,3 +26,4 @@ docs/                @plaindocs @ion-elgreco
 
 # CI / repo configuration
 .github/             @rtyler @ethan-tyler @ion-elgreco
+.github/workflows/required-checks.yml @rtyler @ion-elgreco
