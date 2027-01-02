@@ -34,6 +34,59 @@ partition columns. This is only supported for full table overwrites. Overwrites
 that use a `predicate` (also known as `replaceWhere`) must keep the existing
 partition columns because they replace only a subset of the table.
 
+## Appending already-written Parquet files
+
+[`BlindDeltaTable`](../../api/transaction.md#deltalake.BlindDeltaTable) opens an
+existing table without materializing its active-file list. It exposes schema and
+version access and commits `AddAction` entries for files written separately:
+
+```python
+import json
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
+import pyarrow as pa
+import pyarrow.parquet as pq
+
+from deltalake import BlindDeltaTable, DeltaTable, Field, Schema
+from deltalake.transaction import AddAction, Transaction
+
+with TemporaryDirectory() as directory:
+    path = Path(directory)
+    DeltaTable.create(path, schema=Schema([Field("id", "long")]))
+    parquet_file = path / "part-00000.parquet"
+    pq.write_table(pa.table({"id": [1, 2]}), parquet_file)
+    file_info = parquet_file.stat()
+
+    table = BlindDeltaTable(path)
+    version = table.commit([
+        AddAction(
+            path=parquet_file.name,
+            size=file_info.st_size,
+            partition_values={},
+            modification_time=int(file_info.st_mtime * 1000),
+            data_change=True,
+            stats=json.dumps({"numRecords": 2}),
+        )
+    ], app_transactions=[Transaction("consumer", 42)])
+    assert table.version() == version
+    assert BlindDeltaTable(path).transaction_version("consumer") == 42
+```
+
+Supply files matching the table's schema, partitioning and protocol; commits
+do not validate Parquet contents. See the
+[API reference](../../api/transaction.md#deltalake.BlindDeltaTable)
+for statistics and retry behavior.
+
+Optional `app_transactions` records batch markers atomically with the files.
+Use a stable application ID and increasing versions, reusing the version on
+retries. After an uncertain error, reopen and check `transaction_version`;
+skip batches whose version is already recorded or exceeded. Check and commit
+on the same handle, using a separate handle per concurrent writer. Markers do
+not automatically deduplicate writes. `None` can mean a missing or expired
+marker, so retention must cover the recovery window. Leave
+`Transaction.last_updated` unset; the kernel supplies it.
+
 ## Generated column expressions
 
 delta-rs evaluates generated column expressions using
