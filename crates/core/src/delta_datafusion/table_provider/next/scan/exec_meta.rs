@@ -1451,6 +1451,119 @@ mod tests {
         Ok(())
     }
 
+    /// Collect a scan and return `(id, part bits)` pairs, sorted, with `id` absent when the
+    /// scan did not project it.
+    async fn collect_id_and_part_bits(
+        scan: Arc<dyn ExecutionPlan>,
+        session: &datafusion::prelude::SessionContext,
+    ) -> TestResult<Vec<(Option<i64>, u64)>> {
+        let batches = collect_partitioned(scan, session.task_ctx()).await?;
+        let mut rows = Vec::new();
+        for batch in batches.into_iter().flatten() {
+            let part = arrow::compute::cast(
+                batch.column_by_name("part").expect("part column"),
+                &DataType::Float64,
+            )?;
+            let part = part
+                .as_any()
+                .downcast_ref::<arrow_array::Float64Array>()
+                .expect("Float64 part column");
+            let ids = batch
+                .column_by_name("id")
+                .map(|ids| arrow::compute::cast(ids, &DataType::Int64))
+                .transpose()?;
+            let ids = ids
+                .as_ref()
+                .map(|ids| ids.as_any().downcast_ref::<Int64Array>().expect("Int64 id"));
+            for row in 0..batch.num_rows() {
+                rows.push((ids.map(|ids| ids.value(row)), part.value(row).to_bits()));
+            }
+        }
+        rows.sort();
+        Ok(rows)
+    }
+
+    /// `inf`, `-inf` and `NaN` partition values serialize to the same JSON (`null`), so the
+    /// per-file transform interning in `replay_files` must not let one file materialize
+    /// another file's value, on either the metadata-only or the Parquet scan path.
+    #[tokio::test]
+    async fn test_scans_keep_non_finite_double_partition_values_apart() -> TestResult {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("part", DataType::Float64, true),
+        ]));
+        let values = [
+            (1_i64, f64::INFINITY),
+            (2, f64::NEG_INFINITY),
+            (3, f64::NAN),
+        ];
+
+        let table_dir = tempfile::tempdir()?;
+        let table_uri = ensure_table_uri(table_dir.path().to_str().unwrap())?;
+        let table_schema: crate::kernel::StructType = schema.clone().try_into_kernel()?;
+        let mut table = DeltaTable::try_from_url(table_uri)
+            .await?
+            .create()
+            .with_save_mode(SaveMode::Ignore)
+            .with_columns(table_schema.fields().cloned())
+            .with_partition_columns(vec!["part".to_string()])
+            .await?;
+        for (id, value) in values {
+            let batch = RecordBatch::try_new(
+                schema.clone(),
+                vec![
+                    Arc::new(Int64Array::from(vec![id])),
+                    Arc::new(arrow_array::Float64Array::from(vec![value])),
+                ],
+            )?;
+            table = table
+                .write(vec![batch])
+                .with_save_mode(SaveMode::Append)
+                .await?;
+        }
+
+        let provider = table.table_provider().await?;
+        let session = Arc::new(create_session().into_inner());
+        let id_idx = provider.schema().index_of("id")?;
+        let part_idx = provider.schema().index_of("part")?;
+
+        let mut expected_parts = values
+            .iter()
+            .map(|(_, value)| (None, value.to_bits()))
+            .collect::<Vec<_>>();
+        expected_parts.sort();
+        let meta_scan = provider
+            .scan(&session.state(), Some(&vec![part_idx]), &[], None)
+            .await?;
+        assert!(
+            meta_scan.downcast_ref::<DeltaScanMetaExec>().is_some(),
+            "a partition-only projection should use the metadata-only scan"
+        );
+        assert_eq!(
+            collect_id_and_part_bits(meta_scan, &session).await?,
+            expected_parts
+        );
+
+        let mut expected_rows = values
+            .iter()
+            .map(|(id, value)| (Some(*id), value.to_bits()))
+            .collect::<Vec<_>>();
+        expected_rows.sort();
+        let parquet_scan = provider
+            .scan(&session.state(), Some(&vec![id_idx, part_idx]), &[], None)
+            .await?;
+        assert!(
+            parquet_scan.downcast_ref::<DeltaScanMetaExec>().is_none(),
+            "projecting a data column should read the Parquet files"
+        );
+        assert_eq!(
+            collect_id_and_part_bits(parquet_scan, &session).await?,
+            expected_rows
+        );
+
+        Ok(())
+    }
+
     #[tokio::test]
     async fn test_meta_only_count_on_partitioned_written_table_counts_rows_not_files() -> TestResult
     {
