@@ -20,6 +20,8 @@ pub(crate) struct LostResponseStore {
     inner: InMemory,
     /// When set, the next create-only put lands but reports `AlreadyExists`.
     pub(crate) lose_next_create: AtomicBool,
+    /// When set, the next read of an object whose response was lost fails with this error.
+    pub(crate) lost_object_read_error: Mutex<Option<object_store::Error>>,
     lost_responses: Mutex<Vec<Path>>,
 }
 
@@ -70,6 +72,11 @@ impl ObjectStore for LostResponseStore {
         location: &Path,
         options: GetOptions,
     ) -> object_store::Result<GetResult> {
+        if self.lost_responses.lock().unwrap().contains(location)
+            && let Some(error) = self.lost_object_read_error.lock().unwrap().take()
+        {
+            return Err(error);
+        }
         self.inner.get_opts(location, options).await
     }
 
