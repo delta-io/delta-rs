@@ -5,6 +5,10 @@ on:
     branches: [main, "rust-v*"]
   pull_request:
     branches: [main, "rust-v*", next, next/*]
+    paths:
+      - "crates/core/**"
+      - "**/*.rs"
+      - ".github/workflows/build.yml"
   merge_group:
 
 env:

@@ -6,6 +6,10 @@ on:
     branches: [main]
   pull_request:
     branches: [main, next, next/*]
+    paths:
+      - "crates/core/**"
+      - "python/**"
+      - ".github/workflows/python_build.yml"
 
 defaults:
   run:

@@ -1,0 +1,108 @@
+name: "Resolve required checks"
+description: "Map the files changed between two commits to the check-name regexes that must pass"
+
+inputs:
+  base_sha:
+    description: "Base commit of the pull request or merge group"
+    required: true
+  head_sha:
+    description: "Head commit of the pull request or merge group"
+    required: true
+
+outputs:
+  patterns:
+    description: "JSON list of check-name regexes to require"
+    value: ${{ steps.resolve.outputs.patterns }}
+
+runs:
+  using: "composite"
+
+  steps:
+    - id: resolve
+      shell: bash
+      env:
+        GH_TOKEN: ${{ github.token }}
+        REPOSITORY: ${{ github.repository }}
+        BASE_SHA: ${{ inputs.base_sha }}
+        HEAD_SHA: ${{ inputs.head_sha }}
+        # Path glob -> regexes of check names required when a changed file matches the glob.
+        # Every check listed here must be produced by a workflow whose triggers include the
+        # same glob, or the requirement will never be satisfied.
+        CONDITIONAL_PATH_WORKFLOW_PATTERNS: |
+          {
+            "crates/core/**": [
+              "^build \\(ubuntu-latest\\)$",
+              "^Unit Tests \\(ubuntu-latest\\)$",
+              "^aws-native-tls$",
+              "^Integration Tests \\(LakeFS v1\\.48\\)$",
+              "^cloud \\(aws\\)$",
+              "^cloud \\(azure\\)$",
+              "^cloud \\(gcp\\)$",
+              "^SemVer Compliance$",
+              "^test-minimal$",
+              "^Python Build \\(",
+              "^PySpark Integration Tests$",
+              "^Running with Python ",
+              "^Python Windows tests \\("
+            ],
+            "crates/aws/**": ["^cloud \\(aws\\)$"],
+            "crates/azure/**": ["^cloud \\(azure\\)$"],
+            "crates/gcp/**": ["^cloud \\(gcp\\)$"],
+            "python/**": [
+              "^test-minimal$",
+              "^Python Build \\(",
+              "^PySpark Integration Tests$",
+              "^Running with Python ",
+              "^Python Windows tests \\("
+            ],
+            "docs/**": ["^markdown-link-check$", "^lint$", "^build-deploy$"],
+            "**/*.rs": ["^check$"]
+          }
+      run: |
+        python3 - <<'PY' >> "$GITHUB_OUTPUT"
+        import json, os, re, subprocess, sys
+
+        def glob_to_regex(glob):
+            out, i = [], 0
+            while i < len(glob):
+                if glob.startswith("**/", i):
+                    out.append("(?:.*/)?")
+                    i += 3
+                elif glob.startswith("**", i):
+                    out.append(".*")
+                    i += 2
+                elif glob[i] == "*":
+                    out.append("[^/]*")
+                    i += 1
+                elif glob[i] == "?":
+                    out.append("[^/]")
+                    i += 1
+                else:
+                    out.append(re.escape(glob[i]))
+                    i += 1
+            return re.compile("^" + "".join(out) + "$")
+
+        compare = subprocess.run(
+            [
+                "gh", "api",
+                f"repos/{os.environ['REPOSITORY']}/compare/{os.environ['BASE_SHA']}...{os.environ['HEAD_SHA']}",
+                "--jq", "{count: (.files | length), files: [.files[].filename]}",
+            ],
+            check=True, capture_output=True, text=True,
+        ).stdout
+        changed = json.loads(compare)
+        # The compare API returns at most 300 files. Fail closed rather than
+        # silently dropping requirements for files that were not returned.
+        if changed["count"] >= 300:
+            sys.exit("compare returned 300 or more files; cannot resolve required checks safely")
+
+        mapping = json.loads(os.environ["CONDITIONAL_PATH_WORKFLOW_PATTERNS"])
+        required = []
+        for glob, patterns in mapping.items():
+            rx = glob_to_regex(glob)
+            if any(rx.match(name) for name in changed["files"]):
+                for pattern in patterns:
+                    if pattern not in required:
+                        required.append(pattern)
+        print("patterns=" + json.dumps(required))
+        PY

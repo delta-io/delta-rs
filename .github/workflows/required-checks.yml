@@ -3,105 +3,29 @@ on:
   merge_group:
 
 name: Required Checks
+
+# The rulesets require the required-checks-pr and required-checks-merge-group jobs.
+# Those jobs resolve which checks apply to the change and wait for them, so workflows
+# that produce checks can be limited to the paths they are needed for.
 jobs:
-  required-checks:
+  required-checks-pr:
+    if: github.event_name == 'pull_request'
     runs-on: ubuntu-latest
     permissions:
       checks: read
       contents: read
-    env:
-      # Path glob -> regexes of check names required when a changed file matches the glob.
-      # Regexes are anchored where possible so each matches exactly one check name.
-      # Every check listed here must be produced by a workflow that runs on the event,
-      # i.e. pull_request and merge_group, or the requirement will never be satisfied.
-      CONDITIONAL_PATH_WORKFLOW_PATTERNS: |
-        {
-          "crates/core/**": [
-            "^build \\(ubuntu-latest\\)$",
-            "^Unit Tests \\(ubuntu-latest\\)$",
-            "^aws-native-tls$",
-            "^Integration Tests \\(LakeFS v1\\.48\\)$",
-            "^cloud \\(aws\\)$",
-            "^cloud \\(azure\\)$",
-            "^cloud \\(gcp\\)$",
-            "^SemVer Compliance$",
-            "^test-minimal$",
-            "^Python Build \\(",
-            "^PySpark Integration Tests$",
-            "^Running with Python ",
-            "^Python Windows tests \\("
-          ],
-          "crates/aws/**": ["^cloud \\(aws\\)$"],
-          "crates/azure/**": ["^cloud \\(azure\\)$"],
-          "crates/gcp/**": ["^cloud \\(gcp\\)$"],
-          "python/**": [
-            "^test-minimal$",
-            "^Python Build \\(",
-            "^PySpark Integration Tests$",
-            "^Running with Python ",
-            "^Python Windows tests \\("
-          ],
-          "docs/**": ["^markdown-link-check$", "^lint$", "^build-deploy$"],
-          "**/*.rs": ["^check$"]
-        }
     steps:
-      # The action cannot evaluate path globs for merge_group events, so the
-      # requirements are resolved here for both events from the changed files.
+      # v6.0.2
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          persist-credentials: false
+
       - name: Resolve required checks from changed files
         id: required
-        env:
-          GH_TOKEN: ${{ github.token }}
-          REPOSITORY: ${{ github.repository }}
-          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha }}
-          HEAD_SHA: ${{ github.event.pull_request.head.sha || github.event.merge_group.head_sha }}
-        run: |
-          python3 - <<'PY' >> "$GITHUB_OUTPUT"
-          import json, os, re, subprocess, sys
-
-          def glob_to_regex(glob):
-              out, i = [], 0
-              while i < len(glob):
-                  if glob.startswith("**/", i):
-                      out.append("(?:.*/)?")
-                      i += 3
-                  elif glob.startswith("**", i):
-                      out.append(".*")
-                      i += 2
-                  elif glob[i] == "*":
-                      out.append("[^/]*")
-                      i += 1
-                  elif glob[i] == "?":
-                      out.append("[^/]")
-                      i += 1
-                  else:
-                      out.append(re.escape(glob[i]))
-                      i += 1
-              return re.compile("^" + "".join(out) + "$")
-
-          compare = subprocess.run(
-              [
-                  "gh", "api",
-                  f"repos/{os.environ['REPOSITORY']}/compare/{os.environ['BASE_SHA']}...{os.environ['HEAD_SHA']}",
-                  "--jq", "{count: (.files | length), files: [.files[].filename]}",
-              ],
-              check=True, capture_output=True, text=True,
-          ).stdout
-          changed = json.loads(compare)
-          # The compare API returns at most 300 files. Fail closed rather than
-          # silently dropping requirements for files that were not returned.
-          if changed["count"] >= 300:
-              sys.exit("compare returned 300 or more files; cannot resolve required checks safely")
-
-          mapping = json.loads(os.environ["CONDITIONAL_PATH_WORKFLOW_PATTERNS"])
-          required = []
-          for glob, patterns in mapping.items():
-              rx = glob_to_regex(glob)
-              if any(rx.match(name) for name in changed["files"]):
-                  for pattern in patterns:
-                      if pattern not in required:
-                          required.append(pattern)
-          print("patterns=" + json.dumps(required))
-          PY
+        uses: ./.github/actions/resolve-required-checks
+        with:
+          base_sha: ${{ github.event.pull_request.base.sha }}
+          head_sha: ${{ github.event.pull_request.head.sha }}
 
       # v1.3.2
       - name: Wait for required checks
@@ -112,4 +36,34 @@ jobs:
           initial_delay_seconds: 15
           poll_frequency_seconds: 30
           missing_required_retry_count: 3
-          target_sha: ${{ github.event.pull_request.head.sha || github.sha }}
+          target_sha: ${{ github.event.pull_request.head.sha }}
+
+  required-checks-merge-group:
+    if: github.event_name == 'merge_group'
+    runs-on: ubuntu-latest
+    permissions:
+      checks: read
+      contents: read
+    steps:
+      # v6.0.2
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          persist-credentials: false
+
+      - name: Resolve required checks from changed files
+        id: required
+        uses: ./.github/actions/resolve-required-checks
+        with:
+          base_sha: ${{ github.event.merge_group.base_sha }}
+          head_sha: ${{ github.event.merge_group.head_sha }}
+
+      # v1.3.2
+      - name: Wait for required checks
+        uses: RoryQ/required-checks@3ffb00310634d8b2c532446f0da034ea91ac3562
+        with:
+          required_workflow_patterns: ${{ steps.required.outputs.patterns }}
+          token: ${{ github.token }}
+          initial_delay_seconds: 15
+          poll_frequency_seconds: 30
+          missing_required_retry_count: 3
+          target_sha: ${{ github.sha }}
