@@ -3,13 +3,16 @@
 
 use std::collections::HashMap;
 
-use delta_kernel::schema::{ColumnMetadataKey, MetadataValue};
-use delta_kernel::table_features::{ColumnMappingMode, assign_column_mapping_metadata};
+use delta_kernel::schema::MetadataValue;
+use delta_kernel::table_features::ColumnMappingMode;
 use futures::TryStreamExt as _;
 use futures::future::BoxFuture;
 use serde_json::Value;
 
-use crate::errors::{ColumnMappingOperation, DeltaResult, DeltaTableError};
+use crate::errors::{DeltaResult, DeltaTableError};
+use crate::kernel::schema::column_mapping::{
+    COLUMN_MAPPING_MAX_COLUMN_ID, assign_missing_column_mapping, drop_column_mapping_metadata,
+};
 use crate::kernel::transaction::{CommitBuilder, CommitProperties, TableReference};
 use crate::kernel::{Action, DataType, MetadataExt, ProtocolExt as _, StructField, StructType};
 use crate::kernel::{ProtocolInner, new_metadata};
@@ -46,30 +49,6 @@ impl From<CreateError> for DeltaTableError {
             source: Box::new(err),
         }
     }
-}
-
-fn data_type_has_column_mapping_metadata(data_type: &DataType) -> bool {
-    match data_type {
-        DataType::Array(array) => data_type_has_column_mapping_metadata(array.element_type()),
-        DataType::Map(map) => {
-            data_type_has_column_mapping_metadata(map.key_type())
-                || data_type_has_column_mapping_metadata(map.value_type())
-        }
-        DataType::Struct(fields) | DataType::Variant(fields) | DataType::File(fields) => {
-            fields.fields().any(field_has_column_mapping_metadata)
-        }
-        DataType::Primitive(_) => false,
-    }
-}
-
-fn field_has_column_mapping_metadata(field: &StructField) -> bool {
-    field
-        .metadata()
-        .contains_key(ColumnMetadataKey::ColumnMappingId.as_ref())
-        || field
-            .metadata()
-            .contains_key(ColumnMetadataKey::ColumnMappingPhysicalName.as_ref())
-        || data_type_has_column_mapping_metadata(field.data_type())
 }
 
 /// Build an operation to create a new [DeltaTable]
@@ -276,6 +255,16 @@ impl CreateBuilder {
     pub(crate) async fn into_table_and_actions(
         self,
     ) -> DeltaResult<(DeltaTable, Vec<Action>, DeltaOperation)> {
+        self.plan(None)
+    }
+
+    /// Plans the create actions. `replaced_max_column_id` is the
+    /// `delta.columnMapping.maxColumnId` of the table this create replaces, so that the column
+    /// ids of the new table continue from it.
+    fn plan(
+        self,
+        replaced_max_column_id: Option<i64>,
+    ) -> DeltaResult<(DeltaTable, Vec<Action>, DeltaOperation)> {
         if self
             .actions
             .iter()
@@ -285,12 +274,6 @@ impl CreateBuilder {
         }
         if self.columns.is_empty() {
             return Err(CreateError::MissingSchema.into());
-        }
-        if self.columns.iter().any(field_has_column_mapping_metadata) {
-            return Err(DeltaTableError::unsupported_column_mapping(
-                ColumnMappingOperation::Write,
-                "CREATE TABLE with column mapping metadata",
-            ));
         }
 
         let (storage_url, table) = if let Some(log_store) = self.log_store {
@@ -332,7 +315,9 @@ impl CreateBuilder {
             .apply_column_metadata_to_protocol(&schema)?
             .move_table_properties_into_features(&configuration);
 
-        // Column mapping: when creating a column-mapped table, assign a physical name + id to every (nested) field, record the high-water mark
+        // A column-mapped table keeps the annotations the schema already carries and assigns a
+        // column id and physical name to every other field. Without column mapping the
+        // annotations mean nothing, so they are dropped.
         let column_mapping_mode = match configuration.get(TableProperty::ColumnMappingMode.as_ref())
         {
             Some(mode) => mode.parse::<ColumnMappingMode>().map_err(|_| {
@@ -340,21 +325,16 @@ impl CreateBuilder {
             })?,
             None => ColumnMappingMode::None,
         };
-        let schema = if matches!(
-            column_mapping_mode,
-            ColumnMappingMode::Name | ColumnMappingMode::Id
-        ) {
-            // The guard above (field_has_column_mapping_metadata) rejects schemas that carry any
-            // pre-existing CM annotations, so there are no existing ids to scan — start from 0.
-            let mut max_id: i64 = 0;
-            let mapped = assign_column_mapping_metadata(&schema, &mut max_id, false)?;
-            configuration.insert(
-                "delta.columnMapping.maxColumnId".to_string(),
-                max_id.to_string(),
-            );
-            mapped
+        let schema = if column_mapping_mode == ColumnMappingMode::None {
+            drop_column_mapping_metadata(&schema)
         } else {
-            schema
+            let (mapped, max_id) = assign_missing_column_mapping(
+                &schema,
+                replaced_max_column_id,
+                column_mapping_mode,
+            )?;
+            configuration.insert(COLUMN_MAPPING_MAX_COLUMN_ID.to_string(), max_id.to_string());
+            mapped
         };
 
         validate_format_options(&self.format_options)?;
@@ -398,7 +378,8 @@ impl std::future::IntoFuture for CreateBuilder {
         let this = self;
         Box::pin(async move {
             let mode = &this.mode;
-            let (mut table, mut actions, operation) = this.clone().into_table_and_actions().await?;
+            let (mut table, mut actions, mut operation) =
+                this.clone().into_table_and_actions().await?;
 
             let table_state = if table.log_store.is_delta_table_location().await? {
                 match mode {
@@ -410,15 +391,24 @@ impl std::future::IntoFuture for CreateBuilder {
                     }
                     SaveMode::Overwrite => {
                         table.load().await?;
+                        let replaced_max_column_id = table
+                            .state()?
+                            .snapshot()
+                            .table_configuration()
+                            .table_properties()
+                            .column_mapping_max_column_id;
+                        if replaced_max_column_id.is_some() {
+                            (_, actions, operation) = this.clone().plan(replaced_max_column_id)?;
+                        }
                         let remove_actions = table
-                            .snapshot()?
+                            .state()?
                             .snapshot()
                             .file_views(&table.log_store(), None)
                             .map_ok(|p| p.remove_action(true).into())
                             .try_collect::<Vec<_>>()
                             .await?;
                         actions.extend(remove_actions);
-                        Some(table.snapshot()?)
+                        Some(table.state()?)
                     }
                 }
             } else {
@@ -467,7 +457,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(table.version(), Some(0));
-        assert_eq!(table.snapshot().unwrap().schema().as_ref(), &table_schema)
+        assert_eq!(table.state().unwrap().schema().as_ref(), &table_schema)
     }
 
     #[tokio::test]
@@ -491,7 +481,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(table.version(), Some(0));
-        assert_eq!(table.snapshot().unwrap().schema().as_ref(), &table_schema)
+        assert_eq!(table.state().unwrap().schema().as_ref(), &table_schema)
     }
 
     #[tokio::test]
@@ -518,7 +508,7 @@ mod tests {
             .with_columns(schema.fields().cloned())
             .await
             .unwrap();
-        let snapshot = table.snapshot().unwrap();
+        let snapshot = table.state().unwrap();
         assert_eq!(snapshot.version(), 0);
         assert_eq!(
             snapshot.protocol().min_reader_version(),
@@ -544,7 +534,7 @@ mod tests {
             .with_actions(vec![Action::Protocol(protocol)])
             .await
             .unwrap();
-        let snapshot = table.snapshot().unwrap();
+        let snapshot = table.state().unwrap();
         assert_eq!(snapshot.protocol().min_reader_version(), 1);
         assert_eq!(snapshot.protocol().min_writer_version(), 2);
 
@@ -555,7 +545,7 @@ mod tests {
             .await
             .unwrap();
         let append = table
-            .snapshot()
+            .state()
             .unwrap()
             .metadata()
             .configuration()
@@ -582,7 +572,7 @@ mod tests {
             .with_configuration(vec![("delta.minWriterVersion", Some("7"))])
             .await
             .expect("Failed to create the table correctly");
-        let snapshot = table.snapshot().unwrap();
+        let snapshot = table.state().unwrap();
         let protocol = snapshot.protocol();
 
         assert_eq!(
@@ -603,7 +593,7 @@ mod tests {
             )])
             .with_configuration_property(TableProperty::EnableDeletionVectors, Some("true"))
             .await?;
-        let snapshot = table.snapshot().unwrap();
+        let snapshot = table.state().unwrap();
         let protocol = snapshot.protocol();
         assert_eq!(
             protocol.min_writer_version(),
@@ -635,7 +625,7 @@ mod tests {
             .await
             .unwrap();
 
-        let snapshot = table.snapshot().unwrap();
+        let snapshot = table.state().unwrap();
         let protocol = snapshot.protocol();
 
         // Assert that writer protocol version is automatically set to 7 for variant types
@@ -686,7 +676,7 @@ mod tests {
             .await
             .unwrap();
 
-        let protocol = table.snapshot().unwrap().protocol();
+        let protocol = table.state().unwrap().protocol();
         assert_eq!(protocol.min_reader_version(), 3);
         assert_eq!(protocol.min_writer_version(), 7);
         assert!(
@@ -718,7 +708,7 @@ mod tests {
                 .await
                 .unwrap();
             assert_eq!(table.version(), Some(0));
-            let first_id = table.snapshot().unwrap().metadata().id().to_string();
+            let first_id = table.state().unwrap().metadata().id().to_string();
 
             let log_store = table.log_store;
 
@@ -737,7 +727,7 @@ mod tests {
                 .with_save_mode(SaveMode::Ignore)
                 .await
                 .unwrap();
-            assert_eq!(table.snapshot().unwrap().metadata().id(), first_id);
+            assert_eq!(table.state().unwrap().metadata().id(), first_id);
 
             // Check table is overwritten
             let table = CreateBuilder::new()
@@ -746,7 +736,7 @@ mod tests {
                 .with_save_mode(SaveMode::Overwrite)
                 .await
                 .unwrap();
-            assert_ne!(table.snapshot().unwrap().metadata().id(), first_id)
+            assert_ne!(table.state().unwrap().metadata().id(), first_id)
         }
 
         #[tokio::test]
@@ -758,9 +748,12 @@ mod tests {
                 .with_save_mode(SaveMode::ErrorIfExists)
                 .await
                 .unwrap();
-            let state = table.snapshot().unwrap();
+            let state = table.state().unwrap();
             assert_eq!(state.version(), 0);
-            assert_eq!(state.log_data().num_files(), 1);
+            assert_eq!(
+                table.eager_snapshot().await.unwrap().log_data().num_files(),
+                1
+            );
 
             let mut table = table
                 .create()
@@ -769,10 +762,13 @@ mod tests {
                 .await
                 .unwrap();
             table.load().await.unwrap();
-            let state = table.snapshot().unwrap();
+            let state = table.state().unwrap();
             assert_eq!(state.version(), 1);
             // Checks if files got removed after overwrite
-            assert_eq!(state.log_data().num_files(), 0);
+            assert_eq!(
+                table.eager_snapshot().await.unwrap().log_data().num_files(),
+                0
+            );
         }
 
         #[tokio::test]
@@ -784,9 +780,12 @@ mod tests {
                 .with_save_mode(SaveMode::ErrorIfExists)
                 .await
                 .unwrap();
-            let state = table.snapshot().unwrap();
+            let state = table.state().unwrap();
             assert_eq!(state.version(), 0);
-            assert_eq!(state.log_data().num_files(), 1);
+            assert_eq!(
+                table.eager_snapshot().await.unwrap().log_data().num_files(),
+                1
+            );
 
             let mut table = table
                 .create()
@@ -796,10 +795,13 @@ mod tests {
                 .await
                 .unwrap();
             table.load().await.unwrap();
-            let state = table.snapshot().unwrap();
+            let state = table.state().unwrap();
             assert_eq!(state.version(), 1);
             // Checks if files got removed after overwrite
-            assert_eq!(state.log_data().num_files(), 0);
+            assert_eq!(
+                table.eager_snapshot().await.unwrap().log_data().num_files(),
+                0
+            );
         }
 
         #[tokio::test]
@@ -808,7 +810,7 @@ mod tests {
             let table = DeltaTable::new_in_memory()
                 .write(vec![batch.clone()])
                 .await?;
-            let stale_snapshot = table.snapshot()?.clone();
+            let stale_snapshot = table.state()?.clone();
             let (_, actions, operation) = table
                 .create()
                 .with_columns(get_delta_schema().fields().cloned())
@@ -838,7 +840,7 @@ mod tests {
             );
             table.update_state().await?;
             assert_eq!(table.version(), Some(1));
-            assert_eq!(table.snapshot()?.log_data().num_files(), 2);
+            assert_eq!(table.eager_snapshot().await?.log_data().num_files(), 2);
             Ok(())
         }
 
@@ -870,7 +872,7 @@ mod tests {
             // Ensure the non-Delta key was set correctly
             let value = table
                 .unwrap()
-                .snapshot()
+                .state()
                 .unwrap()
                 .metadata()
                 .configuration()
@@ -900,5 +902,98 @@ mod tests {
                 .await;
             assert!(result.is_err(), "expected {key}={value} to be rejected");
         }
+    }
+
+    /// A column-mapped table keeps the column mapping annotations of the given schema and fills
+    /// in the fields without them. A table without column mapping drops them.
+    #[tokio::test]
+    async fn test_create_with_column_mapping_annotations() -> DeltaResult<()> {
+        let columns = [
+            crate::test_utils::column_mapping_test_field("id", "col-id", 7),
+            StructField::nullable("name", DataType::STRING),
+        ];
+
+        let table = DeltaTable::new_in_memory()
+            .create()
+            .with_columns(columns.clone())
+            .with_configuration([("delta.columnMapping.mode", Some("name"))])
+            .await?;
+        let snapshot = table.state()?;
+        let schema = snapshot.schema();
+        assert_eq!(schema.field("id"), Some(&columns[0]));
+        assert_eq!(
+            schema
+                .field("name")
+                .and_then(StructField::column_mapping_id),
+            Some(8)
+        );
+        assert_eq!(
+            snapshot
+                .metadata()
+                .configuration()
+                .get("delta.columnMapping.maxColumnId")
+                .map(String::as_str),
+            Some("8")
+        );
+
+        let table = DeltaTable::new_in_memory()
+            .create()
+            .with_columns(columns)
+            .await?;
+        let schema = table.state()?.schema();
+        assert_eq!(
+            schema.field("id"),
+            Some(&StructField::nullable("id", DataType::INTEGER))
+        );
+
+        Ok(())
+    }
+
+    /// Replacing a column-mapped table continues its column ids instead of starting over.
+    #[tokio::test]
+    async fn test_create_overwrite_continues_column_ids() -> DeltaResult<()> {
+        let table = DeltaTable::new_in_memory()
+            .create()
+            .with_columns([
+                StructField::nullable("a", DataType::INTEGER),
+                StructField::nullable("b", DataType::INTEGER),
+            ])
+            .with_configuration([("delta.columnMapping.mode", Some("name"))])
+            .await?;
+        assert_eq!(
+            table
+                .state()?
+                .metadata()
+                .configuration()
+                .get("delta.columnMapping.maxColumnId")
+                .map(String::as_str),
+            Some("2")
+        );
+
+        let table = table
+            .create()
+            .with_columns([StructField::nullable("c", DataType::INTEGER)])
+            .with_configuration([("delta.columnMapping.mode", Some("name"))])
+            .with_save_mode(SaveMode::Overwrite)
+            .await?;
+
+        let snapshot = table.state()?;
+        assert_eq!(
+            snapshot
+                .schema()
+                .field("c")
+                .and_then(StructField::column_mapping_id),
+            Some(3)
+        );
+        assert_eq!(
+            snapshot
+                .metadata()
+                .configuration()
+                .get("delta.columnMapping.maxColumnId")
+                .map(String::as_str),
+            Some("3")
+        );
+
+        Ok(())
     }
 }

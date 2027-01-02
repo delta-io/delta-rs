@@ -13,8 +13,8 @@ rust-version.workspace = true
 
 [dependencies]
 deltalake-core = { version = "2.0", path = "../core", default-features = false }
-object_store_opendal = { version = "0.60", default-features = false }
-opendal = { version = "0.59", default-features = false, features = ["executors-tokio"] }
+object_store_opendal = { version = "0.61", default-features = false }
+opendal = { version = "0.60", default-features = false, features = ["executors-tokio"] }
 object_store = { workspace = true }
 async-trait = { workspace = true }
 bytes = { workspace = true }
@@ -29,8 +29,8 @@ arrow-schema = { workspace = true }
 
 [features]
 default = ["rustls", "opendal-fs", "opendal-memory"]
-native-tls = ["deltalake-core/native-tls", "rustls"]
-rustls = ["deltalake-core/rustls", "opendal/reqwest-rustls-tls"]
+native-tls = ["deltalake-core/native-tls", "opendal/http-transport-reqwest-native-tls"]
+rustls = ["deltalake-core/rustls", "opendal/http-transport-reqwest-rustls"]
 # Per-service OpenDAL backends. The lightweight local services (`opendal-fs`,
 # `opendal-memory`) are on by default; cloud backends are opt-in. Enabling a
 # service auto-registers its scheme via `register_handlers`.

@@ -162,7 +162,7 @@ fn fetch_readings() -> Vec<WeatherRecord> {
  */
 fn convert_to_batch(table: &DeltaTable, records: &Vec<WeatherRecord>) -> RecordBatch {
     let metadata = table
-        .snapshot()
+        .state()
         .expect("Failed to get snapshot for the table")
         .metadata();
     let arrow_schema: deltalake::arrow::datatypes::Schema =

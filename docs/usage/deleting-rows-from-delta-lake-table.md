@@ -59,4 +59,4 @@ deletes report `Some(count)`. Metadata only full file deletes also report
 `Some(count)` when this library can derive it from file metadata, and `None`
 when the exact count is unavailable without scanning data files.
 
-Read more in the [API docs](https://delta-io.github.io/delta-rs/api/delta_table/#deltalake.DeltaTable.delete)
+Read more in the [API docs](https://delta-io.github.io/delta-rs/latest/api/delta_table/#deltalake.DeltaTable.delete)

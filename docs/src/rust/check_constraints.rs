@@ -18,7 +18,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // --8<-- [start:add_data]
     let mut table = deltalake::open_table(delta_path).await?;
-    let schema = table.snapshot()?.snapshot().arrow_schema();
+    let schema = table.state()?.snapshot().arrow_schema();
     let invalid_values: Vec<Arc<dyn Array>> = vec![
         Arc::new(Int32Array::from(vec![-10]))
     ];

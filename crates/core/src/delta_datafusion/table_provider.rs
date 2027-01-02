@@ -140,7 +140,7 @@ impl DeltaScanConfigBuilder {
     }
 
     /// Build a DeltaScanConfig and ensure no column name conflicts occur during downstream processing
-    pub fn build(&self, snapshot: &EagerSnapshot) -> DeltaResult<DeltaScanConfig> {
+    pub fn build(&self, snapshot: &Snapshot) -> DeltaResult<DeltaScanConfig> {
         let file_column_name = if self.include_file_column {
             Some(resolve_file_column_name(
                 snapshot.input_schema().as_ref(),
@@ -251,6 +251,7 @@ pub struct TableProviderBuilder {
     /// Predicates used only for file skipping in kernel log replay
     file_skipping_predicates: Option<Vec<Expr>>,
     file_selection: Option<next::FileSelection>,
+    adds: Option<Vec<Add>>,
     runtime_file_filter: Option<next::RuntimeFileFilter>,
 }
 
@@ -265,6 +266,7 @@ impl fmt::Debug for TableProviderBuilder {
             .field("table_version", &self.table_version)
             .field("file_skipping_predicates", &self.file_skipping_predicates)
             .field("file_selection", &self.file_selection)
+            .field("adds", &self.adds.as_ref().map(Vec::len))
             .field("runtime_file_filter", &self.runtime_file_filter)
             .finish()
     }
@@ -287,6 +289,7 @@ impl TableProviderBuilder {
             table_version: None,
             file_skipping_predicates: None,
             file_selection: None,
+            adds: None,
             runtime_file_filter: None,
         }
     }
@@ -364,21 +367,27 @@ impl TableProviderBuilder {
         self
     }
 
-    /// Restrict reads to Add action paths. File metadata comes from the selected snapshot.
-    pub fn with_adds(self, adds: impl IntoIterator<Item = Add>) -> Self {
-        self.with_file_selection(next::FileSelection::from_adds(adds))
+    /// [Select files][Self::with_file_selection] from Add actions.
+    /// File metadata comes from the selected snapshot.
+    pub fn with_adds(mut self, adds: impl IntoIterator<Item = Add>) -> Self {
+        self.file_selection = None;
+        self.adds = Some(adds.into_iter().collect());
+        self
     }
 
-    /// Restrict reads to file paths.
+    /// [Select files][Self::with_file_selection] by path.
     pub fn with_file_paths(self, paths: impl IntoIterator<Item = impl Into<String>>) -> Self {
         self.with_file_selection(next::FileSelection::from_file_paths(paths))
     }
 
-    /// Restrict reads to a file selection resolved against the selected snapshot.
+    /// Select files to read from the snapshot.
     ///
-    /// Path validation runs during scan or deletion vector planning. Malformed paths, paths
-    /// outside the table root, and missing selected files are reported there.
+    /// Scan and deletion vector planning validate paths and apply the missing file policy.
+    ///
+    /// `INSERT OVERWRITE` rejects a selection even if it's empty or lists all active files.
+    /// You can still append with a runtime log store.
     pub fn with_file_selection(mut self, selection: next::FileSelection) -> Self {
+        self.adds = None;
         self.file_selection = Some(selection);
         self
     }
@@ -394,6 +403,7 @@ impl TableProviderBuilder {
             table_version,
             file_skipping_predicates,
             file_selection,
+            adds,
             runtime_file_filter,
         } = self;
 
@@ -458,6 +468,9 @@ impl TableProviderBuilder {
         if let Some(selection) = file_selection {
             provider = provider.with_file_selection(selection);
         }
+        if let Some(adds) = adds {
+            provider = provider.with_adds(adds);
+        }
 
         if let Some(filter) = runtime_file_filter {
             provider = provider.with_runtime_file_filter(filter);
@@ -483,8 +496,8 @@ impl DeltaTable {
     /// See [`TableProviderBuilder`] for options when building the provider.
     pub fn table_provider(&self) -> TableProviderBuilder {
         let mut builder = TableProviderBuilder::new().with_log_store(self.log_store());
-        if let Ok(state) = self.snapshot() {
-            builder = builder.with_snapshot(state.snapshot().snapshot().clone());
+        if let Ok(state) = self.state() {
+            builder = builder.with_snapshot(state.snapshot().clone());
         }
         builder
     }
@@ -943,7 +956,7 @@ mod tests {
     #[tokio::test]
     async fn test_builder_allows_matching_snapshot_and_log_store_root() {
         let table = create_in_memory_id_table().await.unwrap();
-        let snapshot = table.snapshot().unwrap().snapshot().snapshot().clone();
+        let snapshot = table.state().unwrap().snapshot().clone();
         let log_store = table.log_store();
 
         let provider = next::DeltaScan::builder()
@@ -976,7 +989,7 @@ mod tests {
             .with_columns(schema.fields().cloned())
             .await
             .unwrap();
-        let snapshot = table_one.snapshot().unwrap().snapshot().snapshot().clone();
+        let snapshot = table_one.state().unwrap().snapshot().clone();
 
         let two_url = Url::parse("memory:///same-root?log-token").unwrap();
         let two_store =
@@ -1013,7 +1026,7 @@ mod tests {
             .with_columns(schema.fields().cloned())
             .await
             .unwrap();
-        let snapshot = table_one.snapshot().unwrap().snapshot().snapshot().clone();
+        let snapshot = table_one.state().unwrap().snapshot().clone();
 
         let two_url = Url::parse("memory:///different-root?log-token").unwrap();
         let two_store =

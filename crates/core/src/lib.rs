@@ -119,7 +119,7 @@ pub use self::schema::partitions::*;
 pub use self::schema::*;
 pub use self::table::builder::{DeltaTableBuilder, DeltaVersion, ensure_table_uri};
 pub use self::table::config::TableProperty;
-pub use self::table::{BlindDeltaTable, DeltaTable};
+pub use self::table::{BlindCommitOptions, BlindDeltaTable, DeltaTable};
 pub use object_store::{Error as ObjectStoreError, ObjectMeta, ObjectStore, path::Path};
 
 pub use protocol::checkpoints;
@@ -235,7 +235,7 @@ mod tests {
             .unwrap();
         let table_url = url::Url::from_directory_path(table_path).unwrap();
         let table = crate::open_table(table_url).await.unwrap();
-        let snapshot = table.snapshot().unwrap();
+        let snapshot = table.state().unwrap();
         assert_eq!(snapshot.version(), 3);
         assert_eq!(snapshot.protocol().min_writer_version(), 2);
         assert_eq!(snapshot.protocol().min_reader_version(), 1);
@@ -248,7 +248,7 @@ mod tests {
             ]
         );
         let tombstones = table
-            .snapshot()
+            .state()
             .unwrap()
             .all_tombstones(&table.log_store())
             .try_collect::<Vec<_>>()
@@ -285,11 +285,11 @@ mod tests {
 
         assert_eq!(
             file_paths_from(
-                table_newest_version.snapshot()?,
+                table_newest_version.state()?,
                 &table_newest_version.log_store()
             )
             .await?,
-            file_paths_from(table_to_update.snapshot()?, &table_to_update.log_store()).await?
+            file_paths_from(table_to_update.state()?, &table_to_update.log_store()).await?
         );
         Ok(())
     }
@@ -303,7 +303,7 @@ mod tests {
         let mut table = crate::open_table_with_version(table_url.clone(), 0)
             .await
             .unwrap();
-        let snapshot = table.snapshot().unwrap();
+        let snapshot = table.state().unwrap();
         assert_eq!(snapshot.version(), 0);
         assert_eq!(snapshot.protocol().min_writer_version(), 2);
         assert_eq!(snapshot.protocol().min_reader_version(), 1);
@@ -318,7 +318,7 @@ mod tests {
         table = crate::open_table_with_version(table_url.clone(), 2)
             .await
             .unwrap();
-        let snapshot = table.snapshot().unwrap();
+        let snapshot = table.state().unwrap();
         assert_eq!(snapshot.version(), 2);
         assert_eq!(snapshot.protocol().min_writer_version(), 2);
         assert_eq!(snapshot.protocol().min_reader_version(), 1);
@@ -331,7 +331,7 @@ mod tests {
         );
 
         table = crate::open_table_with_version(table_url, 3).await.unwrap();
-        let snapshot = table.snapshot().unwrap();
+        let snapshot = table.state().unwrap();
         assert_eq!(snapshot.version(), 3);
         assert_eq!(snapshot.protocol().min_writer_version(), 2);
         assert_eq!(snapshot.protocol().min_reader_version(), 1);
@@ -353,7 +353,7 @@ mod tests {
             .unwrap();
         let table_url = url::Url::from_directory_path(table_path).unwrap();
         let table = crate::open_table(table_url).await.unwrap();
-        let snapshot = table.snapshot().unwrap();
+        let snapshot = table.state().unwrap();
         assert_eq!(snapshot.version(), 1);
         assert_eq!(snapshot.protocol().min_writer_version(), 2);
         assert_eq!(snapshot.protocol().min_reader_version(), 1);
@@ -364,9 +364,17 @@ mod tests {
                 "part-00000-c9b90f86-73e6-46c8-93ba-ff6bfaf892a1-c000.snappy.parquet",
             ]
         );
-        assert_eq!(table.snapshot().unwrap().log_data().num_files(), 2);
+        assert_eq!(
+            table.eager_snapshot().await.unwrap().log_data().num_files(),
+            2
+        );
 
-        let stats = table.snapshot().unwrap().add_actions_table(true).unwrap();
+        let stats = table
+            .eager_snapshot()
+            .await
+            .unwrap()
+            .add_actions_table(true)
+            .unwrap();
 
         let num_records = stats.column_by_name("num_records").unwrap();
         let num_records = num_records
@@ -384,7 +392,7 @@ mod tests {
         null_counts.values().iter().for_each(|x| assert_eq!(*x, 0));
 
         let tombstones = table
-            .snapshot()
+            .state()
             .unwrap()
             .all_tombstones(&table.log_store())
             .try_collect::<Vec<_>>()
@@ -406,7 +414,7 @@ mod tests {
             .unwrap();
         let table_url = url::Url::from_directory_path(table_path).unwrap();
         let mut table = crate::open_table(table_url).await.unwrap();
-        let snapshot = table.snapshot().unwrap();
+        let snapshot = table.state().unwrap();
         assert_eq!(snapshot.version(), 1);
         assert_eq!(snapshot.protocol().min_writer_version(), 2);
         assert_eq!(snapshot.protocol().min_reader_version(), 1);
@@ -418,7 +426,7 @@ mod tests {
             ]
         );
         table.load_version(0).await.unwrap();
-        let snapshot = table.snapshot().unwrap();
+        let snapshot = table.state().unwrap();
         assert_eq!(snapshot.version(), 0);
         assert_eq!(snapshot.protocol().min_writer_version(), 2);
         assert_eq!(snapshot.protocol().min_reader_version(), 1);
@@ -571,7 +579,7 @@ mod tests {
         /* All of this is bad
          * TODO: determine whether this test makes sense for delta-rs to have any more
         assert_eq!(
-            file_paths_from(table.snapshot().unwrap(), &table.log_store()).await.unwrap(),
+            file_paths_from(table.state().unwrap(), &table.log_store()).await.unwrap(),
             vec![
                 "x=A-A/part-00007-b350e235-2832-45df-9918-6cab4f7578f7.c000.snappy.parquet",
                 "x=B B/part-00015-e9abbc6f-85e9-457b-be8e-e9f5b8a22890.c000.snappy.parquet",
@@ -709,7 +717,7 @@ mod tests {
         let table = crate::open_table(table_url).await.unwrap();
         assert_eq!(table.version(), Some(2));
         assert_eq!(
-            file_paths_from(table.snapshot().unwrap(), &table.log_store())
+            file_paths_from(table.state().unwrap(), &table.log_store())
                 .await
                 .unwrap(),
             vec!["part-00000-7444aec4-710a-4a4c-8abe-3323499043e9.c000.snappy.parquet"]

@@ -14,6 +14,7 @@
 
 use std::collections::HashMap;
 use std::fmt::Debug;
+use std::sync::Arc;
 use std::time::SystemTime;
 use std::time::UNIX_EPOCH;
 
@@ -28,8 +29,8 @@ use url::{ParseError, Url};
 use crate::DeltaTable;
 use crate::errors::{DeltaResult, DeltaTableError};
 use crate::kernel::transaction::{CommitBuilder, CommitProperties};
-use crate::kernel::{Action, Add, Remove};
-use crate::kernel::{ActiveAddOptions, AddStatsPolicy, EagerSnapshot, Snapshot, resolve_snapshot};
+use crate::kernel::{Action, LogicalFileView, Remove};
+use crate::kernel::{ActiveAddOptions, AddStatsPolicy, Snapshot, resolve_snapshot};
 use crate::logstore::LogStoreRef;
 use crate::logstore::with_operation;
 use crate::protocol::DeltaOperation;
@@ -39,7 +40,7 @@ use crate::table::state::DeltaTableState;
 /// See this module's documentation for more information
 pub struct FileSystemCheckBuilder {
     /// A snapshot of the to-be-checked table's state
-    snapshot: Option<EagerSnapshot>,
+    snapshot: Option<Arc<Snapshot>>,
     /// Delta object store for handling data files
     log_store: LogStoreRef,
     /// Don't remove actions to the table log. Just determine which files can be removed
@@ -63,7 +64,7 @@ pub struct FileSystemCheckMetrics {
 
 struct FileSystemCheckPlan {
     /// Files that no longer exists in undlying ObjectStore but have active add actions
-    pub files_to_remove: Vec<Add>,
+    pub files_to_remove: HashMap<String, LogicalFileView>,
 }
 
 // Custom serialization function that serializes metric details as a string
@@ -97,7 +98,7 @@ fn is_absolute_path(path: &str) -> DeltaResult<bool> {
 
 impl FileSystemCheckBuilder {
     /// Create a new [`FileSystemCheckBuilder`]
-    pub(crate) fn new(log_store: LogStoreRef, snapshot: Option<EagerSnapshot>) -> Self {
+    pub(crate) fn new(log_store: LogStoreRef, snapshot: Option<Arc<Snapshot>>) -> Self {
         FileSystemCheckBuilder {
             snapshot,
             log_store,
@@ -119,26 +120,23 @@ impl FileSystemCheckBuilder {
     }
 
     async fn create_fsck_plan(&self, snapshot: &Snapshot) -> DeltaResult<FileSystemCheckPlan> {
-        let mut files_relative: HashMap<String, Add> = HashMap::new();
+        let mut files_relative = HashMap::new();
         let log_store = self.log_store.clone();
-        let mut file_stream = snapshot
-            .active_adds(
-                log_store.as_ref(),
-                ActiveAddOptions {
-                    predicate: None,
-                    stats: AddStatsPolicy::None,
-                },
-            )
-            .map_ok(|f| f.to_add());
-        while let Some(active) = file_stream.next().await {
-            let active = active?;
-            if is_absolute_path(&active.path)? {
+        let mut file_stream = snapshot.active_adds(
+            log_store.as_ref(),
+            ActiveAddOptions {
+                predicate: None,
+                stats: AddStatsPolicy::None,
+            },
+        );
+        while let Some(active) = file_stream.try_next().await? {
+            let path = active.path();
+            if is_absolute_path(&path)? {
                 return Err(DeltaTableError::Generic(
                     "Filesystem check does not support absolute paths".to_string(),
                 ));
-            } else {
-                files_relative.insert(active.path.clone(), active);
             }
+            files_relative.insert(path.into_owned(), active);
         }
 
         let object_store = log_store.object_store();
@@ -161,12 +159,9 @@ impl FileSystemCheckBuilder {
             "filesystem check listing completed"
         );
 
-        let files_to_remove: Vec<Add> = files_relative
-            .into_values()
-            .map(|file| file.to_owned())
-            .collect();
-
-        Ok(FileSystemCheckPlan { files_to_remove })
+        Ok(FileSystemCheckPlan {
+            files_to_remove: files_relative,
+        })
     }
 }
 
@@ -174,16 +169,17 @@ impl FileSystemCheckPlan {
     pub async fn execute(
         self,
         log_store: LogStoreRef,
-        snapshot: &EagerSnapshot,
+        snapshot: &Snapshot,
         mut commit_properties: CommitProperties,
     ) -> DeltaResult<FileSystemCheckMetrics> {
         let mut actions = Vec::with_capacity(self.files_to_remove.len());
         let mut removed_file_paths = Vec::with_capacity(self.files_to_remove.len());
 
-        for file in self.files_to_remove {
+        for (path, file) in self.files_to_remove {
+            let file = file.to_add();
             let deletion_time = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
             let deletion_time = deletion_time.as_millis() as i64;
-            removed_file_paths.push(file.path.clone());
+            removed_file_paths.push(path);
             actions.push(Action::Remove(Remove {
                 path: file.path,
                 deletion_timestamp: Some(deletion_time),
@@ -233,12 +229,12 @@ impl std::future::IntoFuture for FileSystemCheckBuilder {
         Box::pin(async move {
             let snapshot = resolve_snapshot(&this.log_store, this.snapshot.clone(), None).await?;
 
-            let plan = this.create_fsck_plan(snapshot.snapshot()).await?;
+            let plan = this.create_fsck_plan(&snapshot).await?;
             if this.dry_run {
                 return Ok((
                     DeltaTable::new_with_state(this.log_store, DeltaTableState::new(snapshot)),
                     FileSystemCheckMetrics {
-                        files_removed: plan.files_to_remove.into_iter().map(|f| f.path).collect(),
+                        files_removed: plan.files_to_remove.into_keys().collect(),
                         dry_run: true,
                     },
                 ));
@@ -277,7 +273,7 @@ mod tests {
     use super::*;
     use crate::TableProperty;
     use crate::kernel::{
-        DataType, DeletionVectorDescriptor, PrimitiveType, Snapshot, StorageType, StructField,
+        Add, DataType, DeletionVectorDescriptor, PrimitiveType, Snapshot, StorageType, StructField,
     };
 
     async fn metadata_rich_missing_file_table() -> DeltaResult<(DeltaTable, Add)> {
@@ -324,7 +320,7 @@ mod tests {
             .with_configuration_property(TableProperty::EnableDeletionVectors, Some("true"))
             .with_actions([Action::Add(source_add.clone())])
             .await?;
-        let snapshot = table.snapshot().unwrap();
+        let snapshot = table.state().unwrap();
         let protocol = snapshot.protocol();
         assert_eq!(
             protocol.min_writer_version(),
@@ -348,9 +344,27 @@ mod tests {
             .expect("Failed to run filesystem check");
 
         assert_eq!(metrics.files_removed, vec![source_add.path]);
+        let version = table.state()?.version();
+        let commit = log_store
+            .read_commit_entry(version)
+            .await?
+            .expect("expected the FSCK commit");
+        let remove = crate::logstore::get_actions(version, &commit)?
+            .into_iter()
+            .find_map(|action| match action {
+                Action::Remove(remove) => Some(remove),
+                _ => None,
+            })
+            .expect("expected a remove action");
+        assert_eq!(remove.tags, source_add.tags);
+        assert_eq!(remove.base_row_id, source_add.base_row_id);
+        assert_eq!(
+            remove.default_row_commit_version,
+            source_add.default_row_commit_version
+        );
+
         let active_files: Vec<_> = table
-            .snapshot()?
-            .snapshot()
+            .state()?
             .snapshot()
             .active_adds(
                 log_store.as_ref(),
@@ -397,7 +411,7 @@ mod tests {
     -> DeltaResult<()> {
         for &(physical_path, wire_path) in FSCK_PATH_CASES {
             let table = fsck_path_table(physical_path, wire_path).await?;
-            let version = table.snapshot()?.version();
+            let version = table.state()?.version();
             // Use parse to preserve literal percent signs in the object path.
             table
                 .object_store()
@@ -413,7 +427,7 @@ mod tests {
                 metrics.files_removed.is_empty(),
                 "{physical_path}: {metrics:?}"
             );
-            assert_eq!(table.snapshot()?.version(), version);
+            assert_eq!(table.state()?.version(), version);
         }
         Ok(())
     }
@@ -423,18 +437,18 @@ mod tests {
     {
         for &(physical_path, wire_path) in FSCK_PATH_CASES {
             let table = fsck_path_table(physical_path, wire_path).await?;
-            let version = table.snapshot()?.version();
+            let version = table.state()?.version();
             let log_store = table.log_store();
 
             let (table, metrics) = table.filesystem_check().with_dry_run(true).await?;
             assert!(metrics.dry_run);
             assert_eq!(metrics.files_removed, vec![physical_path]);
-            assert_eq!(table.snapshot()?.version(), version);
+            assert_eq!(table.state()?.version(), version);
 
             let (table, metrics) = table.filesystem_check().await?;
             assert!(!metrics.dry_run);
             assert_eq!(metrics.files_removed, vec![physical_path]);
-            assert_eq!(table.snapshot()?.version(), version + 1);
+            assert_eq!(table.state()?.version(), version + 1);
 
             let snapshot = Snapshot::try_new(log_store.as_ref(), None).await?;
             let active_files: Vec<_> = snapshot

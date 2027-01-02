@@ -285,6 +285,38 @@ def test_zorder_rejects_target_size_larger_than_i64_max(
         dt.optimize.z_order(["sold"], target_size=2**63)
 
 
+def test_zorder_max_input_bytes_per_bin(
+    tmp_path: pathlib.Path,
+    sample_table: Table,
+):
+    write_deltalake(tmp_path, sample_table, mode="append")
+    write_deltalake(tmp_path, sample_table, mode="append")
+    write_deltalake(tmp_path, sample_table, mode="append")
+
+    dt = DeltaTable(tmp_path)
+    file_size = max(dt.get_add_actions(flatten=True)["size_bytes"].to_pylist())
+    metrics = dt.optimize.z_order(["sold"], max_input_bytes_per_bin=file_size)
+
+    assert metrics["numFilesAdded"] == 3
+    assert metrics["numFilesRemoved"] == 3
+    assert metrics["maxBinSpanFiles"] == 1
+
+
+@pytest.mark.parametrize("limit", [0, -1])
+def test_zorder_rejects_non_positive_max_input_bytes_per_bin(
+    tmp_path: pathlib.Path,
+    sample_table: Table,
+    limit: int,
+):
+    write_deltalake(tmp_path, sample_table, mode="append")
+    dt = DeltaTable(tmp_path)
+
+    with pytest.raises(
+        ValueError, match="max_input_bytes_per_bin must be greater than 0"
+    ):
+        dt.optimize.z_order(["sold"], max_input_bytes_per_bin=limit)
+
+
 def test_compact_preserves_tail_locality_after_small_recent_appends(
     tmp_path: pathlib.Path,
 ):
@@ -620,3 +652,37 @@ def test_z_order_with_spill_parameters(
     assert last_action["operation"] == "OPTIMIZE"
     assert dt.version() == old_version + 1
     assert len(dt.file_uris()) == 1
+
+
+@pytest.mark.pyarrow
+def test_optimize_compact_preserves_empty_string_partition_values(
+    tmp_path: pathlib.Path,
+):
+    """https://github.com/delta-io/delta-rs/issues/4988
+
+    OPTIMIZE commits with dataChange: false and must not rewrite an
+    empty-string partition value as NULL.
+    """
+    import pyarrow as pa
+
+    for i in (1, 2):
+        write_deltalake(
+            tmp_path,
+            pa.table({"id": [i], "p": [""]}),
+            partition_by=["p"],
+            mode="append",
+        )
+
+    DeltaTable(tmp_path).optimize.compact()
+
+    def ids_where(predicate: str) -> list:
+        return (
+            QueryBuilder()
+            .register("tbl", DeltaTable(tmp_path))
+            .execute(f"select id from tbl where {predicate} order by id")
+            .read_all()["id"]
+            .to_pylist()
+        )
+
+    assert ids_where("p = ''") == [1, 2]
+    assert ids_where("p IS NULL") == []

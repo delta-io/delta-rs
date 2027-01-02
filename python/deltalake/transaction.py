@@ -35,7 +35,8 @@ class PostCommitHookProperties:
         """Checkpoints are by default created based on the delta.checkpointInterval config setting.
         cleanup_expired_logs can be set to override the delta.enableExpiredLogCleanup, otherwise the
         config setting will be used to decide whether to clean up logs automatically by taking also
-        the delta.logRetentionDuration into account.
+        the delta.logRetentionDuration into account. By default, the cleanup only runs when a
+        checkpoint is due.
 
         Args:
             create_checkpoint (bool, optional): to create checkpoints based on checkpoint interval. Defaults to True.

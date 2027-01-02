@@ -73,12 +73,14 @@ use bytes::{BufMut, BytesMut};
 use futures::StreamExt as _;
 use futures::future::BoxFuture;
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use object_store::ObjectStoreExt as _;
 use object_store::path::{Path, PathPart};
 use tracing::log::*;
 
-use crate::kernel::{EagerSnapshot, resolve_snapshot};
+use crate::kernel::resolve_snapshot;
+use crate::kernel::{ActiveAddOptions, AddStatsPolicy, Snapshot};
 use crate::logstore::LogStoreRef;
 use crate::logstore::object_store::PutPayload;
 use crate::logstore::with_operation;
@@ -89,7 +91,7 @@ use crate::{DeltaResult, DeltaTable, DeltaTableError};
 #[derive(Clone)]
 pub struct GenerateBuilder {
     /// A snapshot of the table state to be generated
-    snapshot: Option<EagerSnapshot>,
+    snapshot: Option<Arc<Snapshot>>,
     log_store: LogStoreRef,
 }
 
@@ -97,7 +99,7 @@ impl GenerateBuilder {
     /// Create a new [GenerateBuilder]
     ///
     /// Currently only one mode is supported: [GenerateMode::SymlinkFormatManifest]
-    pub(crate) fn new(log_store: LogStoreRef, snapshot: Option<EagerSnapshot>) -> Self {
+    pub(crate) fn new(log_store: LogStoreRef, snapshot: Option<Arc<Snapshot>>) -> Self {
         Self {
             snapshot,
             log_store,
@@ -116,9 +118,21 @@ impl std::future::IntoFuture for GenerateBuilder {
             let mut payloads = HashMap::new();
             let manifest_part = PathPart::parse("manifest").expect("This is not possible");
 
-            let mut file_stream = snapshot.file_views(&this.log_store, None);
+            let mut file_stream = snapshot.active_adds(
+                this.log_store.as_ref(),
+                ActiveAddOptions {
+                    predicate: None,
+                    stats: AddStatsPolicy::None,
+                },
+            );
             while let Some(add) = file_stream.next().await {
                 let add = add?;
+                // A manifest only lists data files, so its readers would see the deleted rows.
+                if add.deletion_vector_descriptor().is_some() {
+                    return Err(DeltaTableError::generic(
+                        "Cannot generate a symlink_format_manifest for a table with deletion vectors",
+                    ));
+                }
                 let path = add.object_store_path();
                 // The output_path is more or less the tree structure as the original file, just
                 // inside the _symlink_format_manifest directory. This makes it easier to avoid
@@ -190,8 +204,9 @@ mod tests {
     use futures::StreamExt;
 
     use crate::DeltaTable;
+    use crate::TableProperty;
     use crate::kernel::schema::{DataType, PrimitiveType};
-    use crate::kernel::{Action, Add};
+    use crate::kernel::{Action, Add, DeletionVectorDescriptor, StorageType};
 
     #[tokio::test]
     async fn test_generate() -> DeltaResult<()> {
@@ -272,6 +287,39 @@ mod tests {
             found,
             "The _symlink_format_manifest/manifest was not found in the Delta table's object store prefix"
         );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_generate_with_deletion_vectors() -> DeltaResult<()> {
+        let actions = vec![Action::Add(Add {
+            path: "some-files.parquet".into(),
+            deletion_vector: Some(DeletionVectorDescriptor {
+                storage_type: StorageType::UuidRelativePath,
+                path_or_inline_dv: "vBn[lx{q8@P<9BNH/isA".into(),
+                offset: Some(1),
+                size_in_bytes: 36,
+                cardinality: 2,
+            }),
+            ..Default::default()
+        })];
+        let table = DeltaTable::new_in_memory()
+            .create()
+            .with_column("id", DataType::Primitive(PrimitiveType::Long), true, None)
+            .with_configuration_property(TableProperty::EnableDeletionVectors, Some("true"))
+            .with_actions(actions)
+            .await?;
+
+        let result =
+            GenerateBuilder::new(table.log_store(), table.state.clone().map(|s| s.snapshot)).await;
+        assert!(
+            result.is_err(),
+            "a manifest cannot express deletion vectors, so generate must fail"
+        );
+
+        let store = table.log_store().object_store();
+        let manifest = Path::from("_symlink_format_manifest/manifest");
+        assert!(store.head(&manifest).await.is_err());
         Ok(())
     }
 }

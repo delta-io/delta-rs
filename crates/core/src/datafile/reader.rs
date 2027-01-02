@@ -107,7 +107,7 @@ impl ParquetTableReader {
     /// Errors if the table uses a feature this raw reader cannot honor
     /// (deletion vectors, column mapping, or partition columns).
     pub async fn try_new(table: &DeltaTable) -> DeltaResult<Self> {
-        let snapshot = table.snapshot()?;
+        let snapshot = table.state()?;
 
         // Guard: column mapping would mean physical (not logical) column names.
         // Use the resolved mode (the property is only honored when the protocol

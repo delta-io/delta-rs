@@ -85,7 +85,7 @@ async fn main() -> Result<(), DeltaTableError> {
     let table = open_table(delta_path).await?;
 
     // show all active files in the table
-    let files: Vec<_> = table.get_file_uris()?.collect();
+    let files: Vec<_> = table.get_file_uris().await?.collect();
     println!("{files:?}");
 
     Ok(())
@@ -131,4 +131,4 @@ View the complete [feature table][feature-table].
 [done]: https://cdn.jsdelivr.net/gh/Readme-Workflows/Readme-Icons@main/icons/octicons/ApprovedChanges.svg
 [writer-rs]: https://github.com/delta-io/delta-rs/issues/851
 [onelake-rs]: https://github.com/delta-io/delta-rs/issues/1418
-[feature-table]: https://delta-io.github.io/delta-rs/feature-table/
+[feature-table]: https://delta-io.github.io/delta-rs/latest/feature-table/

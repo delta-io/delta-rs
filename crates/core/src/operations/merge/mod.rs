@@ -59,7 +59,7 @@ use datafusion::{
 };
 
 use delta_kernel::engine::arrow_conversion::{TryIntoArrow as _, TryIntoKernel as _};
-use delta_kernel::schema::{ColumnMetadataKey, StructType};
+use delta_kernel::schema::ColumnMetadataKey;
 use filter::{
     DEFAULT_STREAMING_FILTER_BUFFER, try_construct_early_filter,
     try_construct_streaming_early_filter,
@@ -82,16 +82,16 @@ use crate::delta_datafusion::physical::{MetricObserverExec, find_metric_node, ge
 use crate::delta_datafusion::planner::DeltaPlanner;
 use crate::delta_datafusion::utils::coerce_predicate_literals;
 use crate::delta_datafusion::{
-    DataFusionMixins, DeltaColumn, DeltaScanExec, DeltaScanNext, SessionFallbackPolicy,
-    SessionResolveContext, create_session, normalize_path_as_file_id, resolve_file_column_name,
-    resolve_session_state, update_datafusion_session,
+    DataFusionMixins, DeltaColumn, DeltaScanExec, DeltaScanMetaExec, DeltaScanNext,
+    SessionFallbackPolicy, SessionResolveContext, create_session, normalize_path_as_file_id,
+    resolve_file_column_name, resolve_session_state, update_datafusion_session,
 };
 use crate::delta_datafusion::{Expression, into_expr, maybe_into_expr};
 use crate::kernel::schema::cast::{merge_arrow_field, merge_arrow_schema};
+use crate::kernel::schema::column_mapping::ColumnMappingReuse;
 use crate::kernel::transaction::{CommitBuilder, CommitProperties, PROTOCOL};
 use crate::kernel::{
-    Action, ActiveAddOptions, AddStatsPolicy, DataCheck as _, EagerSnapshot, MetadataExt,
-    StructTypeExt, new_metadata, resolve_snapshot,
+    ActiveAddOptions, AddStatsPolicy, DataCheck as _, Snapshot, StructTypeExt, resolve_snapshot,
 };
 use crate::logstore::with_operation;
 use crate::logstore::{LogStore, LogStoreRef};
@@ -99,12 +99,12 @@ use crate::operations::cdc::*;
 use crate::operations::common::assignment::{Assignments, resolve_assignment_key};
 use crate::operations::common::cast_expr;
 use crate::operations::merge::barrier::find_node;
+use crate::operations::write::SchemaDelta;
 use crate::operations::write::execution::write_execution_plan_v2;
 use crate::operations::write::generated_columns::{gc_is_enabled, recompute_generated_columns};
 use crate::protocol::{DeltaOperation, MergePredicate};
 use crate::table::state::DeltaTableState;
 use crate::{DeltaResult, DeltaTable, DeltaTableError};
-use delta_kernel::table_features::ColumnMappingMode;
 
 mod barrier;
 mod filter;
@@ -156,7 +156,7 @@ pub struct MergeBuilder {
     ///Prefix target columns with a user provided prefix
     target_alias: Option<String>,
     /// A snapshot of the table's state. AKA the target table in the operation
-    snapshot: Option<EagerSnapshot>,
+    snapshot: Option<Arc<Snapshot>>,
     /// The source data
     source: DataFrame,
     /// Whether the source is a streaming source (if true, stats deducing to prune target is disabled)
@@ -183,7 +183,7 @@ impl MergeBuilder {
     /// Create a new [`MergeBuilder`]
     pub fn new<E: Into<Expression>>(
         log_store: LogStoreRef,
-        snapshot: Option<EagerSnapshot>,
+        snapshot: Option<Arc<Snapshot>>,
         predicate: E,
         source: DataFrame,
     ) -> Self {
@@ -846,7 +846,7 @@ async fn execute(
     predicate: Expression,
     source: DataFrame,
     log_store: LogStoreRef,
-    snapshot: EagerSnapshot,
+    snapshot: Arc<Snapshot>,
     state: SessionState,
     writer_properties: DeltaWriterProperties,
     mut commit_properties: CommitProperties,
@@ -859,7 +859,7 @@ async fn execute(
     match_operations: Vec<MergeOperationConfig>,
     not_match_target_operations: Vec<MergeOperationConfig>,
     not_match_source_operations: Vec<MergeOperationConfig>,
-) -> DeltaResult<(EagerSnapshot, MergeMetrics)> {
+) -> DeltaResult<(Arc<Snapshot>, MergeMetrics)> {
     info!(
         operation = "merge",
         version = snapshot.version(),
@@ -924,7 +924,7 @@ async fn execute(
 
     let target_provider = provider_as_source(
         DeltaScanNext::builder()
-            .with_eager_snapshot(snapshot.clone())
+            .with_snapshot(snapshot.clone())
             .with_log_store(log_store.clone())
             .with_session(state.clone().into())
             .with_file_column(file_column.as_str())
@@ -1034,10 +1034,11 @@ async fn execute(
     // duplicate match of a target row would otherwise be copied out again
     let needs_duplicate_match_validation =
         !match_operations.is_empty() || !not_match_source_operations.is_empty();
+    let insert_only = !needs_duplicate_match_validation;
 
     let target_provider = {
         let mut builder = DeltaScanNext::builder()
-            .with_eager_snapshot(snapshot.clone())
+            .with_snapshot(snapshot.clone())
             .with_log_store(log_store.clone())
             .with_session(state.clone().into())
             .with_file_column(file_column.as_str());
@@ -1071,9 +1072,10 @@ async fn execute(
     let source = DataFrame::new(state.clone(), source);
     let source = source.with_column(SOURCE_COLUMN, lit(true))?;
 
-    // Not match operations imply a full scan of the target table is required
-    let enable_pushdown =
-        not_match_source_operations.is_empty() && not_match_target_operations.is_empty();
+    // Not match operations imply a full scan of the target table is required, unless the merge
+    // only inserts
+    let enable_pushdown = insert_only
+        || (not_match_source_operations.is_empty() && not_match_target_operations.is_empty());
     let target = LogicalPlan::Extension(Extension {
         node: Arc::new(MetricObserver {
             id: TARGET_COUNT_ID.into(),
@@ -1137,7 +1139,7 @@ async fn execute(
     // merge_arrow_schema is used to tell whether the two schema can be merge but we use the operation statement to pick new columns
     // this avoid the side effect of adding unnecessary columns (eg. target.id = source.ID) "ID" will not be added since "id" exist in target and end user intended it to be "id"
     let mut new_schema = None;
-    let mut schema_action = None;
+    let mut schema_delta = SchemaDelta::default();
     if merge_schema {
         let logical_schema = snapshot.input_schema();
         // Use the table schema here. Scan-time encodings for partition columns should not
@@ -1161,18 +1163,12 @@ async fn execute(
         )?;
         let schema = Arc::new(schema_builder.finish());
         new_schema = Some(schema.clone());
-        let schema_struct: StructType = schema.try_into_kernel()?;
-        if &schema_struct != snapshot.schema().as_ref() {
-            let action = Action::Metadata(
-                new_metadata(
-                    &schema_struct,
-                    current_metadata.partition_columns(),
-                    snapshot.metadata().configuration(),
-                )?
-                .with_format_options(snapshot.metadata().format_options())?,
-            );
-            schema_action = Some(action);
-        }
+        schema_delta = SchemaDelta::try_new(
+            &snapshot,
+            schema.try_into_kernel()?,
+            current_metadata.partition_columns(),
+            ColumnMappingReuse::Always,
+        )?;
     }
 
     let matched = col(SOURCE_COLUMN)
@@ -1293,7 +1289,13 @@ async fn execute(
 
     let case = CaseBuilder::new(None, when_expr, then_expr, None).end()?;
 
-    let projection = join.with_column(OPERATION_COLUMN, case)?;
+    let mut projection = join.with_column(OPERATION_COLUMN, case)?;
+    if insert_only {
+        // Drop the target rows before the merge barrier buffers them. With a left anti join,
+        // DataFusion would remove the target scan, which has the metrics, if the condition is
+        // never true.
+        projection = projection.filter(col(TARGET_COLUMN).is_null())?;
+    }
 
     let mut new_columns = vec![];
     let mut merge_value_column_names = Vec::new();
@@ -1327,7 +1329,6 @@ async fn execute(
             }),
             None => TableReference::none(),
         };
-        let mut null_target_column = None;
 
         let name = delta_field.name();
         let is_generated = generated_column_names.contains(name);
@@ -1361,24 +1362,13 @@ async fn execute(
             }
             false
         } else {
-            null_target_column = Some(cast_expr(
-                lit(ScalarValue::Null).alias(name),
-                cast_type.clone(),
-                safe_cast,
-            ));
             true
         };
+        // A column the merge adds has no target value, and an insert-only merge keeps no target row
+        let null_target_column = (is_added_column || insert_only)
+            .then(|| cast_expr(lit(ScalarValue::Null), cast_type.clone(), safe_cast));
 
         for (idx, (operations, operation_type, _)) in ops.iter().enumerate() {
-            // A column the merge adds has no target value: it is null in each row that a clause
-            // does not assign it in
-            let unassigned = || {
-                if is_added_column {
-                    cast_expr(lit(ScalarValue::Null), cast_type.clone(), safe_cast)
-                } else {
-                    col(column.clone())
-                }
-            };
             // An insert has no target row, and a column that the merge adds has no target value.
             // A struct field that the clause does not set is then NULL.
             let has_current = !is_added_column && !matches!(operation_type, OperationType::Insert);
@@ -1402,7 +1392,8 @@ async fn execute(
             }
             let op: Expr = operations
                 .column_value(name, value_type, current, safe_cast)?
-                .unwrap_or_else(unassigned);
+                .or_else(|| null_target_column.clone())
+                .unwrap_or_else(|| col(column.clone()));
             // `try_cast` can't plan struct casts that add fields (DataFusion checks them with
             // arrow's `can_cast_types`), and the merged type is a superset of the target and
             // source types, so a strict cast loses nothing.
@@ -1757,11 +1748,14 @@ async fn execute(
 
     // Prefer target-branch scan metrics.
     let scan_count = find_node::<DeltaScanExec>(&target_count)
+        .or_else(|| find_node::<DeltaScanMetaExec>(&target_count))
         .or_else(|| find_node::<DeltaScanExec>(&write))
         .ok_or_else(err)?;
 
+    // The files are written against the schema that this commit defines.
+    let table_configuration = schema_delta.applied_to(snapshot.table_configuration())?;
     let (mut actions, write_plan_metrics) = write_execution_plan_v2(
-        snapshot.table_configuration(),
+        &table_configuration,
         &state,
         write,
         log_store.object_store(),
@@ -1771,9 +1765,7 @@ async fn execute(
         None,
     )
     .await?;
-    if let Some(schema_metadata) = schema_action {
-        actions.push(schema_metadata);
-    }
+    actions.extend(schema_delta.into_actions());
 
     metrics.rewrite_time_ms = write_plan_metrics.write_time_ms;
     metrics.scan_time_ms = write_plan_metrics.scan_time_ms;
@@ -1787,7 +1779,7 @@ async fn execute(
     let table_root = snapshot.table_configuration().table_root().clone();
 
     {
-        let mut active_adds = snapshot.snapshot().active_adds(
+        let mut active_adds = snapshot.active_adds(
             log_store.as_ref(),
             ActiveAddOptions {
                 predicate: None,
@@ -2018,12 +2010,8 @@ fn derive_skipped_file_count(total_files: usize, scanned_files: usize) -> (usize
     (total_files.saturating_sub(scanned_files), impossible_state)
 }
 
-async fn count_active_adds(
-    snapshot: &EagerSnapshot,
-    log_store: &dyn LogStore,
-) -> DeltaResult<usize> {
+async fn count_active_adds(snapshot: &Snapshot, log_store: &dyn LogStore) -> DeltaResult<usize> {
     let batches = snapshot
-        .snapshot()
         .active_add_batches(
             log_store,
             ActiveAddOptions {
@@ -2075,14 +2063,6 @@ impl std::future::IntoFuture for MergeBuilder {
             let snapshot = resolve_snapshot(&this.log_store, this.snapshot.clone(), None).await?;
             PROTOCOL.can_write_to(&snapshot)?;
 
-            if this.merge_schema
-                && snapshot.table_configuration().column_mapping_mode() != ColumnMappingMode::None
-            {
-                return Err(DeltaTableError::Generic(
-                    "Schema evolution on column-mapped tables is not yet supported".to_string(),
-                ));
-            }
-
             let parent = this.log_store.clone();
             let (snapshot, metrics) = with_operation(&parent, |log_store| async move {
                 let (mut state, _) = resolve_session_state(
@@ -2093,13 +2073,13 @@ impl std::future::IntoFuture for MergeBuilder {
                         // Default session only (no caller session), streamed merges only: keep the
                         // source on the build side of the join. DataFusion 56 can make a small
                         // target the build side, and then the target scan reads every file before
-                        // the source's runtime predicates exist. This applies to every default
-                        // streamed merge, not only those that skip files, because skip_files is
-                        // computed later in `execute`. Documented in the commit message.
+                        // the source's runtime predicates exist. The partition thresholds alone
+                        // do not prevent size-based input swaps when both sides have statistics.
                         if this.streaming {
                             let options = state.config_mut().options_mut();
                             options.optimizer.hash_join_single_partition_threshold = 0;
                             options.optimizer.hash_join_single_partition_threshold_rows = 0;
+                            options.optimizer.join_reordering = false;
                         }
                         state
                     },
@@ -2169,7 +2149,7 @@ mod tests {
     use dashmap::DashSet;
     use datafusion::assert_batches_sorted_eq;
     use datafusion::common::tree_node::TreeNodeRecursion;
-    use datafusion::common::{Column, ScalarValue, TableReference, ToDFSchema};
+    use datafusion::common::{Column, DFSchema, ScalarValue, TableReference, ToDFSchema};
     use datafusion::datasource::provider_as_source;
     use datafusion::logical_expr::Expr;
     use datafusion::logical_expr::col;
@@ -2424,7 +2404,10 @@ mod tests {
         let schema = get_arrow_schema(&None);
         let table = setup_table(Some(vec!["modified"])).await;
         let table = write_data(table, &schema).await;
-        assert_eq!(table.snapshot().unwrap().log_data().num_files(), 2);
+        assert_eq!(
+            table.eager_snapshot().await.unwrap().log_data().num_files(),
+            2
+        );
 
         let (table, metrics) = upsert(
             table,
@@ -2504,7 +2487,10 @@ mod tests {
             .with_save_mode(SaveMode::Append)
             .await
             .unwrap();
-        assert_eq!(table.snapshot().unwrap().log_data().num_files(), 2);
+        assert_eq!(
+            table.eager_snapshot().await.unwrap().log_data().num_files(),
+            2
+        );
 
         let source = one_shot_source(
             Arc::clone(&schema),
@@ -2686,6 +2672,51 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_merge_streaming_source_larger_than_target_still_prunes() {
+        let schema = get_arrow_schema(&None);
+        let table = setup_table(Some(vec!["modified"])).await;
+        let table = write_data(table, &schema).await;
+
+        let mut ids = vec!["X"; 1025];
+        ids[0] = "D";
+        let source = SessionContext::new()
+            .read_batch(source_batch(
+                &schema,
+                ids,
+                vec![999; 1025],
+                vec!["2021-02-02"; 1025],
+            ))
+            .unwrap();
+        let (table, metrics) = table
+            .merge(source, col("target.id").eq(col("source.id")))
+            .with_source_alias("source")
+            .with_target_alias("target")
+            .with_streaming(true)
+            .when_matched_update(|update| update.update("value", col("source.value")))
+            .unwrap()
+            .await
+            .unwrap();
+
+        assert_eq!(metrics.num_target_rows_updated, 1);
+        assert_eq!(metrics.num_target_files_scanned, 1);
+        assert_eq!(metrics.num_target_files_skipped_during_scan, 1);
+        assert_eq!(metrics.num_target_files_removed, 1);
+        assert_batches_sorted_eq!(
+            &[
+                "+----+-------+------------+",
+                "| id | value | modified   |",
+                "+----+-------+------------+",
+                "| A  | 1     | 2021-02-01 |",
+                "| B  | 10    | 2021-02-01 |",
+                "| C  | 10    | 2021-02-02 |",
+                "| D  | 999   | 2021-02-02 |",
+                "+----+-------+------------+",
+            ],
+            &get_data(&table).await
+        );
+    }
+
+    #[tokio::test]
     async fn test_merge_streaming_source_not_matched_by_source_reads_all_files() {
         let schema = get_arrow_schema(&None);
         let table = setup_table(Some(vec!["modified"])).await;
@@ -2825,7 +2856,10 @@ mod tests {
         let table = setup_table(Some(vec!["modified"])).await;
         let table = write_data(table, &schema).await;
         assert_eq!(table.version(), Some(1));
-        assert_eq!(table.snapshot().unwrap().log_data().num_files(), 2);
+        assert_eq!(
+            table.eager_snapshot().await.unwrap().log_data().num_files(),
+            2
+        );
 
         let ctx = SessionContext::new();
         let batch = RecordBatch::try_new(
@@ -2875,7 +2909,10 @@ mod tests {
         let table = setup_table_with_non_null_column(Some(vec!["modified"])).await;
         let table = write_data(table, &schema).await;
         assert_eq!(table.version(), Some(1));
-        assert_eq!(table.snapshot().unwrap().log_data().num_files(), 2);
+        assert_eq!(
+            table.eager_snapshot().await.unwrap().log_data().num_files(),
+            2
+        );
 
         let ctx = SessionContext::new();
         let null_schema = get_arrow_schema(&None);
@@ -2921,7 +2958,7 @@ mod tests {
             "| D  | 100   | 2021-02-02 |",
             "+----+-------+------------+",
         ];
-        let schema = table.snapshot().unwrap().schema();
+        let schema = table.state().unwrap().schema();
         let id_field = schema.field("id").unwrap();
         assert!(!id_field.is_nullable());
         let actual = get_data(&table).await;
@@ -2933,7 +2970,7 @@ mod tests {
         let schema = get_arrow_schema(&None);
         let table = setup_table(Some(vec!["modified"])).await;
         let table = write_data(table, &schema).await;
-        let pre_merge_files = table.snapshot().unwrap().log_data().num_files();
+        let pre_merge_files = table.eager_snapshot().await.unwrap().log_data().num_files();
         assert_eq!(pre_merge_files, 2);
 
         let ctx = SessionContext::new();
@@ -3248,7 +3285,7 @@ mod tests {
 
         let target_provider = provider_as_source(
             DeltaScanNext::builder()
-                .with_eager_snapshot(table.snapshot().unwrap().snapshot().clone())
+                .with_snapshot(table.state().unwrap().snapshot().clone())
                 .with_log_store(table.log_store.clone())
                 .with_session(state.clone().into())
                 .with_file_column(PATH_COLUMN)
@@ -3293,7 +3330,7 @@ mod tests {
 
         let target_provider = provider_as_source(
             DeltaScanNext::builder()
-                .with_eager_snapshot(table.snapshot().unwrap().snapshot().clone())
+                .with_snapshot(table.state().unwrap().snapshot().clone())
                 .with_log_store(table.log_store.clone())
                 .with_session(state.clone().into())
                 .with_file_column(PATH_COLUMN)
@@ -3318,7 +3355,8 @@ mod tests {
     async fn test_merge_rewrite_removes_old_file_and_avoids_duplicate_rows() {
         let (table, source) = setup().await;
         let original_paths: Vec<String> = table
-            .snapshot()
+            .eager_snapshot()
+            .await
             .unwrap()
             .log_data()
             .into_iter()
@@ -3372,7 +3410,7 @@ mod tests {
         );
 
         let table_for_query =
-            DeltaTable::new_with_state(table.log_store.clone(), table.snapshot().unwrap().clone());
+            DeltaTable::new_with_state(table.log_store.clone(), table.state().unwrap().clone());
         let ctx = SessionContext::new();
         table_for_query
             .update_datafusion_session(&ctx.state())
@@ -3565,10 +3603,14 @@ mod tests {
 
         assert_eq!(first_metrics.num_target_rows_inserted, 3);
         assert_eq!(first_metrics.num_target_files_removed, 0);
-        assert_eq!(table.snapshot().unwrap().log_data().num_files(), 1);
+        assert_eq!(
+            table.eager_snapshot().await.unwrap().log_data().num_files(),
+            1
+        );
 
         let original_file = table
-            .snapshot()
+            .eager_snapshot()
+            .await
             .unwrap()
             .log_data()
             .into_iter()
@@ -3603,7 +3645,10 @@ mod tests {
 
         assert_eq!(second_metrics.num_target_rows_updated, 3);
         assert_eq!(second_metrics.num_target_files_removed, 1);
-        assert_eq!(table.snapshot().unwrap().log_data().num_files(), 1);
+        assert_eq!(
+            table.eager_snapshot().await.unwrap().log_data().num_files(),
+            1
+        );
 
         let snapshot_bytes = table
             .log_store
@@ -3766,7 +3811,10 @@ mod tests {
 
         let table = write_data(table, &schema).await;
         assert_eq!(table.version(), Some(1));
-        assert_eq!(table.snapshot().unwrap().log_data().num_files(), 1);
+        assert_eq!(
+            table.eager_snapshot().await.unwrap().log_data().num_files(),
+            1
+        );
 
         (table, merge_source(schema))
     }
@@ -3789,7 +3837,7 @@ mod tests {
 
     async fn assert_merge(table: DeltaTable, metrics: MergeMetrics) {
         assert_eq!(table.version(), Some(2));
-        assert!(table.snapshot().unwrap().log_data().num_files() >= 1);
+        assert!(table.eager_snapshot().await.unwrap().log_data().num_files() >= 1);
         assert!(metrics.num_target_files_added >= 1);
         assert_eq!(metrics.num_target_files_removed, 1);
         assert_eq!(metrics.num_target_rows_copied, 1);
@@ -3956,7 +4004,7 @@ mod tests {
             .await
             .unwrap();
         let file_column_name = resolve_file_column_name(
-            table.snapshot().unwrap().snapshot().input_schema().as_ref(),
+            table.state().unwrap().snapshot().input_schema().as_ref(),
             None,
         )
         .unwrap();
@@ -3992,7 +4040,7 @@ mod tests {
         assert_eq!(metrics.num_target_rows_updated, 1);
         assert_eq!(metrics.num_target_rows_inserted, 0);
         assert_eq!(metrics.num_target_rows_deleted, 0);
-        assert!(table.snapshot().unwrap().log_data().num_files() >= 1);
+        assert!(table.eager_snapshot().await.unwrap().log_data().num_files() >= 1);
     }
 
     #[tokio::test]
@@ -4009,10 +4057,18 @@ mod tests {
             .await
             .unwrap();
         let target_table = write_data(target_table, &get_arrow_schema(&None)).await;
-        assert_eq!(target_table.snapshot().unwrap().log_data().num_files(), 1);
+        assert_eq!(
+            target_table
+                .eager_snapshot()
+                .await
+                .unwrap()
+                .log_data()
+                .num_files(),
+            1
+        );
         let target_file_column = resolve_file_column_name(
             target_table
-                .snapshot()
+                .state()
                 .unwrap()
                 .snapshot()
                 .input_schema()
@@ -4062,7 +4118,15 @@ mod tests {
             .with_save_mode(SaveMode::Append)
             .await
             .unwrap();
-        assert_eq!(source_table.snapshot().unwrap().log_data().num_files(), 2);
+        assert_eq!(
+            source_table
+                .eager_snapshot()
+                .await
+                .unwrap()
+                .log_data()
+                .num_files(),
+            2
+        );
 
         let ctx = SessionContext::new();
         source_table
@@ -4261,13 +4325,7 @@ mod tests {
             .unwrap();
 
         // Verify initial schema nullability
-        let initial_fields: Vec<_> = table
-            .snapshot()
-            .unwrap()
-            .schema()
-            .fields()
-            .cloned()
-            .collect();
+        let initial_fields: Vec<_> = table.state().unwrap().schema().fields().cloned().collect();
         assert!(
             !initial_fields[0].is_nullable(),
             "id should be non-nullable"
@@ -4319,7 +4377,7 @@ mod tests {
             .unwrap();
 
         // Verify schema nullability is preserved after merge
-        let schema = merged_table.snapshot().unwrap().schema();
+        let schema = merged_table.state().unwrap().schema();
         let final_fields: Vec<_> = schema.fields().collect();
         assert!(
             !final_fields[0].is_nullable(),
@@ -4407,8 +4465,8 @@ mod tests {
         );
 
         assert_eq!(
-            table.snapshot().unwrap().schema(),
-            after_table.snapshot().unwrap().schema()
+            table.state().unwrap().schema(),
+            after_table.state().unwrap().schema()
         );
 
         assert_latest_commit_has_metadata_action(&after_table, false).await;
@@ -4464,8 +4522,8 @@ mod tests {
             .unwrap();
 
         assert_eq!(
-            before_table.snapshot().unwrap().schema(),
-            after_table.snapshot().unwrap().schema()
+            before_table.state().unwrap().schema(),
+            after_table.state().unwrap().schema()
         );
 
         assert_latest_commit_has_metadata_action(&after_table, false).await;
@@ -4878,7 +4936,7 @@ mod tests {
         let expected_schema_struct: StructType = Arc::clone(&schema).try_into_kernel().unwrap();
         assert_eq!(
             &expected_schema_struct,
-            table.snapshot().unwrap().schema().as_ref()
+            table.state().unwrap().schema().as_ref()
         );
         assert_batches_sorted_eq!(&expected, &actual);
     }
@@ -4950,7 +5008,7 @@ mod tests {
         let expected_schema_struct: StructType = Arc::clone(&schema).try_into_kernel().unwrap();
         assert_eq!(
             &expected_schema_struct,
-            table.snapshot().unwrap().schema().as_ref()
+            table.state().unwrap().schema().as_ref()
         );
         assert_batches_sorted_eq!(&expected, &actual);
     }
@@ -5022,14 +5080,118 @@ mod tests {
         let expected_schema_struct: StructType = Arc::clone(&schema).try_into_kernel().unwrap();
         assert_eq!(
             &expected_schema_struct,
-            table.snapshot().unwrap().schema().as_ref()
+            table.state().unwrap().schema().as_ref()
         );
+        assert_batches_sorted_eq!(&expected, &actual);
+    }
+
+    #[cfg(feature = "float16-in-dev")]
+    #[tokio::test]
+    #[serial_test::parallel(float16_flag)]
+    async fn test_merge_schema_evolution_float16() {
+        use arrow::array::Float16Array;
+        use delta_kernel::table_features::TableFeature;
+        use half::f16;
+
+        let (table, _) = setup().await;
+        assert!(
+            !table
+                .state()
+                .unwrap()
+                .protocol()
+                .writer_features()
+                .unwrap_or_default()
+                .contains(&TableFeature::Float16Dev)
+        );
+
+        let schema = Arc::new(ArrowSchema::new(vec![
+            Field::new("id", ArrowDataType::Utf8, true),
+            Field::new("value", ArrowDataType::Int32, true),
+            Field::new("modified", ArrowDataType::Utf8, true),
+            Field::new("score", ArrowDataType::Float16, true),
+        ]));
+        let ctx = SessionContext::new();
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(arrow::array::StringArray::from(vec!["B", "X"])),
+                Arc::new(arrow::array::Int32Array::from(vec![50, 30])),
+                Arc::new(arrow::array::StringArray::from(vec![
+                    "2021-02-02",
+                    "2023-07-04",
+                ])),
+                Arc::new(Float16Array::from(vec![
+                    Some(f16::from_f32(1.5)),
+                    Some(f16::from_f32(-2.25)),
+                ])),
+            ],
+        )
+        .unwrap();
+        let source = ctx.read_batch(batch).unwrap();
+
+        let (table, _) = table
+            .merge(source, col("target.id").eq(col("source.id")))
+            .with_source_alias("source")
+            .with_target_alias("target")
+            .with_merge_schema(true)
+            .when_matched_update(|update| {
+                update
+                    .update("value", col("source.value"))
+                    .update("score", col("source.score"))
+            })
+            .unwrap()
+            .when_not_matched_insert(|insert| {
+                insert
+                    .set("id", col("source.id"))
+                    .set("value", col("source.value"))
+                    .set("modified", col("source.modified"))
+                    .set("score", col("source.score"))
+            })
+            .unwrap()
+            .await
+            .unwrap();
+
+        let protocol = table.state().unwrap().protocol();
+        assert!(
+            protocol
+                .reader_features()
+                .unwrap_or_default()
+                .contains(&TableFeature::Float16Dev)
+        );
+        assert!(
+            protocol
+                .writer_features()
+                .unwrap_or_default()
+                .contains(&TableFeature::Float16Dev)
+        );
+
+        let actual = get_data(&table).await;
+        assert_eq!(
+            actual[0]
+                .schema()
+                .field_with_name("score")
+                .unwrap()
+                .data_type(),
+            &ArrowDataType::Float16
+        );
+        let expected = vec![
+            "+----+-------+------------+-------+",
+            "| id | value | modified   | score |",
+            "+----+-------+------------+-------+",
+            "| A  | 1     | 2021-02-01 |       |",
+            "| B  | 50    | 2021-02-01 | 1.5   |",
+            "| C  | 10    | 2021-02-02 |       |",
+            "| D  | 100   | 2021-02-02 |       |",
+            "| X  | 30    | 2023-07-04 | -2.25 |",
+            "+----+-------+------------+-------+",
+        ];
         assert_batches_sorted_eq!(&expected, &actual);
     }
 
     #[tokio::test]
     async fn test_merge_schema_evolution_simple_insert() {
         let (table, _) = setup().await;
+        let table_id = table.state().unwrap().metadata().id().to_string();
 
         let schema = Arc::new(ArrowSchema::new(vec![
             Field::new("id", ArrowDataType::Utf8, true),
@@ -5092,8 +5254,9 @@ mod tests {
         let expected_schema_struct: StructType = Arc::clone(&schema).try_into_kernel().unwrap();
         assert_eq!(
             &expected_schema_struct,
-            table.snapshot().unwrap().schema().as_ref()
+            table.state().unwrap().schema().as_ref()
         );
+        assert_eq!(table.state().unwrap().metadata().id(), table_id);
         assert_batches_sorted_eq!(&expected, &actual);
     }
 
@@ -5448,7 +5611,7 @@ mod tests {
 
         for safe_cast in [false, true] {
             let table = not_null_field_table().await;
-            let schema = table.snapshot().unwrap().schema();
+            let schema = table.state().unwrap().schema();
             let (table, _) = table
                 .merge(source(), "t.id = src.id")
                 .with_source_alias("src")
@@ -5471,7 +5634,7 @@ mod tests {
             ];
             let actual = get_data(&table).await;
             assert_batches_sorted_eq!(&expected, &actual);
-            assert_eq!(table.snapshot().unwrap().schema(), schema);
+            assert_eq!(table.state().unwrap().schema(), schema);
         }
 
         // In row 2 `s` is NULL. The update builds the struct, so the NOT NULL field `s.a` needs
@@ -5991,7 +6154,6 @@ mod tests {
     #[tokio::test]
     async fn test_merge_cdf_enabled_update_duplicate_with_noop_source_row_passes() {
         use crate::kernel::ProtocolInner;
-        use crate::operations::merge::Action;
 
         let delta_schema = get_delta_schema();
         let actions = vec![Action::Protocol(ProtocolInner::new(1, 4).as_kernel())];
@@ -6211,7 +6373,7 @@ mod tests {
         #[case] other_column: Option<ArrayRef>,
     ) {
         let (table, _) = setup().await;
-        let table_schema = table.snapshot().unwrap().schema();
+        let table_schema = table.state().unwrap().schema();
 
         let mut columns: Vec<(&str, ArrayRef)> = vec![
             (
@@ -6251,7 +6413,7 @@ mod tests {
         ];
         let actual = get_data(&table).await;
         assert_batches_sorted_eq!(&expected, &actual);
-        assert_eq!(table.snapshot().unwrap().schema(), table_schema);
+        assert_eq!(table.state().unwrap().schema(), table_schema);
     }
 
     #[tokio::test]
@@ -6406,7 +6568,10 @@ mod tests {
 
         let table = write_data(table, &schema).await;
         assert_eq!(table.version(), Some(1));
-        assert_eq!(table.snapshot().unwrap().log_data().num_files(), 2);
+        assert_eq!(
+            table.eager_snapshot().await.unwrap().log_data().num_files(),
+            2
+        );
 
         let ctx = SessionContext::new();
         let batch = RecordBatch::try_new(
@@ -6462,7 +6627,7 @@ mod tests {
             .unwrap();
 
         assert_eq!(table.version(), Some(2));
-        assert!(table.snapshot().unwrap().log_data().num_files() >= 3);
+        assert!(table.eager_snapshot().await.unwrap().log_data().num_files() >= 3);
         assert!(metrics.num_target_files_added >= 3);
         assert_eq!(metrics.num_target_files_removed, 2);
         assert_eq!(metrics.num_target_rows_copied, 1);
@@ -6561,7 +6726,10 @@ mod tests {
 
         let table = write_data(table, &schema).await;
         assert_eq!(table.version(), Some(1));
-        assert_eq!(table.snapshot().unwrap().log_data().num_files(), 4);
+        assert_eq!(
+            table.eager_snapshot().await.unwrap().log_data().num_files(),
+            4
+        );
 
         let ctx = SessionContext::new();
         let batch = RecordBatch::try_new(
@@ -6600,7 +6768,7 @@ mod tests {
             .unwrap();
 
         assert_eq!(table.version(), Some(2));
-        assert!(table.snapshot().unwrap().log_data().num_files() >= 3);
+        assert!(table.eager_snapshot().await.unwrap().log_data().num_files() >= 3);
         assert_eq!(metrics.num_target_files_added, 3);
         assert_eq!(metrics.num_target_files_removed, 2);
         assert_eq!(metrics.num_target_rows_copied, 0);
@@ -6648,7 +6816,10 @@ mod tests {
         // #4535: a predicated `when_not_matched_by_source` clause must still allow partition pruning.
         let schema = get_arrow_schema(&None);
         let table = write_data(setup_table(Some(vec!["id"])).await, &schema).await;
-        assert_eq!(table.snapshot().unwrap().log_data().num_files(), 4);
+        assert_eq!(
+            table.eager_snapshot().await.unwrap().log_data().num_files(),
+            4
+        );
 
         let ctx = SessionContext::new();
         let source = ctx.read_batch(single_row_source(&schema)).unwrap();
@@ -6682,7 +6853,10 @@ mod tests {
         // #4535 guard: an unconditional clause can touch any row, so the full scan must remain.
         let schema = get_arrow_schema(&None);
         let table = write_data(setup_table(Some(vec!["id"])).await, &schema).await;
-        assert_eq!(table.snapshot().unwrap().log_data().num_files(), 4);
+        assert_eq!(
+            table.eager_snapshot().await.unwrap().log_data().num_files(),
+            4
+        );
 
         let ctx = SessionContext::new();
         let source = ctx.read_batch(single_row_source(&schema)).unwrap();
@@ -6715,7 +6889,10 @@ mod tests {
 
         let table = write_data(table, &schema).await;
         assert_eq!(table.version(), Some(1));
-        assert_eq!(table.snapshot().unwrap().log_data().num_files(), 2);
+        assert_eq!(
+            table.eager_snapshot().await.unwrap().log_data().num_files(),
+            2
+        );
 
         let ctx = SessionContext::new();
         let batch = RecordBatch::try_new(
@@ -6779,7 +6956,7 @@ mod tests {
             .unwrap();
 
         assert_eq!(table.version(), Some(2));
-        assert!(table.snapshot().unwrap().log_data().num_files() >= 3);
+        assert!(table.eager_snapshot().await.unwrap().log_data().num_files() >= 3);
         assert!(metrics.num_target_files_added >= 3);
         assert_eq!(metrics.num_target_files_removed, 2);
         assert_eq!(metrics.num_target_rows_copied, 1);
@@ -6818,7 +6995,10 @@ mod tests {
 
         let table = write_data(table, &schema).await;
         assert_eq!(table.version(), Some(1));
-        assert_eq!(table.snapshot().unwrap().log_data().num_files(), 2);
+        assert_eq!(
+            table.eager_snapshot().await.unwrap().log_data().num_files(),
+            2
+        );
 
         let ctx = SessionContext::new();
         let batch = RecordBatch::try_new(
@@ -6846,7 +7026,7 @@ mod tests {
             .unwrap();
 
         assert_eq!(table.version(), Some(2));
-        assert!(table.snapshot().unwrap().log_data().num_files() >= 2);
+        assert!(table.eager_snapshot().await.unwrap().log_data().num_files() >= 2);
         assert_eq!(metrics.num_target_files_added, 2);
         assert_eq!(metrics.num_target_files_removed, 2);
         assert_eq!(metrics.num_target_rows_copied, 2);
@@ -6887,7 +7067,10 @@ mod tests {
 
         let table = write_data(table, &schema).await;
         assert_eq!(table.version(), Some(1));
-        assert_eq!(table.snapshot().unwrap().log_data().num_files(), 2);
+        assert_eq!(
+            table.eager_snapshot().await.unwrap().log_data().num_files(),
+            2
+        );
 
         let ctx = SessionContext::new();
         let batch = RecordBatch::try_new(
@@ -6915,7 +7098,7 @@ mod tests {
             .unwrap();
 
         assert_eq!(table.version(), Some(2));
-        assert!(table.snapshot().unwrap().log_data().num_files() >= 2);
+        assert!(table.eager_snapshot().await.unwrap().log_data().num_files() >= 2);
         assert_eq!(metrics.num_target_files_added, 1);
         assert_eq!(metrics.num_target_files_removed, 1);
         assert_eq!(metrics.num_target_rows_copied, 1);
@@ -6955,7 +7138,10 @@ mod tests {
 
         let table = write_data(table, &schema).await;
         assert_eq!(table.version(), Some(1));
-        assert_eq!(table.snapshot().unwrap().log_data().num_files(), 2);
+        assert_eq!(
+            table.eager_snapshot().await.unwrap().log_data().num_files(),
+            2
+        );
 
         let ctx = SessionContext::new();
         let batch = RecordBatch::try_new(
@@ -6983,7 +7169,10 @@ mod tests {
             .unwrap();
 
         assert_eq!(table.version(), Some(2));
-        assert_eq!(table.snapshot().unwrap().log_data().num_files(), 2);
+        assert_eq!(
+            table.eager_snapshot().await.unwrap().log_data().num_files(),
+            2
+        );
         assert_eq!(metrics.num_target_files_added, 2);
         assert_eq!(metrics.num_target_files_removed, 2);
         assert_eq!(metrics.num_target_rows_copied, 2);
@@ -7018,7 +7207,10 @@ mod tests {
 
         let table = write_data(table, &schema).await;
         assert_eq!(table.version(), Some(1));
-        assert_eq!(table.snapshot().unwrap().log_data().num_files(), 2);
+        assert_eq!(
+            table.eager_snapshot().await.unwrap().log_data().num_files(),
+            2
+        );
 
         let ctx = SessionContext::new();
         let batch = RecordBatch::try_new(
@@ -7087,7 +7279,10 @@ mod tests {
 
         let table = write_data(table, &schema).await;
         assert_eq!(table.version(), Some(1));
-        assert_eq!(table.snapshot().unwrap().log_data().num_files(), 2);
+        assert_eq!(
+            table.eager_snapshot().await.unwrap().log_data().num_files(),
+            2
+        );
 
         let ctx = SessionContext::new();
         let batch = RecordBatch::try_new(
@@ -7116,7 +7311,10 @@ mod tests {
             .unwrap();
 
         assert_eq!(table.version(), Some(2));
-        assert_eq!(table.snapshot().unwrap().log_data().num_files(), 2);
+        assert_eq!(
+            table.eager_snapshot().await.unwrap().log_data().num_files(),
+            2
+        );
         assert_eq!(metrics.num_target_files_added, 2);
         assert_eq!(metrics.num_target_files_removed, 2);
         assert_eq!(metrics.num_target_rows_copied, 2);
@@ -7151,7 +7349,10 @@ mod tests {
 
         let table = write_data(table, &schema).await;
         assert_eq!(table.version(), Some(1));
-        assert_eq!(table.snapshot().unwrap().log_data().num_files(), 2);
+        assert_eq!(
+            table.eager_snapshot().await.unwrap().log_data().num_files(),
+            2
+        );
 
         let ctx = SessionContext::new();
         let batch = RecordBatch::try_new(
@@ -7211,13 +7412,61 @@ mod tests {
         assert_batches_sorted_eq!(&expected, &actual);
     }
 
+    /// The log has the partition values, so the MERGE opens no file, or only the files that a
+    /// streamed source doesn't skip. The test deletes all the others.
+    #[rstest]
+    #[case::in_memory_source(false, &[])]
+    #[case::streaming_source(
+        true,
+        &[("modified", crate::FilterOp::Eq, crate::FilterValue::Scalar("2021-02-01"))]
+    )]
+    #[tokio::test]
+    async fn test_merge_insert_only_does_not_open_unneeded_files(
+        #[case] streaming: bool,
+        #[case] unopened: &[(&str, crate::FilterOp, crate::FilterValue<'_>)],
+    ) {
+        use object_store::ObjectStoreExt as _;
+
+        let schema = get_arrow_schema(&None);
+        let table = setup_table(Some(vec!["modified"])).await;
+        let table = write_data(table, &schema).await;
+        for file in table.get_files_by_partitions(unopened).await.unwrap() {
+            table.object_store().delete(&file).await.unwrap();
+        }
+
+        let (_, metrics) = table
+            .merge(
+                merge_source(schema),
+                col("target.modified").eq(col("source.modified")),
+            )
+            .with_source_alias("source")
+            .with_target_alias("target")
+            .with_streaming(streaming)
+            .when_not_matched_insert(|insert| {
+                insert
+                    .set("id", col("source.id"))
+                    .set("value", col("source.value"))
+                    .set("modified", col("source.modified"))
+            })
+            .unwrap()
+            .await
+            .unwrap();
+
+        assert_eq!(metrics.num_target_rows_inserted, 2);
+        assert_eq!(metrics.num_target_files_scanned, 1);
+        assert_eq!(metrics.num_target_files_skipped_during_scan, 1);
+    }
+
     #[tokio::test]
     async fn test_merge_empty_table() {
         let schema = get_arrow_schema(&None);
         let table = setup_table(Some(vec!["modified"])).await;
 
         assert_eq!(table.version(), Some(0));
-        assert_eq!(table.snapshot().unwrap().log_data().num_files(), 0);
+        assert_eq!(
+            table.eager_snapshot().await.unwrap().log_data().num_files(),
+            0
+        );
 
         let ctx = SessionContext::new();
         let batch = RecordBatch::try_new(
@@ -7261,7 +7510,7 @@ mod tests {
             .unwrap();
 
         assert_eq!(table.version(), Some(1));
-        assert!(table.snapshot().unwrap().log_data().num_files() >= 2);
+        assert!(table.eager_snapshot().await.unwrap().log_data().num_files() >= 2);
         assert!(metrics.num_target_files_added >= 2);
         assert_eq!(metrics.num_target_files_removed, 0);
         assert_eq!(metrics.num_target_rows_copied, 0);
@@ -7303,7 +7552,10 @@ mod tests {
         let table = setup_table(Some(vec!["modified"])).await;
 
         assert_eq!(table.version(), Some(0));
-        assert_eq!(table.snapshot().unwrap().log_data().num_files(), 0);
+        assert_eq!(
+            table.eager_snapshot().await.unwrap().log_data().num_files(),
+            0
+        );
 
         let ctx = SessionContext::new();
         let batch = RecordBatch::try_new(
@@ -7344,7 +7596,7 @@ mod tests {
             .unwrap();
 
         assert_eq!(table.version(), Some(1));
-        assert!(table.snapshot().unwrap().log_data().num_files() >= 2);
+        assert!(table.eager_snapshot().await.unwrap().log_data().num_files() >= 2);
         assert!(metrics.num_target_files_added >= 2);
         assert_eq!(metrics.num_target_files_removed, 0);
         assert_eq!(metrics.num_target_rows_copied, 0);
@@ -7375,7 +7627,7 @@ mod tests {
         let expected_schema_struct: StructType = schema.as_ref().try_into_kernel().unwrap();
         assert_eq!(
             &expected_schema_struct,
-            table.snapshot().unwrap().schema().as_ref()
+            table.state().unwrap().schema().as_ref()
         );
         assert_batches_sorted_eq!(&expected, &actual);
     }
@@ -7430,7 +7682,10 @@ mod tests {
 
         let table = write_data(table, &arrow_schema).await;
         assert_eq!(table.version(), Some(1));
-        assert_eq!(table.snapshot().unwrap().log_data().num_files(), 1);
+        assert_eq!(
+            table.eager_snapshot().await.unwrap().log_data().num_files(),
+            1
+        );
 
         let (table, _metrics) = table
             .merge(source, "target.Id = source.Id")
@@ -7461,6 +7716,66 @@ mod tests {
         assert_batches_sorted_eq!(&expected, &actual);
     }
 
+    #[rstest]
+    #[tokio::test]
+    async fn test_merge_matches_string_and_integer_keys_across_files(
+        #[values("target.id = source.value", "target.value = source.id")] predicate: &str,
+        #[values(false, true)] streaming: bool,
+    ) {
+        let schema = get_arrow_schema(&None);
+        let batch = |key: i32| {
+            RecordBatch::try_new(
+                Arc::clone(&schema),
+                vec![
+                    Arc::new(arrow::array::StringArray::from(vec![key.to_string()])),
+                    Arc::new(arrow::array::Int32Array::from(vec![key])),
+                    Arc::new(arrow::array::StringArray::from(vec!["2021-02-01"])),
+                ],
+            )
+            .unwrap()
+        };
+        let mut table = setup_table(None).await;
+        for key in [2, 5, 10] {
+            table = table
+                .write(vec![batch(key)])
+                .with_save_mode(SaveMode::Append)
+                .await
+                .unwrap();
+        }
+
+        let source = SessionContext::new()
+            .read_batches([2, 5, 10].map(batch))
+            .unwrap();
+        let (_, metrics) = table
+            .merge(source, predicate)
+            .with_source_alias("source")
+            .with_target_alias("target")
+            .with_streaming(streaming)
+            .when_matched_update(|update| update.update("modified", lit("2023-07-04")))
+            .unwrap()
+            .when_not_matched_insert(|insert| {
+                insert
+                    .set("id", col("source.id"))
+                    .set("value", col("source.value"))
+                    .set("modified", col("source.modified"))
+            })
+            .unwrap()
+            .await
+            .unwrap();
+
+        assert_eq!(metrics.num_target_rows_updated, 3);
+        assert_eq!(metrics.num_target_rows_inserted, 0);
+    }
+
+    /// Schema of a join of two tables that each have the column `id`
+    fn id_join_schema(source: &TableReference, target: &TableReference) -> DFSchema {
+        let schema = ArrowSchema::new(vec![Field::new("id", ArrowDataType::Utf8, true)]);
+        DFSchema::try_from_qualified_schema(source.clone(), &schema)
+            .unwrap()
+            .join(&DFSchema::try_from_qualified_schema(target.clone(), &schema).unwrap())
+            .unwrap()
+    }
+
     #[tokio::test]
     async fn test_generalize_filter_with_partitions() {
         let source = TableReference::parse_str("source");
@@ -7476,6 +7791,7 @@ mod tests {
             &vec!["id".to_owned()],
             &source,
             &target,
+            &id_join_schema(&source, &target),
             &mut placeholders,
             true,
         )
@@ -7509,6 +7825,7 @@ mod tests {
             &vec!["id".to_owned()],
             &source,
             &target,
+            &id_join_schema(&source, &target),
             &mut placeholders,
             true,
         )
@@ -7554,6 +7871,7 @@ mod tests {
             &vec!["id".to_owned()],
             &source,
             &target,
+            &id_join_schema(&source, &target),
             &mut placeholders,
             true,
         )
@@ -7594,6 +7912,7 @@ mod tests {
             &vec!["id".to_owned()],
             &source,
             &target,
+            &id_join_schema(&source, &target),
             &mut placeholders,
             true,
         )
@@ -7625,6 +7944,7 @@ mod tests {
             &vec!["other".to_owned()],
             &source,
             &target,
+            &id_join_schema(&source, &target),
             &mut placeholders,
             true,
         )
@@ -7659,6 +7979,7 @@ mod tests {
             &vec!["id".to_owned()],
             &source,
             &target,
+            &id_join_schema(&source, &target),
             &mut placeholders,
             true,
         )
@@ -7726,7 +8047,10 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(table.version(), Some(1));
-        assert_eq!(table.snapshot().unwrap().log_data().num_files(), 1);
+        assert_eq!(
+            table.eager_snapshot().await.unwrap().log_data().num_files(),
+            1
+        );
 
         let batch = RecordBatch::try_new(
             Arc::clone(&arrow_schema.clone()),
@@ -7841,7 +8165,10 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(table.version(), Some(1));
-        assert_eq!(table.snapshot().unwrap().log_data().num_files(), 1);
+        assert_eq!(
+            table.eager_snapshot().await.unwrap().log_data().num_files(),
+            1
+        );
 
         let batch = RecordBatch::try_new(
             Arc::clone(&arrow_schema.clone()),
@@ -7951,7 +8278,10 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(table.version(), Some(1));
-        assert_eq!(table.snapshot().unwrap().log_data().num_files(), 1);
+        assert_eq!(
+            table.eager_snapshot().await.unwrap().log_data().num_files(),
+            1
+        );
 
         let batch = RecordBatch::try_new(
             Arc::clone(&arrow_schema.clone()),
@@ -8047,7 +8377,6 @@ mod tests {
     async fn test_merge_cdc_enabled_simple() {
         // Manually creating the desired table with the right minimum CDC features
         use crate::kernel::ProtocolInner;
-        use crate::operations::merge::Action;
 
         let schema = get_delta_schema();
 
@@ -8065,7 +8394,10 @@ mod tests {
         let table = write_data(table, &schema).await;
 
         assert_eq!(table.version(), Some(1));
-        assert_eq!(table.snapshot().unwrap().log_data().num_files(), 1);
+        assert_eq!(
+            table.eager_snapshot().await.unwrap().log_data().num_files(),
+            1
+        );
         let source = merge_source(schema);
 
         let (table, metrics) = table
@@ -8121,7 +8453,6 @@ mod tests {
     async fn test_merge_cdc_enabled_simple_with_schema_merge() {
         // Manually creating the desired table with the right minimum CDC features
         use crate::kernel::ProtocolInner;
-        use crate::operations::merge::Action;
 
         let schema = get_delta_schema();
 
@@ -8146,7 +8477,10 @@ mod tests {
         let table = write_data(table, &schema).await;
 
         assert_eq!(table.version(), Some(1));
-        assert_eq!(table.snapshot().unwrap().log_data().num_files(), 1);
+        assert_eq!(
+            table.eager_snapshot().await.unwrap().log_data().num_files(),
+            1
+        );
         let source = merge_source(schema);
         let source = source.with_column("inserted_by", lit("new_value")).unwrap();
 
@@ -8193,7 +8527,7 @@ mod tests {
         let expected_schema_struct: StructType = source_schema.try_into_kernel().unwrap();
         assert_eq!(
             &expected_schema_struct,
-            table.snapshot().unwrap().schema().as_ref()
+            table.state().unwrap().schema().as_ref()
         );
         assert_batches_sorted_eq!(&expected, &actual);
 
@@ -8222,7 +8556,6 @@ mod tests {
     async fn test_merge_cdc_enabled_delete() {
         // Manually creating the desired table with the right minimum CDC features
         use crate::kernel::ProtocolInner;
-        use crate::operations::merge::Action;
 
         let schema = get_delta_schema();
 
@@ -8240,7 +8573,10 @@ mod tests {
         let table = write_data(table, &schema).await;
 
         assert_eq!(table.version(), Some(1));
-        assert_eq!(table.snapshot().unwrap().log_data().num_files(), 1);
+        assert_eq!(
+            table.eager_snapshot().await.unwrap().log_data().num_files(),
+            1
+        );
         let source = merge_source(schema);
 
         let (table, _metrics) = table

@@ -755,6 +755,8 @@ impl fmt::Display for ScalarValueFormat<'_> {
                 }
             )?,
             ScalarValue::Boolean(e) => format_option!(f, e)?,
+            #[cfg(feature = "float16-in-dev")]
+            ScalarValue::Float16(e) => format_option!(f, e)?,
             ScalarValue::Float32(e) => format_option!(f, e)?,
             ScalarValue::Float64(e) => format_option!(f, e)?,
             ScalarValue::Int8(e) => format_option!(f, e)?,
@@ -1379,7 +1381,7 @@ mod test {
                 expr: col("value").cast_to(
                         &arrow_schema::DataType::Utf8,
                         &table
-                            .snapshot()
+                            .state()
                             .unwrap()
                             .snapshot()
                             .input_schema()
@@ -1538,7 +1540,7 @@ mod test {
             assert_eq!(test.expected, actual);
 
             let actual_expr = table
-                .snapshot()
+                .state()
                 .unwrap()
                 .snapshot()
                 .parse_predicate_expression(actual, &session.state())
