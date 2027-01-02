@@ -2503,7 +2503,10 @@ class TableAlterer:
         post_commithook_properties: PostCommitHookProperties | None = None,
     ) -> None:
         """
-        Enable a table feature.
+        Add one or more features to the table protocol without changing table properties.
+
+        Some features require a table property to be set before they become active.
+        Use ``set_table_properties`` to set the required property.
 
         Args:
             feature: Table Feature e.g. Deletion Vectors, Change Data Feed
@@ -2513,9 +2516,10 @@ class TableAlterer:
 
         Example:
             ```python
-            from deltalake import DeltaTable
+            from deltalake import DeltaTable, TableFeatures
+
             dt = DeltaTable("test_table")
-            dt.alter.add_feature(TableFeatures.AppendOnly)
+            dt.alter.add_feature(TableFeatures.AppendOnly, allow_protocol_versions_increase=True)
             ```
 
             **Check protocol**
