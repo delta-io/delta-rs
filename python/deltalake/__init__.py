@@ -20,6 +20,7 @@ from deltalake._internal import (
 from deltalake._internal import (
     shutdown_tracing as _shutdown_tracing,
 )
+from deltalake.blind import BlindDeltaTable
 from deltalake.query import QueryBuilder
 from deltalake.schema import DataType, Field, Schema, VariantType
 from deltalake.session import SessionConfig
@@ -198,6 +199,7 @@ def _float16_enabled() -> bool:
 
 
 __all__ = [
+    "BlindDeltaTable",
     "BloomFilterProperties",
     "ColumnProperties",
     "CommitProperties",
