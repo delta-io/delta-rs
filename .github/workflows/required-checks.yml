@@ -1,31 +1,83 @@
 on:
   pull_request:
+  merge_group:
 
 name: Required Checks
 jobs:
-  required-checks:
+  # Pull requests: checks are required based on the files changed.
+  required-checks-pr:
+    if: github.event_name == 'pull_request'
     runs-on: ubuntu-latest
     steps:
       # v1.3.2
       - name: Wait for required checks
         uses: RoryQ/required-checks@3ffb00310634d8b2c532446f0da034ea91ac3562
         with:
+          # No check is required unconditically; every requirement below is path-based.
+          required_workflow_patterns: '[]'
+
           # Regex patterns, anchored so each matches exactly one check name.
+          conditional_path_workflow_patterns: |
+            "crates/core/**":
+              - '^build \(ubuntu-latest\)$'
+              - '^Unit Tests \(ubuntu-latest\)$'
+              - '^aws-native-tls$'
+              - '^Integration Tests \(LakeFS v1\.48\)$'
+              - '^cloud \(aws\)$'
+              - '^cloud \(azure\)$'
+              - '^cloud \(gcp\)$'
+              - '^SemVer Compliance$'
+              - '^test-minimal$'
+              - '^Python Build \('
+              - '^PySpark Integration Tests$'
+              - '^Running with Python '
+              - '^Python Windows tests \('
+            "crates/aws/**":
+              - '^cloud \(aws\)$'
+            "crates/azure/**":
+              - '^cloud \(azure\)$'
+            "crates/gcp/**":
+              - '^cloud \(gcp\)$'
+            "python/**":
+              - '^test-minimal$'
+              - '^Python Build \('
+              - '^PySpark Integration Tests$'
+              - '^Running with Python '
+              - '^Python Windows tests \('
+            "**/*.rs":
+              - '^check$'
+
+          token: ${{ secrets.GITHUB_TOKEN }}
+          initial_delay_seconds: 15
+          poll_frequency_seconds: 30
+          missing_required_retry_count: 3
+          target_sha: ${{ github.event.pull_request.head.sha || github.sha }}
+
+  # Merge groups: the action skips path-based requirements, so require the full
+  # union of every check the pull request job can require.
+  required-checks-merge-group:
+    if: github.event_name == 'merge_group'
+    runs-on: ubuntu-latest
+    steps:
+      # v1.3.2
+      - name: Wait for required checks
+        uses: RoryQ/required-checks@3ffb00310634d8b2c532446f0da034ea91ac3562
+        with:
           required_workflow_patterns: |
             - '^build \(ubuntu-latest\)$'
-            - '^Integration Tests \(LakeFS v1\.48\)$'
             - '^Unit Tests \(ubuntu-latest\)$'
-            - '^Running with Python 3\.11$'
-            - '^Running with Python 3\.12$'
+            - '^aws-native-tls$'
+            - '^Integration Tests \(LakeFS v1\.48\)$'
             - '^cloud \(aws\)$'
             - '^cloud \(azure\)$'
             - '^cloud \(gcp\)$'
-            - '^aws-native-tls$'
-            - '^check$'
-            - '^Python Build \(Python 3\.11 PyArrow latest\)$'
-            - '^Python Build \(Python 3\.11 DataFusion integration\)$'
-            - '^Python Build \(Python 3\.11 Unity Catalog Integration tests\)$'
             - '^SemVer Compliance$'
+            - '^test-minimal$'
+            - '^Python Build \('
+            - '^PySpark Integration Tests$'
+            - '^Running with Python '
+            - '^Python Windows tests \('
+            - '^check$'
 
           token: ${{ secrets.GITHUB_TOKEN }}
           initial_delay_seconds: 15
