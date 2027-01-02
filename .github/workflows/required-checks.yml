@@ -46,6 +46,10 @@ jobs:
               - '^Python Windows tests \('
             "**/*.rs":
               - '^check$'
+            "docs/**":
+              - '^markdown-link-check$'
+              - '^lint$'
+              - '^build-deploy$'
 
           token: ${{ secrets.GITHUB_TOKEN }}
           initial_delay_seconds: 15
@@ -78,6 +82,9 @@ jobs:
             - '^Running with Python '
             - '^Python Windows tests \('
             - '^check$'
+            - '^markdown-link-check$'
+            - '^lint$'
+            - '^build-deploy$'
 
           token: ${{ secrets.GITHUB_TOKEN }}
           initial_delay_seconds: 15
