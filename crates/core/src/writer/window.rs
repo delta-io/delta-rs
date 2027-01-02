@@ -138,6 +138,14 @@ impl WriteWindow {
         self.factory.props.arrow = Some(arrow_options);
     }
 
+    /// Merge `writer_properties` onto the properties used for sinks opened from now on.
+    pub(crate) fn merge_delta_writer_properties(
+        &mut self,
+        writer_properties: DeltaWriterProperties,
+    ) {
+        self.factory.props = std::mem::take(&mut self.factory.props).merge(writer_properties);
+    }
+
     /// Schema widening rotates the whole window's sink, which only makes sense when
     /// every file shares the (single) unpartitioned schema. Rejecting here — before
     /// any window state is touched — covers every write entry point at once and
