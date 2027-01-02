@@ -20,8 +20,9 @@ use arrow_schema::{DataType, Field, FieldRef, SchemaBuilder};
 use datafusion::common::error::Result;
 use datafusion::common::tree_node::{Transformed, TreeNode};
 use datafusion::common::{DataFusionError, HashMap, HashSet, plan_err};
-use datafusion::logical_expr::TableProviderFilterPushDown;
+use datafusion::functions::core::getfield::GetFieldFunc;
 use datafusion::logical_expr::utils::conjunction;
+use datafusion::logical_expr::{BinaryExpr, Operator, TableProviderFilterPushDown};
 use datafusion::prelude::Expr;
 use datafusion::scalar::ScalarValue;
 use datafusion_datasource::file_scan_config::wrap_partition_type_in_dict;
@@ -491,11 +492,9 @@ pub(crate) fn supports_filters_pushdown(
         .unwrap_or(FILE_ID_COLUMN_DEFAULT);
 
     // Parquet predicate pushdown is enabled only when we can safely apply it at read time.
-    // Deletion vectors require preserving row order for selection masks, and row tracking
-    // disables predicate pushdown in the read plan.
+    // Row tracking disables predicate pushdown in the read plan.
     let parquet_pushdown_enabled = scan_config.enable_parquet_pushdown
-        && !config.is_feature_enabled(&TableFeature::RowTracking)
-        && !config.is_feature_enabled(&TableFeature::DeletionVectors);
+        && !config.is_feature_enabled(&TableFeature::RowTracking);
     filter
         .iter()
         .map(|f| {
@@ -531,8 +530,7 @@ pub(super) fn process_filters(
         .unwrap_or(FILE_ID_COLUMN_DEFAULT);
 
     let parquet_pushdown_enabled = scan_config.enable_parquet_pushdown
-        && !config.is_feature_enabled(&TableFeature::RowTracking)
-        && !config.is_feature_enabled(&TableFeature::DeletionVectors);
+        && !config.is_feature_enabled(&TableFeature::RowTracking);
     let (parquet, kernel): (Vec<_>, Vec<_>) = filters
         .iter()
         .map(|f| {
@@ -579,6 +577,12 @@ fn process_predicate<'a>(
     let any_partition_refs =
         only_partition_refs || expr.column_refs().iter().any(|c| cols.contains(&c.name));
     let has_file_id = expr.column_refs().iter().any(|c| file_id_column == c.name);
+    // Pushed into the Parquet reader, a predicate also runs on rows that a deletion vector
+    // removes, before the scan drops them. On tables that support deletion vectors (files can
+    // keep them after the table property is turned off), only push predicates that can't fail
+    // on any row, so a deleted row can't make the query fail.
+    let parquet_pushdown_enabled = parquet_pushdown_enabled
+        && (!config.is_feature_supported(&TableFeature::DeletionVectors) || cannot_fail(expr));
 
     if has_file_id {
         // file-id filters cannot be evaluated in kernel and must not be pushed to parquet.
@@ -672,6 +676,58 @@ fn process_predicate<'a>(
         pushdown: TableProviderFilterPushDown::Inexact,
         kernel_predicate: None,
         parquet_predicate: parquet_pushdown_enabled.then_some(expr),
+    }
+}
+
+/// Whether evaluating `expr` can't return an error for any input row: column references and
+/// literals combined with comparisons, boolean logic, null tests, `IN`, `BETWEEN`, `TRY_CAST`
+/// and struct field access. Arithmetic, casts and other functions can fail on some values.
+fn cannot_fail(expr: &Expr) -> bool {
+    match expr {
+        Expr::Column(_) | Expr::Literal(..) => true,
+        Expr::Alias(alias) => cannot_fail(&alias.expr),
+        Expr::BinaryExpr(BinaryExpr { left, op, right }) => {
+            matches!(
+                op,
+                Operator::Eq
+                    | Operator::NotEq
+                    | Operator::Lt
+                    | Operator::LtEq
+                    | Operator::Gt
+                    | Operator::GtEq
+                    | Operator::And
+                    | Operator::Or
+                    | Operator::IsDistinctFrom
+                    | Operator::IsNotDistinctFrom
+            ) && cannot_fail(left)
+                && cannot_fail(right)
+        }
+        Expr::Not(expr)
+        | Expr::IsNull(expr)
+        | Expr::IsNotNull(expr)
+        | Expr::IsTrue(expr)
+        | Expr::IsFalse(expr)
+        | Expr::IsUnknown(expr)
+        | Expr::IsNotTrue(expr)
+        | Expr::IsNotFalse(expr)
+        | Expr::IsNotUnknown(expr) => cannot_fail(expr),
+        Expr::Between(between) => {
+            cannot_fail(&between.expr) && cannot_fail(&between.low) && cannot_fail(&between.high)
+        }
+        Expr::InList(in_list) => cannot_fail(&in_list.expr) && in_list.list.iter().all(cannot_fail),
+        Expr::TryCast(try_cast) => cannot_fail(&try_cast.expr),
+        // Match the built-in implementation, not the name: a registered UDF can be named
+        // `get_field` too.
+        Expr::ScalarFunction(function) => {
+            function.func.inner().is::<GetFieldFunc>()
+                && function
+                    .args
+                    .iter()
+                    .skip(1)
+                    .all(|arg| matches!(arg, Expr::Literal(..)))
+                && function.args.first().is_some_and(cannot_fail)
+        }
+        _ => false,
     }
 }
 
@@ -815,6 +871,39 @@ mod tests {
             | DataType::FixedSizeList(inner, _) => data_type_has_view_types(inner.data_type()),
             _ => false,
         }
+    }
+
+    #[test]
+    fn test_cannot_fail_matches_get_field_by_implementation() {
+        use datafusion::logical_expr::{
+            ColumnarValue, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, Volatility,
+        };
+
+        /// A user function that shares the built-in's name and can fail.
+        #[derive(Debug, PartialEq, Eq, Hash)]
+        struct NamedGetField(Signature);
+
+        impl ScalarUDFImpl for NamedGetField {
+            fn name(&self) -> &str {
+                "get_field"
+            }
+            fn signature(&self) -> &Signature {
+                &self.0
+            }
+            fn return_type(&self, _arg_types: &[DataType]) -> Result<DataType> {
+                Ok(DataType::Int64)
+            }
+            fn invoke_with_args(&self, _args: ScalarFunctionArgs) -> Result<ColumnarValue> {
+                plan_err!("fails on some rows")
+            }
+        }
+
+        let builtin = datafusion::functions::core::expr_fn::get_field(col("s"), "a").eq(lit(1));
+        assert!(cannot_fail(&builtin));
+
+        let udf = ScalarUDF::new_from_impl(NamedGetField(Signature::any(2, Volatility::Immutable)));
+        let named = udf.call(vec![col("s"), lit("a")]).eq(lit(1));
+        assert!(!cannot_fail(&named));
     }
 
     #[tokio::test]
