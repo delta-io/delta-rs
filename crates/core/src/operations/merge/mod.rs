@@ -133,9 +133,6 @@ const TARGET_UPDATED_METRIC: &str = "num_target_updated_rows";
 const TARGET_DELETED_METRIC: &str = "num_target_deleted_rows";
 const TARGET_FILES_SCANNED_METRIC: &str = "count_files_scanned";
 const TARGET_FILES_SCANNED_METRIC_LEGACY: &str = "files_scanned";
-const TARGET_FILES_PRUNED_METRIC: &str = "count_files_pruned";
-const TARGET_FILES_SKIPPED_METRIC: &str = "count_files_skipped";
-const TARGET_FILES_PRUNED_METRIC_LEGACY: &str = "files_pruned";
 
 const SOURCE_COUNT_ID: &str = "merge_source_count";
 const TARGET_COUNT_ID: &str = "merge_target_count";
@@ -1778,6 +1775,7 @@ async fn execute(
 
     let table_root = snapshot.table_configuration().table_root().clone();
 
+    let mut total_files = 0;
     {
         let mut active_adds = snapshot.active_adds(
             log_store.as_ref(),
@@ -1787,6 +1785,7 @@ async fn execute(
             },
         );
         while let Some(action) = active_adds.try_next().await? {
+            total_files += 1;
             if should_remove_rewritten_file(&survivors, action.path_raw(), &table_root)? {
                 metrics.num_target_files_removed += 1;
                 actions.push(action.remove_action(true).into());
@@ -1822,34 +1821,16 @@ async fn execute(
         },
     );
 
-    let target_files_skipped_metric_names = [
-        TARGET_FILES_PRUNED_METRIC,
-        TARGET_FILES_SKIPPED_METRIC,
-        TARGET_FILES_PRUNED_METRIC_LEGACY,
-    ];
-    metrics.num_target_files_skipped_during_scan = if let Some(metric) =
-        get_metric_any(&scan_count_metrics, &target_files_skipped_metric_names)
-    {
-        metric
-    } else {
-        let total_files = count_active_adds(&snapshot, log_store.as_ref()).await?;
-        let (derived, impossible_state) =
-            derive_skipped_file_count(total_files, metrics.num_target_files_scanned);
-        if impossible_state {
-            warn!(
-                total_files,
-                scanned_files = metrics.num_target_files_scanned,
-                metric_names = ?target_files_skipped_metric_names,
-                "Target scan metrics reported more scanned files than exist; clamping derived skipped-file count to zero"
-            );
-        }
+    let (skipped_files, impossible_state) =
+        derive_skipped_file_count(total_files, metrics.num_target_files_scanned);
+    if impossible_state {
         warn!(
-            metric_names = ?target_files_skipped_metric_names,
-            derived,
-            "Missing target skipped-file metric; deriving from total-files minus scanned-files"
+            total_files,
+            scanned_files = metrics.num_target_files_scanned,
+            "Target scan metrics reported more scanned files than exist; clamping derived skipped-file count to zero"
         );
-        derived
-    };
+    }
+    metrics.num_target_files_skipped_during_scan = skipped_files;
     metrics.execution_time_ms = Instant::now().duration_since(exec_start).as_millis() as u64;
 
     let app_metadata = &mut commit_properties.app_metadata;
@@ -2008,20 +1989,6 @@ fn build_file_skipping_predicates(
 fn derive_skipped_file_count(total_files: usize, scanned_files: usize) -> (usize, bool) {
     let impossible_state = scanned_files > total_files;
     (total_files.saturating_sub(scanned_files), impossible_state)
-}
-
-async fn count_active_adds(snapshot: &Snapshot, log_store: &dyn LogStore) -> DeltaResult<usize> {
-    let batches = snapshot
-        .active_add_batches(
-            log_store,
-            ActiveAddOptions {
-                predicate: None,
-                stats: AddStatsPolicy::None,
-            },
-        )
-        .await?;
-
-    Ok(batches.iter().map(|batch| batch.num_rows()).sum())
 }
 
 fn get_metric_any(metrics: &MetricsSet, names: &[&str]) -> Option<usize> {
@@ -2966,12 +2933,19 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_merge_metrics_derive_skipped_files_when_scan_skip_metric_missing() {
+    async fn test_merge_metrics_count_skipped_files_without_another_log_read() {
+        use crate::test_utils::object_store::{
+            RecordedObjectStoreOperation::Get, RecordedPathKind::Commit,
+            drain_recorded_object_store_operations, recording_log_store,
+        };
+
         let schema = get_arrow_schema(&None);
         let table = setup_table(Some(vec!["modified"])).await;
         let table = write_data(table, &schema).await;
         let pre_merge_files = table.eager_snapshot().await.unwrap().log_data().num_files();
         assert_eq!(pre_merge_files, 2);
+        let (log_store, mut operations) = recording_log_store(table.log_store());
+        let table = DeltaTable::new_with_state(log_store, table.state().unwrap().clone());
 
         let ctx = SessionContext::new();
         let batch = RecordBatch::try_new(
@@ -3003,6 +2977,16 @@ mod tests {
             pre_merge_files.saturating_sub(metrics.num_target_files_scanned)
         );
         assert_eq!(metrics.num_target_files_skipped_during_scan, 1);
+
+        let commit_reads = drain_recorded_object_store_operations(&mut operations)
+            .await
+            .into_iter()
+            .filter(|op| *op == Get(Commit))
+            .count();
+        assert!(
+            commit_reads <= 2 * 2 + 1,
+            "the merge read the log more than twice: {commit_reads} commit reads"
+        );
     }
 
     #[tokio::test]
