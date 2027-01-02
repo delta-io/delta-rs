@@ -281,7 +281,7 @@ The Delta Lake Table Resource is a low-level access method to the table object. 
 
 Delta Lake provides built-in checks to ensure schema consistency when appending data to a table, as well as the ability to evolve the schema. This is a great feature for the Dagster community as it prevents bad data from being appended to tables, ensuring data consistency and accuracy.
 
-Read more about how to add constraints to a table in [the Delta Lake documentation](https://delta-io.github.io/delta-rs/usage/constraints/).
+Read more about how to add constraints to a table in [the Delta Lake documentation](https://delta-io.github.io/delta-rs/latest/usage/constraints/).
 
 ## Z-Ordering
 

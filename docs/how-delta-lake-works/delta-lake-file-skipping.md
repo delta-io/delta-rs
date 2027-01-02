@@ -115,7 +115,7 @@ However, an excessive number of small files isn’t good because it creates I/O 
 
 Your Delta tables should have files that are “right-sized”.  For a table with 150 GB of data, 5 GB files would probably be too large, and 10 KB files would be too small.  It’s generally best to store data in files that are between 100 MB and 1 GB.
 
-Delta Lake has [an optimize function](https://delta-io.github.io/delta-rs/usage/optimize/small-file-compaction-with-optimize/) that performs small file compaction, so you don’t need to program this logic yourself.
+Delta Lake has [an optimize function](https://delta-io.github.io/delta-rs/latest/usage/optimize/small-file-compaction-with-optimize/) that performs small file compaction, so you don’t need to program this logic yourself.
 
 Now, let's investigate how to store data in files to maximize the file skipping opportunities.
 

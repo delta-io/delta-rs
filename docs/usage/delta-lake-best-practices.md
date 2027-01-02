@@ -14,11 +14,11 @@ Delta tables can accumulate a lot of small files, especially if you’re frequen
 
 It’s generally best for files in a Delta table to be between 100MB and 1GB, but that can vary based on the overall size of the table and the query patterns.
 
-Delta Lake makes it easy to [compact the small files](https://delta-io.github.io/delta-rs/usage/optimize/small-file-compaction-with-optimize/).
+Delta Lake makes it easy to [compact the small files](https://delta-io.github.io/delta-rs/latest/usage/optimize/small-file-compaction-with-optimize/).
 
 ## Optimizing table layout
 
-You can colocate similar data in the same files to make file skipping more effective.  Delta Lake supports [Z Ordering](https://delta-io.github.io/delta-rs/usage/optimize/delta-lake-z-order/), which can colocate similar data in the same files.
+You can colocate similar data in the same files to make file skipping more effective.  Delta Lake supports [Z Ordering](https://delta-io.github.io/delta-rs/latest/usage/optimize/delta-lake-z-order/), which can colocate similar data in the same files.
 
 Z Ordering can yield impressive performance gains for low-cardinality columns but also works well for high-cardinality columns.  This is an advantage compared to Hive-style partitioning, which is only suitable for low-cardinality columns.
 
@@ -58,7 +58,7 @@ No data is appended when you apply a constraint and a row check fails.  For exam
 
 When you have column constraints, it’s often a good idea to append the failing data to a “quarantine table” and the passing data to the main Delta table.  Or you can filter out the failing rows and just append the passing rows.  Keeping a history of the failing rows in a quarantine table is helpful for debugging.
 
-See here to learn more about [Delta Lake constraints](https://delta-io.github.io/delta-rs/usage/constraints/).
+See here to learn more about [Delta Lake constraints](https://delta-io.github.io/delta-rs/latest/usage/constraints/).
 
 ## Best practices for DML operations
 
@@ -72,7 +72,7 @@ You should periodically purge deletion vectors because they can accumulate and s
 
 When the object store accepts data more slowly than the writer produces it, finished files wait in memory for their upload to land.  On a large write against a slow or throttled store, those pending uploads can grow until the process runs out of memory.
 
-delta-rs caps how many bytes pending uploads may hold, so a slow store slows the write down instead of exhausting memory.  The cap is set for you and usually needs no attention.  Note that it bounds uploads only, so a write spread over many partition values still uses extra memory for the files it holds open.  If you write very large files, or run in a container with little memory, see [bounding memory when the object store is slow](https://delta-io.github.io/delta-rs/usage/writing/#bounding-memory-when-the-object-store-is-slow).
+delta-rs caps how many bytes pending uploads may hold, so a slow store slows the write down instead of exhausting memory.  The cap is set for you and usually needs no attention.  Note that it bounds uploads only, so a write spread over many partition values still uses extra memory for the files it holds open.  If you write very large files, or run in a container with little memory, see [bounding memory when the object store is slow](https://delta-io.github.io/delta-rs/latest/usage/environment-variables/#bounding-memory-when-the-object-store-is-slow).
 
 ## Use vacuum to save storage costs
 
@@ -114,9 +114,9 @@ Suppose you have a table column containing a long string of arbitrary text.  It�
 
 ## Additional reading
 
-Delta Lake relies on transactions, and you should check out [this page to learn more](https://delta-io.github.io/delta-rs/how-delta-lake-works/delta-lake-acid-transactions/).
+Delta Lake relies on transactions, and you should check out [this page to learn more](https://delta-io.github.io/delta-rs/latest/how-delta-lake-works/delta-lake-acid-transactions/).
 
-Many Delta Lake performance benefits rely on [file skipping](https://delta-io.github.io/delta-rs/how-delta-lake-works/delta-lake-file-skipping/), which you should understand well to get the most out of Delta.
+Many Delta Lake performance benefits rely on [file skipping](https://delta-io.github.io/delta-rs/latest/how-delta-lake-works/delta-lake-file-skipping/), which you should understand well to get the most out of Delta.
 
 ## Conclusion
 
