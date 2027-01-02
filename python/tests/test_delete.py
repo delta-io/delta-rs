@@ -326,6 +326,30 @@ def test_delete_without_predicate_conflicts_with_concurrent_merge(
 
 
 @pytest.mark.pyarrow
+def test_delete_tuple_predicate(tmp_path: pathlib.Path):
+    import pyarrow as pa
+
+    data = pa.table(
+        {
+            "id": pa.array([1, 2, 3, 4, 5]),
+            "part": pa.array(["a", "a", "b", "b", "c"]),
+        }
+    )
+    write_deltalake(tmp_path, data, partition_by=["part"])
+    dt = DeltaTable(tmp_path)
+
+    # Delete with flat conjunction filter
+    dt.delete(predicate=[("id", ">", 3)])
+    res = dt.to_pyarrow_table()
+    assert sorted(res["id"].to_pylist()) == [1, 2, 3]
+
+    # Delete with DNF filter (list of lists)
+    dt.delete(predicate=[[("part", "=", "a")], [("id", "=", 3)]])
+    res = dt.to_pyarrow_table()
+    assert res["id"].to_pylist() == []
+
+
+@pytest.mark.pyarrow
 def test_delete_is_distinct_from_binds_tighter_than_and(tmp_path: pathlib.Path):
     """https://github.com/delta-io/delta-rs/issues/4987
 

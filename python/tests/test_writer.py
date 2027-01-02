@@ -3893,6 +3893,27 @@ def test_remove_action_constructor():
 
 
 @pytest.mark.pyarrow
+def test_write_deltalake_overwrite_with_tuple_predicate(tmp_path: pathlib.Path):
+    import pyarrow as pa
+
+    data = pa.table(
+        {
+            "part": pa.array(["x", "y"]),
+            "val": pa.array([1, 2]),
+        }
+    )
+    write_deltalake(tmp_path, data, partition_by=["part"])
+    replacement = pa.table({"part": pa.array(["y"]), "val": pa.array([20])})
+    write_deltalake(
+        tmp_path, replacement, mode="overwrite", predicate=[("part", "=", "y")]
+    )
+
+    dt = DeltaTable(tmp_path)
+    res = dt.to_pyarrow_table().to_pydict()
+    assert res["val"] == [1, 20] or res["val"] == [20, 1]
+
+
+@pytest.mark.pyarrow
 def test_issue_5050_checkpoint_compression(tmp_path: pathlib.Path):
     import pyarrow as pa
     import pyarrow.parquet as pq

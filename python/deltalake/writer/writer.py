@@ -18,7 +18,7 @@ from deltalake.writer._utils import try_get_table_and_table_uri
 
 if TYPE_CHECKING:
     from deltalake.session import SessionConfig, SessionConfigValue
-    from deltalake.table import DeltaTable, WriterProperties
+    from deltalake.table import DeltaTable, FilterType, WriterProperties
     from deltalake.transaction import (
         CommitProperties,
         PostCommitHookProperties,
@@ -59,7 +59,7 @@ def write_deltalake(
     format_options: Mapping[str, str] | None = ...,
     schema_mode: Literal["merge", "overwrite"] | None = ...,
     storage_options: dict[str, str] | None = ...,
-    predicate: str | None = ...,
+    predicate: str | FilterType | None = ...,
     target_file_size: int | None = ...,
     writer_properties: WriterProperties | None = ...,
     commit_properties: CommitProperties | None = ...,
@@ -80,7 +80,7 @@ def write_deltalake(
     format_options: Mapping[str, str] | None = None,
     schema_mode: Literal["merge", "overwrite"] | None = None,
     storage_options: dict[str, str] | None = None,
-    predicate: str | None = None,
+    predicate: str | FilterType | None = None,
     target_file_size: int | None = None,
     writer_properties: WriterProperties | None = None,
     commit_properties: CommitProperties | None = None,
@@ -121,6 +121,11 @@ def write_deltalake(
             applied on top of the deltalake defaults. For example, `SessionConfig().with_target_partitions(1)`
             writes the rows in the order of the input.
     """
+    if predicate is not None and not isinstance(predicate, str):
+        from deltalake.table import _filters_to_sql_predicate
+
+        predicate = _filters_to_sql_predicate(predicate)
+
     session_config = _resolve_session_config(session_config)
     table, table_uri = try_get_table_and_table_uri(table_or_uri, storage_options)
     if table is not None:
